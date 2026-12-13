@@ -351,6 +351,56 @@ conversation's moment, not a place to navigate to.
    BUILDING.md brought current, docs/BUILD-OUT.md annotated with the
    landed state per area.
 
+### Landed state (December 13, 2026, continuation swarm)
+
+All six areas and the update-disconnect fix are integrated on
+main, in the order: update fix, A, C (modules, then window
+wiring), D (modules, then wiring), E (modules, then wiring), B
+integration, F. Build check green after every integration and on
+a pristine clone (ten steps: server native + smoke 29, server
+cross-compile, session 25, image native, panels 31, perms 94,
+settings 103, voice matcher 49, app cross-compile warning-clean).
+Per area:
+
+- **Update fix: landed.** Check is side-effect-free (fetch and
+  compare only; a new "behind" outcome relabels the button);
+  apply re-checks, disconnects only at pull time, builds into the
+  app's own folder, relaunches, and auto-reconnects through the
+  one-shot marker; a failed apply reconnects in place.
+- **A (conversation): landed.** agent.c/session.c wired: send,
+  streaming cards, Stop, session replay at startup, honest
+  not-configured card. Oneshot default, session mode per config.
+- **B (voice): landed.** voice.c/voice_match.c wired: mic button,
+  Ctrl+Alt+Space, committed-plus-preview dictation, wake-word
+  commands announced as cards before running.
+- **C (images): landed.** Bitmap primitive in the draw layer;
+  Attach button, Ctrl+V paste (file drop, PNG, DIB-to-BMP),
+  thumbnail strip, card rendering with a bitmap cache, send-time
+  store beside the session, carriage per config with the plain
+  note card.
+- **D (panels): landed.** Six rail views (Chat, Sessions, Files,
+  Journal, Activity, Settings) on Ctrl+1..6, adopting this area's
+  recommendation of the sixth entry; panels paint/click/key/wheel
+  forwarded; New/Load session actions swap the live session with
+  an agent-running guard.
+- **E (permissions): landed.** Prompt cards with owned entries
+  and the recorded-command caveats, allow-once via the companion
+  transient file with result-arrival removal, confirmed editable
+  allow-forever, deny, rail badge, poll timer, confirmed mode
+  switch with the idle-reconnect rule, kill switch card. The
+  server's permission model is untouched.
+- **F (settings): landed.** Settings view, first-run checklist
+  on Chat and in Settings, browser sign-in, palette adopted
+  (rail refined to (19,25,34)). One reconciliation, recorded
+  here: the shortcut table and MT_VIEW_* gained Sessions
+  (Ctrl+1..6), so the table Settings renders and the keys the
+  window obeys still cannot drift. tests/test_settings.c was
+  written by the coordinator at integration (Crew F's bench test
+  was never committed): 103 checks, 0 failures.
+
+Windows runtime of everything above remains section 13's list;
+nothing there is claimed by this annotation.
+
 ## 13. What awaits JD's workstation (expected, stated now)
 
 Windows runtime of everything new; the MSVC build through build.bat;

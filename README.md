@@ -21,6 +21,17 @@ That is the whole list. The tether only exists inside your own tailnet... no pub
 
 ## Status
 
-First build, December 13, 2026. Basic shell first, growing toward a full agentic workflow. The Windows app comes first this week; a Linux app for a second compute node follows if the work allows.
+First build, December 13, 2026. The full build-out landed the
+same day: the conversation layer (a configured agent process over
+stdio, oneshot or session mode, with a persistent session store),
+image attachments, workspace panels (Sessions, Files, Journal,
+Activity), the permissions UI (prompt cards, rail badge, confirmed
+mode switch, kill switch), voice dictation and wake-word commands
+through Eagle Ear, Settings with a first-run checklist and
+browser sign-in, and a side-effect-free update check. Bench
+verification is green (see BUILDING.md); Windows runtime proof of
+the new surface awaits the workstation. The Windows app comes
+first; a Linux app for a second compute node follows if the work
+allows.
 
 Built by JD and Elfie, Wet Wafer Works.

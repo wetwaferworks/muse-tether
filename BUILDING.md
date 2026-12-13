@@ -173,6 +173,74 @@ session store (`sessions/` in the data directory, one `.jsonl`
 file per session), and the active session's history replays when
 the window opens.
 
+### Images
+
+The **Attach** button left of the input box attaches an image
+(PNG, JPEG, GIF, or BMP) to the next message; so does pasting an
+image with Ctrl+V (a copied file, PNG clipboard data, or a bitmap).
+Pending attachments show as thumbnails above the input; click one
+to remove it. On send, attachments are copied beside the session
+file and the user card shows the first one. How the agent receives
+them depends on the configuration: if `agent_args` contains
+`{images}`, one `--image <path>` per image is substituted there;
+otherwise the stored paths are listed at the end of the stdin
+message. A card after the message states which happened, in plain
+words; when no agent is configured, the card says the agent was
+not given the images. Animated GIFs show their first frame.
+
+### Views
+
+The rail's view switcher (Ctrl+1..6) changes the main area:
+**Chat**, **Sessions** (the saved conversations, newest first;
+click one to load it, or start a new one), **Files** (a read-only
+tree and viewer over `repo_dir`; nothing there edits, moves, or
+deletes), **Journal** (the tether and app journals merged, newest
+last), **Activity** (tool calls from the journal, refusals marked),
+and **Settings**. Panel views take the keyboard (arrows, Page
+Up/Down, Home/End, Enter, F5) and the mouse wheel.
+
+### Permissions
+
+When the server records a refused command in ask-first mode, a
+permission card appears in Chat (a badge in the rail counts the
+waiting ones). The card shows the command **as recorded**: the
+server collapses it to one line and caps it at 511 characters, so
+it may not be the exact original, and the card says so. Three
+buttons:
+
+- **Allow once** writes a temporary grant, re-issues the command,
+  and removes the grant the moment the call's result arrives (a
+  leftover is swept at the next app start).
+- **Allow forever...** prefills the input box with the command so
+  the grant pattern can be edited first (end it with `*` for a
+  prefix); Enter writes it to `grants.txt` permanently.
+- **Deny** writes nothing.
+
+The rail also shows the current `permission_mode`, a **Switch
+permission mode** button (the switch is confirmed in Chat first,
+written to `tether.conf`, journaled, and takes effect on the next
+Connect; a connected, idle tether is reconnected so it applies at
+once), and a **Kill switch** button that creates `tether.stop`:
+the server exits before its next request. Clearing it is manual
+on purpose; delete the file by hand.
+
+### Settings and first run
+
+The Settings view edits `repo_dir`, `agent_command`,
+`agent_args`, `agent_mode`, and the voice wake word (Tab moves
+between fields, Enter saves). Its permission row routes to the
+Chat permission cards; the mode itself is only ever written
+through the confirmed rail switch above. The **Sign in** button
+opens the official Muse login in your browser: sign-in happens
+there, the app never sees or stores a password, and nothing
+returns to the app yet.
+
+On first run, a checklist card sits at the top of Chat until the
+blocking items pass: the server executable beside the app, an
+agent configured, a valid `repo_dir`, and Tailscale present. The
+Eagle Ear check (DLL and model) is reported but never blocks.
+The same checklist lives permanently in Settings.
+
 ### Voice
 
 The **Mic** button at the left of the input box (the Stop button
