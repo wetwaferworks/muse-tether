@@ -1,0 +1,71 @@
+#!/bin/sh
+# Muse Tether bench build check (bench tooling; not part of the product).
+#
+# What the workstation build (build.bat, MSVC) cannot be from here,
+# this covers from the bench:
+#   1. the server builds natively and passes the smoke test
+#   2. the server cross-compiles for Windows with MinGW
+#   3. the app cross-compiles for Windows with MinGW, warning-clean
+#      under -std=c17 -Wall -Wextra (this is the app-side build check:
+#      the window controls, the Connect wire, and the self-update all
+#      compile or this fails)
+#
+# The MinGW driver is the win32-thread-model flavor from the bench
+# toolroot when present, else x86_64-w64-mingw32-gcc from PATH.
+#
+# Usage: tests/build-check.sh
+set -u
+cd "$(dirname "$0")/.."
+FAILURES=0
+
+pass() { echo "PASS: $1"; }
+fail() { echo "FAIL: $1"; FAILURES=$((FAILURES + 1)); }
+
+MG="${MINGW_CC:-}"
+if [ -z "$MG" ] && [ -x "$HOME/winetest/toolroot/usr/bin/x86_64-w64-mingw32-gcc-win32" ]; then
+    MG="$HOME/winetest/toolroot/usr/bin/x86_64-w64-mingw32-gcc-win32"
+fi
+if [ -z "$MG" ]; then MG="x86_64-w64-mingw32-gcc"; fi
+
+mkdir -p build
+
+echo "== server, native =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/tether-server \
+        server/main.c server/core.c server/tools.c server/json.c; then
+    pass "server builds natively, warning-clean"
+else
+    fail "server native build"
+fi
+
+if ./tests/smoke.sh ./build/tether-server > build/smoke-latest.log 2>&1; then
+    pass "smoke test ($(grep -c '^PASS' build/smoke-latest.log) checks)"
+else
+    fail "smoke test (see build/smoke-latest.log)"
+fi
+
+echo "== server, Windows cross-compile =="
+if "$MG" -std=c17 -Wall -Wextra -O2 -o build/tether-server.exe \
+        server/main.c server/core.c server/tools.c server/json.c; then
+    pass "server cross-compiles for Windows, warning-clean"
+else
+    fail "server Windows cross-compile"
+fi
+
+echo "== app, Windows cross-compile =="
+if "$MG" -std=c17 -Wall -Wextra -O2 -mwindows -municode \
+        -o build/muse-tether-app.exe \
+        app/main.c app/tether.c app/update.c app/draw_d2d.c \
+        server/json.c server/core.c \
+        -ld2d1 -ldwrite -ldwmapi -lole32 -luser32 -lgdi32; then
+    pass "app cross-compiles for Windows, warning-clean"
+else
+    fail "app Windows cross-compile"
+fi
+
+echo "---"
+if [ "$FAILURES" -eq 0 ]; then
+    echo "BUILD CHECK: all passed"
+    exit 0
+fi
+echo "BUILD CHECK: $FAILURES failure(s)"
+exit 1
