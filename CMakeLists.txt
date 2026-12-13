@@ -26,6 +26,7 @@ if(WIN32)
         app/perms.c
         app/voice.c
         app/voice_match.c
+        app/settings.c
         app/draw_d2d.c
         server/json.c
         server/core.c)

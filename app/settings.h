@@ -173,18 +173,23 @@ int mt_signin_open(void);
 typedef enum {
     MT_ACTION_SEND = 0,       /* Ctrl+Enter */
     MT_ACTION_PUSH_TO_TALK,   /* Ctrl+Alt+Space (with Area B) */
-    MT_ACTION_SWITCH_VIEW,    /* Ctrl+1..5; view field is the target */
+    MT_ACTION_SWITCH_VIEW,    /* Ctrl+1..6; view field is the target */
     MT_ACTION_STOP_CANCEL     /* Esc (with Area A / armed shell) */
 } MtShortcutAction;
 
-/* View indices, in Ctrl+1..5 order (section 9's view switcher). */
+/* View indices, in Ctrl+1..6 order (section 9's view switcher).
+ * Integration reconciliation (coordinator, Area F landing): the
+ * rail adopted Area D's recommendation of a sixth entry, Sessions,
+ * between Chat and Files, so this enum gains MT_VIEW_SESSIONS and
+ * the values now match the window's view indices exactly. */
 enum {
     MT_VIEW_CHAT = 0,
-    MT_VIEW_FILES = 1,
-    MT_VIEW_JOURNAL = 2,
-    MT_VIEW_ACTIVITY = 3,
-    MT_VIEW_SETTINGS = 4,
-    MT_VIEW_COUNT = 5
+    MT_VIEW_SESSIONS = 1,
+    MT_VIEW_FILES = 2,
+    MT_VIEW_JOURNAL = 3,
+    MT_VIEW_ACTIVITY = 4,
+    MT_VIEW_SETTINGS = 5,
+    MT_VIEW_COUNT = 6
 };
 
 typedef struct {
@@ -199,7 +204,7 @@ typedef struct {
  * neither keeps its own copy. */
 int mt_shortcuts_count(void);
 const MtShortcut *mt_shortcuts(void); /* array of mt_shortcuts_count() */
-/* The shortcut at the given Ctrl+digit (1..5), or NULL. */
+/* The shortcut at the given Ctrl+digit (1..6), or NULL. */
 const MtShortcut *mt_shortcut_for_view_key(int digit);
 
 /* ---------- Settings view surface ---------- */

@@ -40,21 +40,28 @@
 #include "image.h"
 #include "panels.h"
 #include "perms.h"
+#include "settings.h"
 #include "voice.h"
 
-/* ---------- palette ---------- */
-static const MtColor COL_CANVAS = MT_COLOR(14, 19, 25);
-static const MtColor COL_RAIL = MT_COLOR(21, 28, 38);
-static const MtColor COL_CARD = MT_COLOR(24, 33, 48);
-static const MtColor COL_CARD_USER = MT_COLOR(29, 44, 66);
-static const MtColor COL_BORDER = MT_COLOR(38, 49, 63);
-static const MtColor COL_TEXT = MT_COLOR(230, 237, 243);
-static const MtColor COL_DIM = MT_COLOR(139, 152, 165);
-static const MtColor COL_ACCENT = MT_COLOR(76, 154, 255);
-static const MtColor COL_ACCENT_HOVER = MT_COLOR(102, 168, 255);
-static const MtColor COL_BTN_HOVER = MT_COLOR(43, 54, 68);
-static const MtColor COL_CLOSE_HOVER = MT_COLOR(232, 17, 35);
-static const MtColor COL_WHITE = MT_COLOR(255, 255, 255);
+/* ---------- palette ----------
+ * Adopted from app/palette.h (Area F, integration-f adoption
+ * table): palette.h is the single source; COL_* names below are
+ * aliases so existing paint code is untouched. One value changes
+ * by F's design: the rail is MT_PAL_RAIL (19,25,34), refined from
+ * Phase 1's (21,28,38). */
+#include "palette.h"
+static const MtColor COL_CANVAS = MT_PAL_CANVAS;
+static const MtColor COL_RAIL = MT_PAL_RAIL;
+static const MtColor COL_CARD = MT_PAL_SURFACE;
+static const MtColor COL_CARD_USER = MT_PAL_SURFACE_USER;
+static const MtColor COL_BORDER = MT_PAL_BORDER;
+static const MtColor COL_TEXT = MT_PAL_TEXT;
+static const MtColor COL_DIM = MT_PAL_TEXT_DIM;
+static const MtColor COL_ACCENT = MT_PAL_ACCENT;
+static const MtColor COL_ACCENT_HOVER = MT_PAL_ACCENT_HOVER;
+static const MtColor COL_BTN_HOVER = MT_PAL_HOVER;
+static const MtColor COL_CLOSE_HOVER = MT_PAL_CLOSE_HOVER;
+static const MtColor COL_WHITE = MT_PAL_WHITE;
 
 /* ---------- layout ---------- */
 #define RAIL_W 220.0f
@@ -726,13 +733,19 @@ static void handle_panels_action(const PanelsAction *act) {
 }
 
 /* Ctrl+1..6 view switching, shared by the window and the edit
- * control (whoever has focus gets the key first). */
+ * control (whoever has focus gets the key first). The digit is
+ * resolved through Area F's normative shortcut table, so the list
+ * Settings displays and the list the window obeys cannot drift. */
 static int view_hotkey(UINT msg, WPARAM wp) {
     if (msg != WM_KEYDOWN) return 0;
     if (!(GetKeyState(VK_CONTROL) & 0x8000)) return 0;
-    if (wp >= '1' && wp <= '6') {
-        set_view((int)(wp - '1'));
-        return 1;
+    if (wp >= '1' && wp <= '9') {
+        const MtShortcut *sc =
+            mt_shortcut_for_view_key((int)(wp - '0'));
+        if (sc && sc->action == MT_ACTION_SWITCH_VIEW) {
+            set_view(sc->view);
+            return 1;
+        }
     }
     return 0;
 }
@@ -913,6 +926,56 @@ static void perm_kill_switch(void) {
                     "see app.journal in the data folder.");
     }
     if (g_view != 0) set_view(0);
+    refresh();
+}
+
+/* ---------- settings wiring (Area F) ---------- */
+
+static MtSettingsView g_settings_view;
+static MtCheckResult g_checks[MT_CHECK_COUNT];
+static int g_check_count = 0;
+static int g_show_checklist = 0;
+static float g_settings_scroll = 0.0f;
+static float g_settings_need = 0.0f;
+
+/* Run the first-run probe and refresh both checklist surfaces
+ * (the Chat card and the Settings view). Called at startup and
+ * after every Settings save. The Eagle Ear model dir argument is
+ * NULL: the check probes the default location beside the app
+ * (Area B resolves its own configured model path internally; the
+ * probe has no accessor for it, a known seam). */
+static void run_first_run_checks(void) {
+    wchar_t wexe[1024];
+    char app_dir[1024] = "";
+    if (GetModuleFileNameW(NULL, wexe, 1024) > 0) {
+        wchar_t *slash = wcsrchr(wexe, L'\\');
+        if (slash) *slash = L'\0';
+        WideCharToMultiByte(CP_UTF8, 0, wexe, -1, app_dir,
+                            sizeof app_dir, NULL, NULL);
+    }
+    MtSettings s;
+    mt_settings_load(&s);
+    char repo_buf[1024], agent_buf[512];
+    MtFirstRunProbes probes;
+    mt_first_run_probe(&probes, app_dir, &s, NULL,
+                       repo_buf, sizeof repo_buf,
+                       agent_buf, sizeof agent_buf);
+    g_check_count = mt_first_run_run(&probes, g_checks,
+                                     MT_CHECK_COUNT);
+    mt_settings_view_set_checks(&g_settings_view, g_checks,
+                                g_check_count);
+    g_show_checklist =
+        !mt_first_run_blocking_pass(g_checks, g_check_count);
+}
+
+static void handle_settings_click(MtSettingsClick c) {
+    if (c == MT_SETTINGS_CLICK_PERMISSIONS) {
+        /* Area E's surface is the Chat prompt cards plus the
+         * rail permission controls; F never writes tether.conf. */
+        set_view(0);
+    } else if (c == MT_SETTINGS_CLICK_SAVED) {
+        run_first_run_checks();
+    }
     refresh();
 }
 
@@ -1400,6 +1463,15 @@ static void paint(void) {
     float area_x = RAIL_W + PAD;
     float area_w = W - area_x - PAD;
     float area_top = TITLE_H + 8.0f;
+    /* First-run checklist card (Area F): pinned at the top of
+     * the message area until every blocking check passes; the
+     * message stack anchors below it. */
+    if (g_show_checklist) {
+        float used = mt_settings_paint_checklist_card(
+            g_draw, g_checks, g_check_count, area_x, area_top,
+            area_w);
+        area_top += used + CARD_GAP;
+    }
     float area_bottom = H - INPUT_H - 4.0f;
     if (g_images && mt_images_count(g_images) > 0)
         area_bottom -= STRIP_H;
@@ -1621,12 +1693,22 @@ static void paint(void) {
         float py = TITLE_H + 8.0f;
         panels_paint(g_draw, px, py, W - px - PAD, H - py - PAD);
     } else {
+        /* Settings view (Area F): painted by the module into the
+         * content region, scrolled by re-painting above the
+         * region under its clip. */
         float px = RAIL_W + PAD;
         float py = TITLE_H + 8.0f;
-        mt_draw_text(g_draw,
-                     "Settings lands with the settings step; there "
-                     "is nothing to set here yet.",
-                     px, py, W - px - PAD, 20.0f, 13.0f, COL_DIM, 0);
+        float pw = W - px - PAD;
+        float ph = H - py - PAD;
+        float max_scroll = g_settings_need - ph;
+        if (max_scroll < 0.0f) max_scroll = 0.0f;
+        if (g_settings_scroll > max_scroll)
+            g_settings_scroll = max_scroll;
+        mt_draw_clip_begin(g_draw, px, py, pw, ph);
+        g_settings_need = mt_settings_paint(
+            g_draw, &g_settings_view, px, py - g_settings_scroll,
+            pw, ph);
+        mt_draw_clip_end(g_draw);
     }
 
     mt_draw_end(g_draw);
@@ -1702,6 +1784,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             perms_poll();
             sync_perm_cards();
             perms_get_mode(g_perm_mode, sizeof g_perm_mode);
+            mt_settings_view_init(&g_settings_view);
+            run_first_run_checks();
             voice_init(hwnd);
             SetFocus(g_edit);
             /* Resolve the active session and replay its turns as
@@ -1806,6 +1890,28 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int hv = -1;
             for (int i = 0; i < 6; i++)
                 if (PtInRect(&g_view_rects[i], pt)) hv = i;
+            if (g_view == 5) {
+                MtSettingsView *v = &g_settings_view;
+                int hs2 = (pt.x >= v->save_x &&
+                           pt.x <= v->save_x + v->save_w &&
+                           pt.y >= v->save_y &&
+                           pt.y <= v->save_y + v->save_h) ? 1 : 0;
+                int hi2 = (pt.x >= v->signin_x &&
+                           pt.x <= v->signin_x + v->signin_w &&
+                           pt.y >= v->signin_y &&
+                           pt.y <= v->signin_y + v->signin_h) ? 1 : 0;
+                int hp2 = (pt.x >= v->perm_x &&
+                           pt.x <= v->perm_x + v->perm_w &&
+                           pt.y >= v->perm_y &&
+                           pt.y <= v->perm_y + v->perm_h) ? 1 : 0;
+                if (hs2 != v->hover_save || hi2 != v->hover_signin ||
+                    hp2 != v->hover_perm) {
+                    v->hover_save = hs2;
+                    v->hover_signin = hi2;
+                    v->hover_perm = hp2;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+            }
             if (hb != g_hover_btn || hc != g_hover_connect ||
                 hu != g_hover_update || ht != g_hover_tool ||
                 hs != g_hover_stop || hm != g_hover_mic ||
@@ -1893,6 +1999,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             for (int i = 0; i < 6; i++) {
                 if (PtInRect(&g_view_rects[i], pt)) {
                     set_view(i);
+                    return 0;
+                }
+            }
+            if (g_view == 5) {
+                MtSettingsClick c = mt_settings_click(
+                    &g_settings_view, (float)pt.x, (float)pt.y);
+                if (c != MT_SETTINGS_CLICK_NONE) {
+                    handle_settings_click(c);
                     return 0;
                 }
             }
@@ -2162,6 +2276,38 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (msg == WM_KEYDOWN && view_hotkey(msg, wp)) return 0;
+            if (msg == WM_KEYDOWN && g_view == 5) {
+                /* Settings field keys (Area F). */
+                if (wp == VK_TAB) {
+                    mt_settings_key(&g_settings_view,
+                                    (GetKeyState(VK_SHIFT) & 0x8000)
+                                        ? MT_SETTINGS_KEY_SHIFT_TAB
+                                        : MT_SETTINGS_KEY_TAB);
+                    refresh();
+                    return 0;
+                }
+                if (wp == VK_RETURN) {
+                    handle_settings_click(mt_settings_key(
+                        &g_settings_view, MT_SETTINGS_KEY_ENTER));
+                    return 0;
+                }
+                if (wp == VK_ESCAPE) {
+                    mt_settings_key(&g_settings_view,
+                                    MT_SETTINGS_KEY_ESCAPE);
+                    refresh();
+                    return 0;
+                }
+                if (wp == VK_DELETE) {
+                    if (mt_settings_char(&g_settings_view, 127))
+                        refresh();
+                    return 0;
+                }
+                if (wp == VK_BACK) {
+                    if (mt_settings_char(&g_settings_view, 8))
+                        refresh();
+                    return 0;
+                }
+            }
             if (msg == WM_KEYDOWN && g_view >= 1 && g_view <= 4) {
                 int code = -1;
                 switch (wp) {
@@ -2186,9 +2332,23 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_CHAR:
+            if (g_view == 5 && wp >= 32 && wp != 127) {
+                if (mt_settings_char(&g_settings_view, (int)wp))
+                    refresh();
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_MOUSEWHEEL:
             if (g_view >= 1 && g_view <= 4) {
                 panels_wheel(GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA);
+                refresh();
+                return 0;
+            }
+            if (g_view == 5) {
+                int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                g_settings_scroll -= (float)delta / WHEEL_DELTA * 40.0f;
+                if (g_settings_scroll < 0.0f) g_settings_scroll = 0.0f;
                 refresh();
                 return 0;
             }

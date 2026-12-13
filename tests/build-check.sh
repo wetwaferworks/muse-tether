@@ -88,6 +88,15 @@ else
     fail "permissions model native test (see build/test-perms-latest.log)"
 fi
 
+echo "== settings and first-run, native unit test =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/test_settings \
+        tests/test_settings.c app/settings.c app/config.c server/core.c \
+        && ./build/test_settings > build/test-settings-latest.log 2>&1; then
+    pass "settings native test ($(tail -1 build/test-settings-latest.log))"
+else
+    fail "settings native test (see build/test-settings-latest.log)"
+fi
+
 echo "== voice matcher, native unit test =="
 if gcc -std=c17 -Wall -Wextra -O2 -I app -o build/test_voice \
         tests/test_voice.c app/voice_match.c \
@@ -102,7 +111,7 @@ if "$MG" -std=c17 -Wall -Wextra -O2 -mwindows -municode \
         -o build/muse-tether-app.exe \
         app/main.c app/tether.c app/update.c app/config.c app/agent.c \
         app/session.c app/image.c app/panels.c app/perms.c \
-        app/voice.c app/voice_match.c app/draw_d2d.c \
+        app/voice.c app/voice_match.c app/settings.c app/draw_d2d.c \
         server/json.c server/core.c \
         -ld2d1 -ldwrite -ldwmapi -lole32 -luser32 -lgdi32 -lwindowscodecs -lcomdlg32 -lshell32; then
     pass "app cross-compiles for Windows, warning-clean"
