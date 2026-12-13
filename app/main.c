@@ -1,4 +1,4 @@
-/* main.c - Muse Tether app shell (Windows).
+/* main.c - Muse Tether app (Windows).
  *
  * A borderless Win32 window in pure C. All drawing goes through the
  * house draw layer (draw.h); on Windows that layer is Direct2D and
@@ -7,22 +7,27 @@
  * message cards, one accent color, generous padding. The visual
  * reference was studied, not copied; this implementation is fresh.
  *
- * Phase 1 scope: the window opens, the layout draws, and the input
- * box works (a real Windows EDIT control, so selection, paste, and
- * editing behave from day one). Messages are kept locally in this
- * window only: the tether transport is not wired into the app yet,
- * and the shell says so in its own first message rather than
- * pretending otherwise.
+ * Phase 1.1 scope: the window has real, visible controls (minimize,
+ * maximize/restore, close, with hover states); the rail's Connect
+ * button starts tether-server.exe and joins it over stdio (see
+ * tether.c); the server's tools appear in the rail and run on click,
+ * their results landing as cards; the Check for updates button runs
+ * the developer-install self-update (see update.c). There is still
+ * no Muse conversation layer: typed messages get an honest status
+ * card, never a pretend reply.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <dwmapi.h>
+#include <objbase.h> /* CoInitializeEx, COINIT_* (MSVC needs this) */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "draw.h"
+#include "tether.h"
+#include "update.h"
 
 /* ---------- palette ---------- */
 static const MtColor COL_CANVAS = MT_COLOR(14, 19, 25);
@@ -33,6 +38,10 @@ static const MtColor COL_BORDER = MT_COLOR(38, 49, 63);
 static const MtColor COL_TEXT = MT_COLOR(230, 237, 243);
 static const MtColor COL_DIM = MT_COLOR(139, 152, 165);
 static const MtColor COL_ACCENT = MT_COLOR(76, 154, 255);
+static const MtColor COL_ACCENT_HOVER = MT_COLOR(102, 168, 255);
+static const MtColor COL_BTN_HOVER = MT_COLOR(43, 54, 68);
+static const MtColor COL_CLOSE_HOVER = MT_COLOR(232, 17, 35);
+static const MtColor COL_WHITE = MT_COLOR(255, 255, 255);
 
 /* ---------- layout ---------- */
 #define RAIL_W 220.0f
@@ -41,29 +50,43 @@ static const MtColor COL_ACCENT = MT_COLOR(76, 154, 255);
 #define PAD 16.0f
 #define CARD_PAD 12.0f
 #define CARD_GAP 10.0f
+#define BTN_W 46.0f
 #define EDGE 6 /* resize border, px */
 
 /* ---------- messages ---------- */
 #define MAX_MESSAGES 256
-#define MAX_MESSAGE_TEXT 1024
+#define MAX_MESSAGE_TEXT 8192
+
+#define KIND_TETHER 0 /* status and system cards */
+#define KIND_USER 1
+#define KIND_TOOL 2   /* a tool result, labeled with the tool's name */
 
 typedef struct {
-    int from_user;
+    int kind;
+    char label[48];
     char text[MAX_MESSAGE_TEXT];
 } Message;
 
 static Message g_messages[MAX_MESSAGES];
 static int g_message_count = 0;
 
-static void add_message(int from_user, const char *text) {
+static void add_message(int kind, const char *label, const char *text) {
     if (g_message_count >= MAX_MESSAGES) {
         memmove(&g_messages[0], &g_messages[1],
                 sizeof(Message) * (MAX_MESSAGES - 1));
         g_message_count = MAX_MESSAGES - 1;
     }
     Message *m = &g_messages[g_message_count++];
-    m->from_user = from_user;
-    snprintf(m->text, sizeof m->text, "%s", text ? text : "");
+    m->kind = kind;
+    snprintf(m->label, sizeof m->label, "%s", label ? label : "");
+    if (text && strlen(text) >= MAX_MESSAGE_TEXT) {
+        size_t keep = MAX_MESSAGE_TEXT - 40;
+        memcpy(m->text, text, keep);
+        snprintf(m->text + keep, sizeof m->text - keep,
+                 "\n... [truncated for display]");
+    } else {
+        snprintf(m->text, sizeof m->text, "%s", text ? text : "");
+    }
 }
 
 /* ---------- app state ---------- */
@@ -71,9 +94,45 @@ static HWND g_hwnd = NULL;
 static HWND g_edit = NULL;
 static MtDraw *g_draw = NULL;
 static HBRUSH g_edit_brush = NULL;
-static RECT g_btn_min = {0};
-static RECT g_btn_close = {0};
 static WNDPROC g_edit_proc = NULL;
+
+/* Window controls: rects are recomputed every paint. */
+static RECT g_btn_min = {0};
+static RECT g_btn_max = {0};
+static RECT g_btn_close = {0};
+static int g_hover_btn = 0; /* 0 none, 1 min, 2 max, 3 close */
+static int g_maximized = 0;
+static RECT g_restore_rect = {0};
+static int g_mouse_tracked = 0;
+
+/* Rail controls. */
+static RECT g_connect_rect = {0};
+static RECT g_update_rect = {0};
+static RECT g_tool_rects[TETHER_MAX_TOOLS];
+static int g_hover_connect = 0;
+static int g_hover_update = 0;
+static int g_hover_tool = -1;
+
+/* Tether state: 0 not connected, 1 connecting, 2 connected. */
+static int g_tstate = 0;
+static unsigned g_gen = 0;
+static TetherInfo g_info;
+static char g_status[1024] = "not connected";
+static int g_busy = 0;        /* a tool call is in flight */
+static int g_shell_armed = 0; /* next Enter in the box is a shell command */
+static int g_updating = 0;
+
+static void set_status(const char *text) {
+    snprintf(g_status, sizeof g_status, "%s", text ? text : "");
+}
+
+static void refresh(void) {
+    if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+}
+
+/* ---------- the input box ---------- */
+
+static void run_tool(const char *name); /* below */
 
 static void edit_send(void) {
     int len = GetWindowTextLengthW(g_edit);
@@ -85,21 +144,47 @@ static void edit_send(void) {
     char *utf8 = (char *)malloc((size_t)need);
     if (utf8) {
         WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, need, NULL, NULL);
-        add_message(1, utf8);
-        add_message(0, "The tether transport is not wired into the app yet "
-                       "(Phase 1), so this stayed local. The server already "
-                       "answers over stdio on this machine; the app joins it "
-                       "in the next step.");
+        if (g_shell_armed) {
+            g_shell_armed = 0;
+            add_message(KIND_USER, "You (shell_exec)", utf8);
+            if (tether_call_shell(utf8) == 0) {
+                g_busy = 1;
+            } else {
+                add_message(KIND_TETHER, "Tether",
+                            "That command was not sent: the tether is not "
+                            "connected, or another call is still running.");
+            }
+        } else {
+            add_message(KIND_USER, "You", utf8);
+            if (g_tstate == 2) {
+                add_message(KIND_TETHER, "Tether",
+                            "The tether is connected, but the Muse "
+                            "conversation layer is the next step, so that "
+                            "message was not sent to a Muse yet. The "
+                            "tools in the rail work now.");
+            } else {
+                add_message(KIND_TETHER, "Tether",
+                            "Not connected, so that went nowhere. Press "
+                            "Connect in the rail to start the tether "
+                            "server on this machine.");
+            }
+        }
         free(utf8);
     }
     free(wide);
     SetWindowTextW(g_edit, L"");
-    InvalidateRect(g_hwnd, NULL, FALSE);
+    refresh();
 }
 
 static LRESULT CALLBACK edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_KEYDOWN && wp == VK_RETURN) {
         edit_send();
+        return 0;
+    }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE && g_shell_armed) {
+        g_shell_armed = 0;
+        add_message(KIND_TETHER, "Tether", "Shell command cancelled.");
+        refresh();
         return 0;
     }
     if (msg == WM_CHAR && wp == '\r') return 0;
@@ -116,9 +201,175 @@ static void layout_edit(void) {
                  (int)w - 20, 24, SWP_NOZORDER);
 }
 
+/* ---------- tools ---------- */
+
+static void run_tool(const char *name) {
+    if (g_tstate != 2) return;
+    if (g_busy) {
+        add_message(KIND_TETHER, "Tether",
+                    "A tool call is already running; one at a time "
+                    "for now.");
+        refresh();
+        return;
+    }
+    if (strcmp(name, "shell_exec") == 0) {
+        g_shell_armed = 1;
+        add_message(KIND_TETHER, "Tether",
+                    "shell_exec runs a command on this machine, under "
+                    "the server's permission model. Type the command "
+                    "in the box below and press Enter. In ask-first "
+                    "mode the server records the request and refuses "
+                    "it unless a grant in grants.txt matches; nothing "
+                    "is silently allowed. Escape in the box cancels.");
+        SetFocus(g_edit);
+        refresh();
+        return;
+    }
+    int rc;
+    if (strcmp(name, "machine_status") == 0) {
+        rc = tether_call("machine_status", "{}");
+    } else if (strcmp(name, "read_journal") == 0) {
+        rc = tether_call("read_journal", "{\"lines\":50}");
+    } else if (strcmp(name, "repo_status") == 0) {
+        wchar_t wdir[1024];
+        char dir[2048];
+        dir[0] = '\0';
+        if (GetCurrentDirectoryW(1024, wdir))
+            WideCharToMultiByte(CP_UTF8, 0, wdir, -1, dir, sizeof dir,
+                                NULL, NULL);
+        rc = tether_call_repo_status(dir);
+    } else {
+        rc = tether_call(name, "{}");
+    }
+    if (rc == 0) {
+        g_busy = 1;
+    } else {
+        add_message(KIND_TETHER, "Tether",
+                    "That call did not start: the tether is not "
+                    "connected, or another call is still running.");
+    }
+    refresh();
+}
+
+/* ---------- connect / update buttons ---------- */
+
+static void on_connect_click(void) {
+    if (g_tstate == 1) return;
+    if (g_tstate == 2) {
+        tether_disconnect();
+        g_tstate = 0;
+        g_busy = 0;
+        g_shell_armed = 0;
+        set_status("not connected");
+        add_message(KIND_TETHER, "Tether",
+                    "Disconnected. The tether server was stopped; "
+                    "nothing reaches this machine now.");
+    } else {
+        g_gen = tether_start(g_hwnd);
+        if (g_gen == 0) {
+            set_status("the connection attempt could not start");
+        } else {
+            g_tstate = 1;
+            set_status("connecting...");
+        }
+    }
+    refresh();
+}
+
+static void on_update_click(void) {
+    if (g_updating) return;
+    if (g_tstate == 2) {
+        /* The rebuild replaces tether-server.exe too, and a running
+         * server cannot be replaced. */
+        tether_disconnect();
+        g_tstate = 0;
+        g_busy = 0;
+        g_shell_armed = 0;
+        set_status("not connected");
+        add_message(KIND_TETHER, "Tether",
+                    "Disconnected first: the update rebuild also "
+                    "replaces tether-server.exe, which cannot be "
+                    "overwritten while it is running.");
+    }
+    if (update_start(g_hwnd) == 0) {
+        g_updating = 1;
+    } else {
+        add_message(KIND_TETHER, "Update",
+                    "An update check is already running.");
+    }
+    refresh();
+}
+
+/* ---------- painting ---------- */
+
 static float card_height(MtDraw *d, const Message *m, float text_w) {
     float text_h = mt_measure_text(d, m->text, text_w, 14.0f, 0);
     return 16.0f + 6.0f + text_h + CARD_PAD * 2.0f;
+}
+
+/* Roughly centered label in a button: the draw layer measures
+ * heights, so centering uses a per-character estimate. */
+static void draw_button_label(const char *text, float x, float y, float w,
+                              float h, float size, MtColor color, int bold) {
+    float tw = (float)strlen(text) * size * 0.50f;
+    float tx = x + (w - tw) * 0.5f;
+    if (tx < x + 4.0f) tx = x + 4.0f;
+    mt_draw_text(g_draw, text, tx, y + (h - size) * 0.5f - 1.0f,
+                 w, size + 4.0f, size, color, bold);
+}
+
+static void paint_title_buttons(float W) {
+    float cy = TITLE_H * 0.5f;
+    g_btn_min.left = (LONG)(W - BTN_W * 3);
+    g_btn_min.top = 0;
+    g_btn_min.right = (LONG)(W - BTN_W * 2);
+    g_btn_min.bottom = (LONG)TITLE_H;
+    g_btn_max.left = (LONG)(W - BTN_W * 2);
+    g_btn_max.top = 0;
+    g_btn_max.right = (LONG)(W - BTN_W);
+    g_btn_max.bottom = (LONG)TITLE_H;
+    g_btn_close.left = (LONG)(W - BTN_W);
+    g_btn_close.top = 0;
+    g_btn_close.right = (LONG)W;
+    g_btn_close.bottom = (LONG)TITLE_H;
+
+    /* Minimize: a plain horizontal bar. */
+    if (g_hover_btn == 1)
+        mt_draw_fill_rect(g_draw, (float)g_btn_min.left, 0, BTN_W,
+                          TITLE_H - 1.0f, COL_BTN_HOVER);
+    float cx = ((float)g_btn_min.left + (float)g_btn_min.right) * 0.5f;
+    mt_draw_line(g_draw, cx - 5.0f, cy, cx + 5.0f, cy, COL_TEXT, 1.4f);
+
+    /* Maximize / restore: an outlined square, or two overlapping
+     * squares when the window is maximized. */
+    if (g_hover_btn == 2)
+        mt_draw_fill_rect(g_draw, (float)g_btn_max.left, 0, BTN_W,
+                          TITLE_H - 1.0f, COL_BTN_HOVER);
+    cx = ((float)g_btn_max.left + (float)g_btn_max.right) * 0.5f;
+    if (!g_maximized) {
+        mt_draw_stroke_round_rect(g_draw, cx - 5.0f, cy - 5.0f, 10.0f, 10.0f,
+                                  1.0f, COL_TEXT, 1.3f);
+    } else {
+        MtColor bg = (g_hover_btn == 2) ? COL_BTN_HOVER : COL_CANVAS;
+        mt_draw_stroke_round_rect(g_draw, cx - 2.0f, cy - 6.0f, 8.0f, 8.0f,
+                                  1.0f, COL_TEXT, 1.2f);
+        mt_draw_fill_rect(g_draw, cx - 6.0f, cy - 2.0f, 8.0f, 8.0f, bg);
+        mt_draw_stroke_round_rect(g_draw, cx - 6.0f, cy - 2.0f, 8.0f, 8.0f,
+                                  1.0f, COL_TEXT, 1.2f);
+    }
+
+    /* Close: a cross. Hover is the standard red. */
+    MtColor close_glyph = COL_TEXT;
+    if (g_hover_btn == 3) {
+        mt_draw_fill_rect(g_draw, (float)g_btn_close.left, 0, BTN_W,
+                          TITLE_H - 1.0f, COL_CLOSE_HOVER);
+        close_glyph = COL_WHITE;
+    }
+    cx = ((float)g_btn_close.left + (float)g_btn_close.right) * 0.5f;
+    mt_draw_line(g_draw, cx - 5.0f, cy - 5.0f, cx + 5.0f, cy + 5.0f,
+                 close_glyph, 1.4f);
+    mt_draw_line(g_draw, cx + 5.0f, cy - 5.0f, cx - 5.0f, cy + 5.0f,
+                 close_glyph, 1.4f);
 }
 
 static void paint(void) {
@@ -134,38 +385,99 @@ static void paint(void) {
     mt_draw_text(g_draw, "Muse Tether", PAD, 13.0f, 300.0f, 20.0f,
                  13.0f, COL_TEXT, 1);
     mt_draw_fill_rect(g_draw, 0, TITLE_H - 1.0f, W, 1.0f, COL_BORDER);
-    float btn_w = 46.0f;
-    g_btn_min.left = (LONG)(W - btn_w * 2);
-    g_btn_min.top = 0;
-    g_btn_min.right = (LONG)(W - btn_w);
-    g_btn_min.bottom = (LONG)TITLE_H;
-    g_btn_close.left = (LONG)(W - btn_w);
-    g_btn_close.top = 0;
-    g_btn_close.right = (LONG)W;
-    g_btn_close.bottom = (LONG)TITLE_H;
-    mt_draw_text(g_draw, "-", (float)g_btn_min.left + 18.0f, 8.0f, 20.0f, 20.0f,
-                 16.0f, COL_DIM, 0);
-    mt_draw_text(g_draw, "x", (float)g_btn_close.left + 18.0f, 10.0f, 20.0f, 20.0f,
-                 13.0f, COL_DIM, 0);
+    paint_title_buttons(W);
 
     /* Left rail */
     mt_draw_fill_rect(g_draw, 0, TITLE_H, RAIL_W, H - TITLE_H, COL_RAIL);
     mt_draw_fill_rect(g_draw, RAIL_W - 1.0f, TITLE_H, 1.0f, H - TITLE_H, COL_BORDER);
     float ry = TITLE_H + 20.0f;
     mt_draw_text(g_draw, "MUSE", PAD, ry, RAIL_W - PAD * 2, 20.0f, 15.0f, COL_ACCENT, 1);
-    ry += 22.0f;
+    ry += 24.0f;
     mt_draw_text(g_draw, "One Muse, on the other end of the tether.",
                  PAD, ry, RAIL_W - PAD * 2, 44.0f, 12.0f, COL_DIM, 0);
-    ry += 56.0f;
+    ry += 52.0f;
     mt_draw_fill_rect(g_draw, PAD, ry, RAIL_W - PAD * 2, 1.0f, COL_BORDER);
     ry += 14.0f;
     mt_draw_text(g_draw, "STATUS", PAD, ry, RAIL_W - PAD * 2, 16.0f, 11.0f, COL_DIM, 1);
     ry += 20.0f;
-    mt_draw_text(g_draw, "tether: not connected", PAD, ry,
-                 RAIL_W - PAD * 2, 18.0f, 12.0f, COL_TEXT, 0);
-    ry += 20.0f;
-    mt_draw_text(g_draw, "transport joins in the next step", PAD, ry,
-                 RAIL_W - PAD * 2, 18.0f, 12.0f, COL_DIM, 0);
+    float status_h = mt_measure_text(g_draw, g_status, RAIL_W - PAD * 2, 12.0f, 0);
+    if (status_h < 16.0f) status_h = 16.0f;
+    mt_draw_text(g_draw, g_status, PAD, ry, RAIL_W - PAD * 2,
+                 status_h + 4.0f, 12.0f, COL_TEXT, 0);
+    ry += status_h + 12.0f;
+
+    /* Connect / Disconnect */
+    g_connect_rect.left = (LONG)PAD;
+    g_connect_rect.top = (LONG)ry;
+    g_connect_rect.right = (LONG)(RAIL_W - PAD);
+    g_connect_rect.bottom = (LONG)(ry + 34.0f);
+    {
+        const char *label = (g_tstate == 2) ? "Disconnect"
+                          : (g_tstate == 1) ? "Connecting..."
+                                            : "Connect";
+        MtColor fill = COL_CARD;
+        MtColor label_col = COL_TEXT;
+        if (g_tstate == 0) {
+            fill = g_hover_connect ? COL_ACCENT_HOVER : COL_ACCENT;
+            label_col = COL_WHITE;
+        } else if (g_tstate == 2) {
+            fill = g_hover_connect ? COL_BTN_HOVER : COL_CARD;
+        } else {
+            label_col = COL_DIM;
+        }
+        mt_draw_fill_round_rect(g_draw, PAD, ry, RAIL_W - PAD * 2, 34.0f,
+                                8.0f, fill);
+        if (g_tstate == 2)
+            mt_draw_stroke_round_rect(g_draw, PAD, ry, RAIL_W - PAD * 2,
+                                      34.0f, 8.0f, COL_BORDER, 1.0f);
+        draw_button_label(label, PAD, ry, RAIL_W - PAD * 2, 34.0f, 13.0f,
+                          label_col, 1);
+    }
+    ry += 44.0f;
+
+    /* Check for updates */
+    g_update_rect.left = (LONG)PAD;
+    g_update_rect.top = (LONG)ry;
+    g_update_rect.right = (LONG)(RAIL_W - PAD);
+    g_update_rect.bottom = (LONG)(ry + 30.0f);
+    {
+        const char *label = g_updating ? "Checking for updates..."
+                                       : "Check for updates";
+        MtColor fill = (g_hover_update && !g_updating) ? COL_BTN_HOVER : COL_CARD;
+        mt_draw_fill_round_rect(g_draw, PAD, ry, RAIL_W - PAD * 2, 30.0f,
+                                8.0f, fill);
+        mt_draw_stroke_round_rect(g_draw, PAD, ry, RAIL_W - PAD * 2, 30.0f,
+                                  8.0f, COL_BORDER, 1.0f);
+        draw_button_label(label, PAD, ry, RAIL_W - PAD * 2, 30.0f, 12.0f,
+                          g_updating ? COL_DIM : COL_TEXT, 0);
+    }
+    ry += 46.0f;
+
+    /* Tools, when connected */
+    if (g_tstate == 2) {
+        mt_draw_fill_rect(g_draw, PAD, ry, RAIL_W - PAD * 2, 1.0f, COL_BORDER);
+        ry += 12.0f;
+        mt_draw_text(g_draw, "TOOLS", PAD, ry, RAIL_W - PAD * 2, 16.0f,
+                     11.0f, COL_DIM, 1);
+        ry += 18.0f;
+        mt_draw_text(g_draw, g_busy ? "one call at a time"
+                                    : "click a tool to run it",
+                     PAD, ry, RAIL_W - PAD * 2, 16.0f, 11.0f, COL_DIM, 0);
+        ry += 20.0f;
+        for (int i = 0; i < g_info.tool_count && i < TETHER_MAX_TOOLS; i++) {
+            g_tool_rects[i].left = (LONG)PAD;
+            g_tool_rects[i].top = (LONG)ry;
+            g_tool_rects[i].right = (LONG)(RAIL_W - PAD);
+            g_tool_rects[i].bottom = (LONG)(ry + 26.0f);
+            if (g_hover_tool == i && !g_busy)
+                mt_draw_fill_round_rect(g_draw, PAD, ry, RAIL_W - PAD * 2,
+                                        26.0f, 6.0f, COL_BTN_HOVER);
+            mt_draw_text(g_draw, g_info.tools[i], PAD + 8.0f, ry + 5.0f,
+                         RAIL_W - PAD * 2 - 8.0f, 18.0f, 12.5f,
+                         g_busy ? COL_DIM : COL_TEXT, 0);
+            ry += 28.0f;
+        }
+    }
 
     /* Message area, bottom-anchored like a chat */
     float area_x = RAIL_W + PAD;
@@ -186,10 +498,10 @@ static void paint(void) {
         float h = card_height(g_draw, m, text_w);
         if (y + h >= area_top && y <= area_bottom) {
             mt_draw_fill_round_rect(g_draw, area_x, y, area_w, h, 10.0f,
-                                    m->from_user ? COL_CARD_USER : COL_CARD);
-            mt_draw_text(g_draw, m->from_user ? "You" : "Muse",
+                                    m->kind == KIND_USER ? COL_CARD_USER : COL_CARD);
+            mt_draw_text(g_draw, m->label,
                          area_x + CARD_PAD, y + CARD_PAD, text_w, 16.0f,
-                         11.0f, m->from_user ? COL_ACCENT : COL_DIM, 1);
+                         11.0f, m->kind == KIND_TETHER ? COL_DIM : COL_ACCENT, 1);
             mt_draw_text(g_draw, m->text, area_x + CARD_PAD,
                          y + CARD_PAD + 22.0f, text_w, h, 14.0f, COL_TEXT, 0);
         }
@@ -201,10 +513,49 @@ static void paint(void) {
     float ix = RAIL_W + PAD;
     float iy = H - INPUT_H + 12.0f;
     float iw = W - ix - PAD;
+    if (g_shell_armed) {
+        const char *hint = "shell_exec: type a command, Enter runs it, Escape cancels";
+        mt_draw_text(g_draw, hint, ix + iw - 430.0f, iy - 18.0f, 430.0f,
+                     14.0f, 11.0f, COL_DIM, 0);
+    }
     mt_draw_fill_round_rect(g_draw, ix, iy, iw, 40.0f, 10.0f, COL_CARD);
     mt_draw_stroke_round_rect(g_draw, ix, iy, iw, 40.0f, 10.0f, COL_BORDER, 1.0f);
 
     mt_draw_end(g_draw);
+}
+
+/* ---------- window controls ---------- */
+
+static void toggle_maximize(void) {
+    if (!g_maximized) {
+        GetWindowRect(g_hwnd, &g_restore_rect);
+        RECT wa;
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+        SetWindowPos(g_hwnd, NULL, wa.left, wa.top,
+                     wa.right - wa.left, wa.bottom - wa.top, SWP_NOZORDER);
+        g_maximized = 1;
+    } else {
+        SetWindowPos(g_hwnd, NULL, g_restore_rect.left, g_restore_rect.top,
+                     g_restore_rect.right - g_restore_rect.left,
+                     g_restore_rect.bottom - g_restore_rect.top,
+                     SWP_NOZORDER);
+        g_maximized = 0;
+    }
+    refresh();
+}
+
+static int button_at(POINT pt) {
+    if (PtInRect(&g_btn_close, pt)) return 3;
+    if (PtInRect(&g_btn_max, pt)) return 2;
+    if (PtInRect(&g_btn_min, pt)) return 1;
+    return 0;
+}
+
+static int tool_at(POINT pt) {
+    if (g_tstate != 2) return -1;
+    for (int i = 0; i < g_info.tool_count && i < TETHER_MAX_TOOLS; i++)
+        if (PtInRect(&g_tool_rects[i], pt)) return i;
+    return -1;
 }
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -249,34 +600,170 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ScreenToClient(hwnd, &pt);
             RECT rc;
             GetClientRect(hwnd, &rc);
-            if (pt.y <= EDGE) {
-                if (pt.x <= EDGE) return HTTOPLEFT;
-                if (pt.x >= rc.right - EDGE) return HTTOPRIGHT;
-                return HTTOP;
+            if (!g_maximized) {
+                if (pt.y <= EDGE) {
+                    if (pt.x <= EDGE) return HTTOPLEFT;
+                    if (pt.x >= rc.right - EDGE) return HTTOPRIGHT;
+                    return HTTOP;
+                }
+                if (pt.y >= rc.bottom - EDGE) {
+                    if (pt.x <= EDGE) return HTBOTTOMLEFT;
+                    if (pt.x >= rc.right - EDGE) return HTBOTTOMRIGHT;
+                    return HTBOTTOM;
+                }
+                if (pt.x <= EDGE) return HTLEFT;
+                if (pt.x >= rc.right - EDGE) return HTRIGHT;
             }
-            if (pt.y >= rc.bottom - EDGE) {
-                if (pt.x <= EDGE) return HTBOTTOMLEFT;
-                if (pt.x >= rc.right - EDGE) return HTBOTTOMRIGHT;
-                return HTBOTTOM;
-            }
-            if (pt.x <= EDGE) return HTLEFT;
-            if (pt.x >= rc.right - EDGE) return HTRIGHT;
             if (pt.y < (LONG)TITLE_H && pt.x < g_btn_min.left) return HTCAPTION;
             return HTCLIENT;
         }
+        case WM_NCLBUTTONDBLCLK:
+            if (wp == HTCAPTION) {
+                toggle_maximize();
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_MOUSEMOVE: {
+            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            if (!g_mouse_tracked) {
+                TRACKMOUSEEVENT tme;
+                memset(&tme, 0, sizeof tme);
+                tme.cbSize = sizeof tme;
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&tme);
+                g_mouse_tracked = 1;
+            }
+            int hb = button_at(pt);
+            int hc = PtInRect(&g_connect_rect, pt) ? 1 : 0;
+            int hu = PtInRect(&g_update_rect, pt) ? 1 : 0;
+            int ht = tool_at(pt);
+            if (hb != g_hover_btn || hc != g_hover_connect ||
+                hu != g_hover_update || ht != g_hover_tool) {
+                g_hover_btn = hb;
+                g_hover_connect = hc;
+                g_hover_update = hu;
+                g_hover_tool = ht;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            g_mouse_tracked = 0;
+            if (g_hover_btn || g_hover_connect || g_hover_update ||
+                g_hover_tool != -1) {
+                g_hover_btn = 0;
+                g_hover_connect = 0;
+                g_hover_update = 0;
+                g_hover_tool = -1;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
         case WM_LBUTTONDOWN: {
             POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
             if (PtInRect(&g_btn_close, pt)) {
                 DestroyWindow(hwnd);
                 return 0;
             }
+            if (PtInRect(&g_btn_max, pt)) {
+                toggle_maximize();
+                return 0;
+            }
             if (PtInRect(&g_btn_min, pt)) {
                 ShowWindow(hwnd, SW_MINIMIZE);
                 return 0;
             }
+            if (PtInRect(&g_connect_rect, pt)) {
+                on_connect_click();
+                return 0;
+            }
+            if (PtInRect(&g_update_rect, pt)) {
+                on_update_click();
+                return 0;
+            }
+            int t = tool_at(pt);
+            if (t >= 0) {
+                run_tool(g_info.tools[t]);
+                return 0;
+            }
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
+        case WM_TETHER_CONNECTED: {
+            TetherInfo *info = (TetherInfo *)lp;
+            if (info) {
+                if (info->generation == g_gen) {
+                    if (info->ok) {
+                        g_tstate = 2;
+                        g_info = *info;
+                        char st[256];
+                        snprintf(st, sizeof st, "connected\nserver: %s %s",
+                                 info->server_name, info->server_version);
+                        set_status(st);
+                        char card[512];
+                        snprintf(card, sizeof card,
+                                 "Connected to the tether server (%s %s). "
+                                 "Its tools are listed in the rail; click "
+                                 "one to run it here.",
+                                 info->server_name, info->server_version);
+                        add_message(KIND_TETHER, "Tether", card);
+                    } else {
+                        g_tstate = 0;
+                        set_status(info->error);
+                        add_message(KIND_TETHER, "Tether", info->error);
+                    }
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+                free(info);
+            }
+            return 0;
+        }
+        case WM_TETHER_RESULT: {
+            TetherCallResult *res = (TetherCallResult *)lp;
+            if (res) {
+                if (res->generation == g_gen && g_tstate == 2) {
+                    g_busy = 0;
+                    add_message(KIND_TOOL, res->tool,
+                                res->text ? res->text : "");
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+                free(res->text);
+                free(res);
+            }
+            return 0;
+        }
+        case WM_TETHER_GONE:
+            if ((unsigned)wp == g_gen && g_tstate == 2) {
+                g_tstate = 0;
+                g_busy = 0;
+                g_shell_armed = 0;
+                set_status("the tether server stopped\n"
+                           "Press Connect to start it again.");
+                add_message(KIND_TETHER, "Tether",
+                            "The tether server stopped. Press Connect "
+                            "in the rail to start it again.");
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        case WM_TETHER_UPDATE_STEP: {
+            char *text = (char *)lp;
+            if (text) {
+                add_message(KIND_TETHER, "Update", text);
+                free(text);
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
+        case WM_TETHER_UPDATE_DONE:
+            g_updating = 0;
+            if (wp == UPDATE_RELAUNCHING) {
+                /* The new binary is already starting; step aside. */
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
         case WM_DESTROY:
+            tether_disconnect();
             if (g_draw) mt_draw_destroy(g_draw);
             if (g_edit_brush) DeleteObject(g_edit_brush);
             PostQuitMessage(0);
@@ -291,17 +778,39 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show) {
     SetProcessDPIAware();
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
-    add_message(0, "Good day. This is the Muse Tether shell: one window, "
-                   "one Muse, nothing in between. The tether transport "
-                   "joins this window in the next step; until then, "
-                   "messages you type stay in this window only.");
+    /* After a self-update relaunch, the previous binary sits beside
+     * this one as muse-tether-app.old.exe. It is not running (this
+     * is), so remove it. Best effort: a locked leftover is harmless
+     * and the next update replaces it anyway. */
+    {
+        wchar_t self[1024];
+        if (GetModuleFileNameW(NULL, self, 1024)) {
+            wchar_t oldp[1040];
+            _snwprintf(oldp, 1040, L"%s", self);
+            size_t n = wcslen(oldp);
+            if (n > 4 && _wcsicmp(oldp + n - 4, L".exe") == 0)
+                oldp[n - 4] = L'\0';
+            size_t m = wcslen(oldp);
+            _snwprintf(oldp + m, 1040 - m, L".old.exe");
+            DeleteFileW(oldp);
+        }
+    }
+
+    add_message(KIND_TETHER, "Tether",
+                "Good day. This is the Muse Tether window: one window, "
+                "one Muse, nothing in between. Press Connect in the "
+                "rail to start the tether server on this machine, then "
+                "click a tool in the rail to run it. The Muse "
+                "conversation layer is the next step; until it lands, "
+                "typed messages stay in this window and the shell "
+                "tells you so.");
 
     WNDCLASSW wc;
     memset(&wc, 0, sizeof wc);
-    wc.style = CS_DROPSHADOW;
+    wc.style = CS_DROPSHADOW | CS_DBLCLKS;
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = inst;
-    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512)); /* IDC_ARROW */
     wc.lpszClassName = L"MuseTetherApp";
     RegisterClassW(&wc);
 

@@ -16,6 +16,10 @@ if(WIN32)
     # house draw layer (app/draw.h, app/draw_d2d.c).
     add_executable(muse-tether-app WIN32
         app/main.c
-        app/draw_d2d.c)
+        app/tether.c
+        app/update.c
+        app/draw_d2d.c
+        server/json.c
+        server/core.c)
     target_link_libraries(muse-tether-app PRIVATE d2d1 dwrite dwmapi ole32)
 endif()
