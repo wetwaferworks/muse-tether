@@ -38,6 +38,7 @@
 #include "agent.h"
 #include "session.h"
 #include "image.h"
+#include "panels.h"
 #include "voice.h"
 
 /* ---------- palette ---------- */
@@ -150,6 +151,20 @@ static int g_hover_stop = 0;
  * committed. */
 static RECT g_mic_rect = {0};
 static int g_hover_mic = 0;
+
+/* Views (Area D wiring): 0 Chat, 1 Sessions, 2 Files, 3 Journal,
+ * 4 Activity, 5 Settings. The rail switcher is six entries
+ * (integration-d's recommendation, adopted): Chat, Sessions,
+ * Files, Journal, Activity, Settings on Ctrl+1..6. */
+static int g_view = 0;
+static RECT g_view_rects[6];
+static int g_hover_view = -1;
+static const char *const VIEW_NAMES[6] = {
+    "Chat", "Sessions", "Files", "Journal", "Activity", "Settings"
+};
+
+static void set_view(int v); /* defined with the panels wiring */
+static int view_hotkey(UINT msg, WPARAM wp);
 
 /* Image attachments (Area C). The pending list, the Attach
  * button, the thumbnail strip above the input, and a small bitmap
@@ -519,6 +534,7 @@ static int voice_hotkey(UINT msg, WPARAM wp) {
 }
 
 static LRESULT CALLBACK edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (view_hotkey(msg, wp)) return 0;
     if (voice_hotkey(msg, wp)) {
         voice_toggle();
         return 0;
@@ -563,6 +579,96 @@ static void layout_edit(void) {
     if (g_agent_running) w -= 84.0f;
     SetWindowPos(g_edit, NULL, (int)x + 10 + (int)MIC_W + 6, (int)y + 8,
                  (int)w - 20 - (int)MIC_W - 6, 24, SWP_NOZORDER);
+}
+
+/* ---------- panels wiring (Area D) ---------- */
+
+static void set_view(int v) {
+    if (v == g_view) { refresh(); return; }
+    g_view = v;
+    if (v >= 1 && v <= 4) {
+        static const PanelsView map[5] = {
+            PANELS_VIEW_SESSIONS, PANELS_VIEW_SESSIONS,
+            PANELS_VIEW_FILES, PANELS_VIEW_JOURNAL,
+            PANELS_VIEW_ACTIVITY
+        };
+        panels_set_view(map[v]);
+        ShowWindow(g_edit, SW_HIDE);
+    } else if (v == 5) {
+        ShowWindow(g_edit, SW_HIDE);
+    } else {
+        ShowWindow(g_edit, SW_SHOW);
+        layout_edit();
+    }
+    refresh();
+}
+
+/* Make `id` the live session: swap the id, clear the message
+ * list, and replay its turns (the WM_CREATE load, reused). */
+static void load_session_into_view(const char *id) {
+    snprintf(g_session_id, sizeof g_session_id, "%s", id);
+    g_message_count = 0;
+    g_agent_card = -1;
+    MtSessionTurn *turns = NULL;
+    int n = 0;
+    if (mt_session_load(g_session_id, &turns, &n)) {
+        for (int i = 0; i < n; i++) {
+            MtSessionTurn *t = &turns[i];
+            int kind = KIND_TETHER;
+            if (strcmp(t->role, "user") == 0) kind = KIND_USER;
+            else if (strcmp(t->role, "assistant") == 0) kind = KIND_AGENT;
+            else if (strcmp(t->role, "tool") == 0) kind = KIND_TOOL;
+            add_message_image(kind, t->label, t->text, t->image);
+        }
+        mt_session_free(turns, n);
+    }
+}
+
+static void handle_panels_action(const PanelsAction *act) {
+    if (act->kind == PANELS_ACTION_NEW_SESSION) {
+        if (g_agent_running) {
+            set_view(0);
+            add_message(KIND_TETHER, "Tether",
+                        "An agent reply is still running; Stop ends "
+                        "it before a new session can start.");
+            refresh();
+            return;
+        }
+        char id[64];
+        if (mt_session_create(id, sizeof id)) {
+            mt_config_set("active_session", id);
+            load_session_into_view(id);
+            set_view(0);
+            add_message(KIND_TETHER, "Tether",
+                        "New session started. Earlier sessions are "
+                        "under Sessions in the rail.");
+            refresh();
+        }
+    } else if (act->kind == PANELS_ACTION_LOAD_SESSION) {
+        if (g_agent_running) {
+            set_view(0);
+            add_message(KIND_TETHER, "Tether",
+                        "An agent reply is still running; Stop ends "
+                        "it before another session can load.");
+            refresh();
+            return;
+        }
+        mt_config_set("active_session", act->session_id);
+        load_session_into_view(act->session_id);
+        set_view(0);
+    }
+}
+
+/* Ctrl+1..6 view switching, shared by the window and the edit
+ * control (whoever has focus gets the key first). */
+static int view_hotkey(UINT msg, WPARAM wp) {
+    if (msg != WM_KEYDOWN) return 0;
+    if (!(GetKeyState(VK_CONTROL) & 0x8000)) return 0;
+    if (wp >= '1' && wp <= '6') {
+        set_view((int)(wp - '1'));
+        return 1;
+    }
+    return 0;
 }
 
 /* ---------- voice (Area B) ---------- */
@@ -897,6 +1003,24 @@ static void paint(void) {
     ry += 52.0f;
     mt_draw_fill_rect(g_draw, PAD, ry, RAIL_W - PAD * 2, 1.0f, COL_BORDER);
     ry += 14.0f;
+    /* View switcher (Area D): six entries, Ctrl+1..6. */
+    for (int i = 0; i < 6; i++) {
+        g_view_rects[i].left = (LONG)PAD;
+        g_view_rects[i].top = (LONG)ry;
+        g_view_rects[i].right = (LONG)(RAIL_W - PAD);
+        g_view_rects[i].bottom = (LONG)(ry + 24.0f);
+        if (g_view == i)
+            mt_draw_fill_round_rect(g_draw, PAD, ry, RAIL_W - PAD * 2,
+                                    24.0f, 6.0f, COL_ACCENT);
+        else if (g_hover_view == i)
+            mt_draw_fill_round_rect(g_draw, PAD, ry, RAIL_W - PAD * 2,
+                                    24.0f, 6.0f, COL_BTN_HOVER);
+        mt_draw_text(g_draw, VIEW_NAMES[i], PAD + 8.0f, ry + 4.0f,
+                     RAIL_W - PAD * 2 - 8.0f, 16.0f, 12.5f,
+                     g_view == i ? COL_WHITE : COL_TEXT, 0);
+        ry += 26.0f;
+    }
+    ry += 8.0f;
     mt_draw_text(g_draw, "STATUS", PAD, ry, RAIL_W - PAD * 2, 16.0f, 11.0f, COL_DIM, 1);
     ry += 20.0f;
     float status_h = mt_measure_text(g_draw, g_status, RAIL_W - PAD * 2, 12.0f, 0);
@@ -979,6 +1103,7 @@ static void paint(void) {
         }
     }
 
+    if (g_view == 0) {
     /* Message area, bottom-anchored like a chat */
     float area_x = RAIL_W + PAD;
     float area_w = W - area_x - PAD;
@@ -1128,6 +1253,18 @@ static void paint(void) {
         g_stop_rect.left = g_stop_rect.top = 0;
         g_stop_rect.right = g_stop_rect.bottom = 0;
     }
+    } else if (g_view >= 1 && g_view <= 4) {
+        float px = RAIL_W + PAD;
+        float py = TITLE_H + 8.0f;
+        panels_paint(g_draw, px, py, W - px - PAD, H - py - PAD);
+    } else {
+        float px = RAIL_W + PAD;
+        float py = TITLE_H + 8.0f;
+        mt_draw_text(g_draw,
+                     "Settings lands with the settings step; there "
+                     "is nothing to set here yet.",
+                     px, py, W - px - PAD, 20.0f, 13.0f, COL_DIM, 0);
+    }
 
     mt_draw_end(g_draw);
 }
@@ -1197,6 +1334,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             /* Voice (Area B): never fails the app; the current
              * status arrives as WM_VOICE_STATUS. */
             g_images = mt_images_create();
+            panels_init();
             voice_init(hwnd);
             SetFocus(g_edit);
             /* Resolve the active session and replay its turns as
@@ -1298,10 +1436,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                          ? 1 : 0;
             int hm = PtInRect(&g_mic_rect, pt) ? 1 : 0;
             int ha = PtInRect(&g_attach_rect, pt) ? 1 : 0;
+            int hv = -1;
+            for (int i = 0; i < 6; i++)
+                if (PtInRect(&g_view_rects[i], pt)) hv = i;
             if (hb != g_hover_btn || hc != g_hover_connect ||
                 hu != g_hover_update || ht != g_hover_tool ||
                 hs != g_hover_stop || hm != g_hover_mic ||
-                ha != g_hover_attach) {
+                ha != g_hover_attach || hv != g_hover_view) {
                 g_hover_btn = hb;
                 g_hover_connect = hc;
                 g_hover_update = hu;
@@ -1309,6 +1450,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_hover_stop = hs;
                 g_hover_mic = hm;
                 g_hover_attach = ha;
+                g_hover_view = hv;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -1317,7 +1459,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_mouse_tracked = 0;
             if (g_hover_btn || g_hover_connect || g_hover_update ||
                 g_hover_tool != -1 || g_hover_stop || g_hover_mic ||
-                g_hover_attach) {
+                g_hover_attach || g_hover_view != -1) {
                 g_hover_btn = 0;
                 g_hover_connect = 0;
                 g_hover_update = 0;
@@ -1325,6 +1467,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_hover_stop = 0;
                 g_hover_mic = 0;
                 g_hover_attach = 0;
+                g_hover_view = -1;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -1372,10 +1515,25 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 voice_toggle();
                 return 0;
             }
+            for (int i = 0; i < 6; i++) {
+                if (PtInRect(&g_view_rects[i], pt)) {
+                    set_view(i);
+                    return 0;
+                }
+            }
             int t = tool_at(pt);
             if (t >= 0) {
                 run_tool(g_info.tools[t]);
                 return 0;
+            }
+            if (g_view >= 1 && g_view <= 4) {
+                PanelsAction act;
+                memset(&act, 0, sizeof act);
+                if (panels_click((float)pt.x, (float)pt.y, &act)) {
+                    handle_panels_action(&act);
+                    refresh();
+                    return 0;
+                }
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
@@ -1576,6 +1734,37 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 voice_toggle();
                 return 0;
             }
+            if (msg == WM_KEYDOWN && view_hotkey(msg, wp)) return 0;
+            if (msg == WM_KEYDOWN && g_view >= 1 && g_view <= 4) {
+                int code = -1;
+                switch (wp) {
+                    case VK_UP: code = PANELS_KEY_UP; break;
+                    case VK_DOWN: code = PANELS_KEY_DOWN; break;
+                    case VK_PRIOR: code = PANELS_KEY_PAGE_UP; break;
+                    case VK_NEXT: code = PANELS_KEY_PAGE_DOWN; break;
+                    case VK_HOME: code = PANELS_KEY_HOME; break;
+                    case VK_END: code = PANELS_KEY_END; break;
+                    case VK_RETURN: code = PANELS_KEY_ENTER; break;
+                    case VK_F5: code = PANELS_KEY_REFRESH; break;
+                    default: break;
+                }
+                if (code >= 0) {
+                    PanelsAction act;
+                    memset(&act, 0, sizeof act);
+                    if (panels_key(code, &act)) {
+                        handle_panels_action(&act);
+                        refresh();
+                        return 0;
+                    }
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_MOUSEWHEEL:
+            if (g_view >= 1 && g_view <= 4) {
+                panels_wheel(GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA);
+                refresh();
+                return 0;
+            }
             return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_VOICE_PARTIAL: {
             char *preview = (char *)lp;
@@ -1627,6 +1816,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             voice_shutdown();
             agent_shutdown();
             tether_disconnect();
+            panels_shutdown();
             if (g_images) mt_images_destroy(g_images);
             for (int i = 0; i < 32; i++)
                 if (g_bmp_cache[i].bmp)
