@@ -418,6 +418,34 @@ time). Build check and the smoke suites green after each
 integration; main pushed after each. Branches: phase2/t, phase2/l,
 phase2/g, phase2/d. No branch deletions, no force pushes.
 
+### Landed state (December 13, 2026, first Phase 2 campaign)
+
+- **Foundation: landed** on main (5d0ba1a) — this spec, dispatch
+  extraction, generalized gate, confinement, config extension.
+- **Area L (listener): landed and integrated** (branch phase2/l;
+  main 21b0392 including the ws2_32/iphlpapi link wiring). Native
+  and MinGW builds warning-clean; smoke-listener 21/24, with the
+  3 open checks asserting Area T's tools.c wiring (machine_status
+  listener line, four-field tailnet request line), expected green
+  when T lands and the suite is re-run.
+- **Area G (app gates): landed and integrated** (branch phase2/g;
+  main 5a09eea including the coordinator's main.c wiring per
+  docs/integration-g.md). Perms suite 139 checks, 0 failures;
+  build check all green. One coordinator choice recorded: the
+  listener line populates on the first machine_status run after
+  Connect rather than an auto-run at Connect.
+- **Area T (tool suite): INCOMPLETE.** The crew stopped at the
+  execution-risk gate on its clone and declined the pre-relayed
+  authorization, asking for JD's fresh plain-words go-ahead
+  relayed as a new instruction. Nothing was written, committed,
+  or pushed. list_dir/read_file/write_file/run_build/
+  capture_screen do not exist yet; shell_exec still uses the
+  legacy gate wrapper; tools/list still carries four tools.
+- **Area D (client record): written, not committed.** The crew
+  completed docs/TAILNET-CLIENT.md but declined to run git
+  inside its clone after the same notice; the document is held
+  outside the repo pending the same fresh go-ahead.
+
 ## 9. What awaits JD's workstation (expected, stated now)
 
 The listener on the real tailnet (a 100.64/10 bind on the
