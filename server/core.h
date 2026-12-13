@@ -24,6 +24,19 @@ typedef enum {
     PERM_ALWAYS_ALLOW = 1
 } PermissionMode;
 
+/* Phase 2 config limits (docs/PHASE2.md section 2.3). */
+#define TETHER_MAX_ROOTS 8
+#define TETHER_MAX_BUILDS 16
+#define TETHER_BUILD_NAME_MAX 64
+#define TETHER_BUILD_CMD_MAX 512
+#define TETHER_TOKEN_MAX 128
+#define TETHER_DEFAULT_LISTEN_PORT 8737
+
+typedef struct {
+    char name[TETHER_BUILD_NAME_MAX];
+    char command[TETHER_BUILD_CMD_MAX];
+} TetherBuildCmd;
+
 typedef struct {
     char data_dir[TETHER_PATH_MAX];
     char journal_path[TETHER_PATH_MAX];
@@ -32,6 +45,15 @@ typedef struct {
     char stop_path[TETHER_PATH_MAX];
     char conf_path[TETHER_PATH_MAX];
     PermissionMode permission_mode;
+    /* Phase 2: file-tool roots (canonicalized at load), the
+     * run_build command table, and the tailnet listener settings. */
+    char file_roots[TETHER_MAX_ROOTS][TETHER_PATH_MAX];
+    int file_root_count;
+    TetherBuildCmd builds[TETHER_MAX_BUILDS];
+    int build_count;
+    int listen_enabled;
+    int listen_port;
+    char pairing_token[TETHER_TOKEN_MAX];
 } TetherConfig;
 
 /* Resolve paths and load tether.conf. Creates the data directory when
@@ -53,6 +75,27 @@ int tether_kill_switch_engaged(const TetherConfig *cfg);
  * Returns 1 when the command may run. In ask-first mode without a
  * matching grant, records the pending request and returns 0. */
 int tether_permission_check(const TetherConfig *cfg, const char *command);
+
+/* Permission check for a gate subject arriving from a connection
+ * origin ("stdio" or "tailnet"). Identical semantics to
+ * tether_permission_check, but the recorded request line carries
+ * the origin as a fourth field (docs/PHASE2.md section 2.4):
+ *   <ts>\tPENDING\t<origin>\t<subject>\n
+ * Legacy three-field lines mean a stdio shell_exec request. */
+int tether_permission_check_from(const TetherConfig *cfg,
+                                 const char *origin,
+                                 const char *subject);
+
+/* Canonicalize an existing path (resolves ".", "..", and, on
+ * POSIX, symlinks via realpath). Returns 1 on success. */
+int tether_canonicalize(const char *path, char *out, size_t out_len);
+
+/* Canonicalize path (the leaf itself may not exist yet: its parent
+ * is canonicalized and the leaf re-joined) and verify the result
+ * lies inside one of cfg's file_roots (boundary-aware). On success
+ * the canonical path is in out and 1 is returned. Fails closed. */
+int tether_confine_path(const TetherConfig *cfg, const char *path,
+                        char *out, size_t out_len);
 
 /* Run a command through the platform shell, capturing combined
  * stdout/stderr into out (NUL-terminated, capped at out_len-1 bytes).

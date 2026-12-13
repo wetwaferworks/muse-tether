@@ -9,7 +9,9 @@ add_executable(tether-server
     server/main.c
     server/core.c
     server/tools.c
-    server/json.c)
+    server/json.c
+    server/dispatch.c
+    server/listener.c)
 
 if(WIN32)
     # The Tether app: native Win32, Direct2D + DirectWrite through the

@@ -120,10 +120,16 @@ int tether_config_load(TetherConfig *cfg) {
     join_path(cfg->stop_path, sizeof cfg->stop_path, cfg->data_dir, "tether.stop");
     join_path(cfg->conf_path, sizeof cfg->conf_path, cfg->data_dir, "tether.conf");
 
-    /* tether.conf: key=value lines. Only permission_mode is read in v1. */
+    cfg->listen_enabled = 0;
+    cfg->listen_port = TETHER_DEFAULT_LISTEN_PORT;
+    cfg->pairing_token[0] = '\0';
+    cfg->file_root_count = 0;
+    cfg->build_count = 0;
+
+    /* tether.conf: key=value lines (docs/PHASE2.md section 2.3). */
     FILE *f = fopen(cfg->conf_path, "r");
     if (f) {
-        char line[512];
+        char line[1024];
         while (fgets(line, sizeof line, f)) {
             char *eq = strchr(line, '=');
             if (!eq) continue;
@@ -135,6 +141,27 @@ int tether_config_load(TetherConfig *cfg) {
             if (strcmp(key, "permission_mode") == 0) {
                 if (strcmp(val, "always-allow") == 0) cfg->permission_mode = PERM_ALWAYS_ALLOW;
                 else if (strcmp(val, "ask-first") == 0) cfg->permission_mode = PERM_ASK_FIRST;
+            } else if (strcmp(key, "file_root") == 0) {
+                if (*val && cfg->file_root_count < TETHER_MAX_ROOTS) {
+                    copy_str(cfg->file_roots[cfg->file_root_count],
+                             TETHER_PATH_MAX, val);
+                    cfg->file_root_count++;
+                }
+            } else if (strncmp(key, "build.", 6) == 0 && key[6]) {
+                if (*val && cfg->build_count < TETHER_MAX_BUILDS) {
+                    TetherBuildCmd *b = &cfg->builds[cfg->build_count];
+                    copy_str(b->name, sizeof b->name, key + 6);
+                    copy_str(b->command, sizeof b->command, val);
+                    cfg->build_count++;
+                }
+            } else if (strcmp(key, "listen") == 0) {
+                if (strcmp(val, "on") == 0) cfg->listen_enabled = 1;
+                else if (strcmp(val, "off") == 0) cfg->listen_enabled = 0;
+            } else if (strcmp(key, "listen_port") == 0) {
+                int p = atoi(val);
+                if (p > 0 && p < 65536) cfg->listen_port = p;
+            } else if (strcmp(key, "pairing_token") == 0) {
+                copy_str(cfg->pairing_token, sizeof cfg->pairing_token, val);
             }
         }
         fclose(f);
@@ -144,13 +171,38 @@ int tether_config_load(TetherConfig *cfg) {
         if (w) {
             fputs("# Muse Tether configuration. One key=value per line.\n"
                   "# permission_mode: ask-first (default) or always-allow.\n"
-                  "# ask-first runs a shell command only when a pattern in\n"
-                  "# grants.txt matches it; anything else is recorded in\n"
-                  "# permission-requests.log and refused. always-allow is\n"
-                  "# the owner's own trust choice: every command runs.\n"
-                  "permission_mode=ask-first\n", w);
+                  "# ask-first runs a gated call only when a pattern in\n"
+                  "# grants.txt matches its gate subject; anything else is\n"
+                  "# recorded in permission-requests.log and refused.\n"
+                  "# always-allow is the owner's own trust choice.\n"
+                  "permission_mode=ask-first\n"
+                  "# file_root: a directory the file tools may touch.\n"
+                  "# Repeat the line for more roots. None configured\n"
+                  "# means the file tools refuse every call.\n"
+                  "# build.<name>=<command line>: a named build the\n"
+                  "# run_build tool may run, e.g. build.app=build.bat\n"
+                  "# listen=off (default) or on: the tailnet listener.\n"
+                  "# It binds the machine's Tailscale address only and\n"
+                  "# requires pairing_token below (no spaces in it).\n"
+                  "listen=off\n"
+                  "# pairing_token=\n", w);
             fclose(w);
         }
+    }
+
+    /* Canonicalize the file roots; a root that cannot be resolved
+     * is dropped (fail closed: it confers no access). */
+    {
+        int kept = 0;
+        for (int i = 0; i < cfg->file_root_count; i++) {
+            char canon[TETHER_PATH_MAX];
+            if (tether_canonicalize(cfg->file_roots[i], canon, sizeof canon)) {
+                if (kept != i)
+                    copy_str(cfg->file_roots[kept], TETHER_PATH_MAX, canon);
+                kept++;
+            }
+        }
+        cfg->file_root_count = kept;
     }
 
     /* Environment override wins (used by tests and one-off runs). */
@@ -227,6 +279,103 @@ int tether_permission_check(const TetherConfig *cfg, const char *command) {
         tether_oneline(one, sizeof one, command, sizeof one - 1);
         fprintf(f, "%s\tPENDING\t%s\n", now, one);
         fclose(f);
+    }
+    return 0;
+}
+
+int tether_permission_check_from(const TetherConfig *cfg,
+                                 const char *origin,
+                                 const char *subject) {
+    if (cfg->permission_mode == PERM_ALWAYS_ALLOW) return 1;
+    if (grants_match(cfg, subject)) return 1;
+    /* Fail closed, and leave a record the owner can act on. The
+     * four-field form (docs/PHASE2.md section 2.4) carries the
+     * origin so the app can show where the call came from. */
+    FILE *f = fopen(cfg->requests_path, "a");
+    if (f) {
+        char now[32];
+        char one[512];
+        tether_now_utc(now, sizeof now);
+        tether_oneline(one, sizeof one, subject, sizeof one - 1);
+        fprintf(f, "%s\tPENDING\t%s\t%s\n", now,
+                origin ? origin : "stdio", one);
+        fclose(f);
+    }
+    return 0;
+}
+
+/* ---------- path confinement ---------- */
+
+int tether_canonicalize(const char *path, char *out, size_t out_len) {
+    if (!path || !*path || !out || out_len == 0) return 0;
+#ifdef _WIN32
+    /* GetFullPathNameA normalizes "." and ".." but does not resolve
+     * junctions; POSIX realpath below resolves symlinks fully
+     * (docs/PHASE2.md section 2.5 states this limitation). */
+    char buf[TETHER_PATH_MAX];
+    DWORD n = GetFullPathNameA(path, (DWORD)sizeof buf, buf, NULL);
+    if (n == 0 || n >= sizeof buf) return 0;
+    copy_str(out, out_len, buf);
+    return 1;
+#else
+    char buf[4096];
+    if (!realpath(path, buf)) return 0;
+    if (strlen(buf) >= out_len) return 0;
+    copy_str(out, out_len, buf);
+    return 1;
+#endif
+}
+
+/* Boundary-aware: path is inside root when it equals root or
+ * begins with root followed by the separator. */
+static int path_within(const char *root, const char *path) {
+#ifdef _WIN32
+    const char sep = '\\';
+#else
+    const char sep = '/';
+#endif
+    size_t rl = strlen(root);
+    if (rl == 0) return 0;
+    if (strcmp(path, root) == 0) return 1;
+    if (root[rl - 1] == sep) return strncmp(path, root, rl) == 0;
+    return strncmp(path, root, rl) == 0 && path[rl] == sep;
+}
+
+int tether_confine_path(const TetherConfig *cfg, const char *path,
+                        char *out, size_t out_len) {
+    if (!cfg || !path || !*path || !out || out_len == 0) return 0;
+    if (cfg->file_root_count == 0) return 0;
+    char canon[TETHER_PATH_MAX];
+    if (!tether_canonicalize(path, canon, sizeof canon)) {
+        /* The leaf may not exist yet (write_file): canonicalize
+         * the parent and re-join the leaf name. */
+#ifdef _WIN32
+        const char sep = '\\';
+#else
+        const char sep = '/';
+#endif
+        const char *slash = strrchr(path, sep);
+#ifdef _WIN32
+        if (!slash) slash = strrchr(path, '/');
+#endif
+        if (!slash || slash[1] == '\0') return 0;
+        char parent[TETHER_PATH_MAX];
+        size_t plen = (size_t)(slash - path);
+        if (plen == 0) plen = 1; /* "/leaf": parent is the root dir */
+        if (plen >= sizeof parent) return 0;
+        memcpy(parent, path, plen);
+        parent[plen] = '\0';
+        char pcanon[TETHER_PATH_MAX];
+        if (!tether_canonicalize(parent, pcanon, sizeof pcanon)) return 0;
+        if (snprintf(canon, sizeof canon, "%s%c%s", pcanon, sep,
+                     slash + 1) >= (int)sizeof canon)
+            return 0;
+    }
+    for (int i = 0; i < cfg->file_root_count; i++) {
+        if (path_within(cfg->file_roots[i], canon)) {
+            copy_str(out, out_len, canon);
+            return 1;
+        }
     }
     return 0;
 }

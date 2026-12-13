@@ -31,7 +31,7 @@ mkdir -p build
 
 echo "== server, native =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/tether-server \
-        server/main.c server/core.c server/tools.c server/json.c; then
+        server/main.c server/core.c server/tools.c server/json.c server/dispatch.c server/listener.c; then
     pass "server builds natively, warning-clean"
 else
     fail "server native build"
@@ -45,7 +45,7 @@ fi
 
 echo "== server, Windows cross-compile =="
 if "$MG" -std=c17 -Wall -Wextra -O2 -o build/tether-server.exe \
-        server/main.c server/core.c server/tools.c server/json.c; then
+        server/main.c server/core.c server/tools.c server/json.c server/dispatch.c server/listener.c; then
     pass "server cross-compiles for Windows, warning-clean"
 else
     fail "server Windows cross-compile"

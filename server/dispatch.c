@@ -1,0 +1,186 @@
+/* dispatch.c - see dispatch.h. This is the Phase 1 main.c request
+ * machinery, moved behind an emit callback and an origin tag. The
+ * stdio behavior is unchanged; the tailnet listener drives the same
+ * code with origin "tailnet". */
+#include "dispatch.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "json.h"
+#include "tools.h"
+
+#define TETHER_SERVER_NAME "muse-tether"
+#define TETHER_SERVER_VERSION "0.2.0"
+#define TETHER_DEFAULT_PROTOCOL "2024-11-05"
+
+/* Serialize a JSON-RPC id value back out (string, number, or null). */
+static void sb_put_id(StrBuf *sb, const Json *id) {
+    if (!id || id->type == JSON_NULL) {
+        sb_puts(sb, "null");
+    } else if (id->type == JSON_STRING) {
+        sb_put_json_string(sb, id->string);
+    } else if (id->type == JSON_NUMBER) {
+        double d = id->number;
+        if (d >= -9007199254740992.0 && d <= 9007199254740992.0 &&
+            d == (double)(long long)d)
+            sb_printf(sb, "%lld", (long long)d);
+        else
+            sb_printf(sb, "%.17g", d);
+    } else {
+        sb_puts(sb, "null");
+    }
+}
+
+static void reply_result(TetherEmitFn emit, void *ctx,
+                         const Json *id, const char *result_json) {
+    StrBuf sb;
+    sb_init(&sb);
+    sb_puts(&sb, "{\"jsonrpc\":\"2.0\",\"id\":");
+    sb_put_id(&sb, id);
+    sb_puts(&sb, ",\"result\":");
+    sb_puts(&sb, result_json);
+    sb_putc(&sb, '}');
+    if (sb.buf) emit(ctx, sb.buf);
+    sb_free(&sb);
+}
+
+static void reply_error(TetherEmitFn emit, void *ctx,
+                        const Json *id, int code, const char *message) {
+    StrBuf sb;
+    sb_init(&sb);
+    sb_puts(&sb, "{\"jsonrpc\":\"2.0\",\"id\":");
+    sb_put_id(&sb, id);
+    sb_printf(&sb, ",\"error\":{\"code\":%d,\"message\":", code);
+    sb_put_json_string(&sb, message);
+    sb_puts(&sb, "}}");
+    if (sb.buf) emit(ctx, sb.buf);
+    sb_free(&sb);
+}
+
+static void handle_initialize(TetherEmitFn emit, void *ctx,
+                              const Json *id, const Json *params) {
+    const char *proto = json_get_string(params, "protocolVersion", TETHER_DEFAULT_PROTOCOL);
+    StrBuf result;
+    sb_init(&result);
+    sb_puts(&result, "{\"protocolVersion\":");
+    sb_put_json_string(&result, proto);
+    sb_puts(&result, ",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":");
+    sb_put_json_string(&result, TETHER_SERVER_NAME);
+    sb_puts(&result, ",\"version\":");
+    sb_put_json_string(&result, TETHER_SERVER_VERSION);
+    sb_puts(&result, "}}");
+    reply_result(emit, ctx, id, result.buf);
+    sb_free(&result);
+}
+
+static void handle_tools_call(TetherConfig *cfg, const char *origin,
+                              TetherEmitFn emit, void *ctx,
+                              const Json *id, const Json *params) {
+    const char *name = json_get_string(params, "name", NULL);
+    const Json *args = json_get(params, "arguments");
+    if (!name) {
+        reply_error(emit, ctx, id, -32602, "tools/call requires a tool name");
+        return;
+    }
+    StrBuf text;
+    sb_init(&text);
+    StrBuf content;
+    sb_init(&content);
+    char summary[192];
+    int rc = tether_tool_call(cfg, origin, name, args, &text, &content,
+                              summary, sizeof summary);
+
+    /* Journal args summary: non-stdio origins are prefixed so the
+     * journal always shows where a call came from. */
+    char journal_args[256];
+    if (origin && strcmp(origin, "stdio") != 0)
+        snprintf(journal_args, sizeof journal_args, "[%s] %s",
+                 origin, summary);
+    else
+        snprintf(journal_args, sizeof journal_args, "%s", summary);
+
+    char result_summary[256];
+    if (rc == -1) {
+        tether_journal(cfg, name, journal_args, "error: unknown tool");
+        reply_error(emit, ctx, id, -32602, "unknown tool");
+        sb_free(&text);
+        sb_free(&content);
+        return;
+    }
+    tether_oneline(result_summary, sizeof result_summary,
+                   text.buf ? text.buf : "", 200);
+    tether_journal(cfg, name, journal_args, result_summary);
+
+    StrBuf result;
+    sb_init(&result);
+    if (content.len > 0) {
+        /* The tool supplied its own content array (e.g. an image). */
+        sb_puts(&result, "{\"content\":");
+        sb_puts(&result, content.buf);
+    } else {
+        sb_puts(&result, "{\"content\":[{\"type\":\"text\",\"text\":");
+        sb_put_json_string(&result, text.buf ? text.buf : "");
+        sb_puts(&result, "}]");
+    }
+    sb_printf(&result, ",\"isError\":%s}", rc ? "true" : "false");
+    reply_result(emit, ctx, id, result.buf);
+    sb_free(&result);
+    sb_free(&text);
+    sb_free(&content);
+}
+
+int tether_dispatch_line(TetherConfig *cfg, const char *origin,
+                         const char *line, TetherEmitFn emit,
+                         void *emit_ctx) {
+    if (tether_kill_switch_engaged(cfg)) {
+        tether_journal(cfg, "server", "kill switch",
+                       "tether.stop present; closing connection");
+        return 1;
+    }
+    char err[128];
+    Json *req = json_parse(line, err, sizeof err);
+    if (!req) {
+        reply_error(emit, emit_ctx, NULL, -32700, err[0] ? err : "parse error");
+        return 0;
+    }
+    const char *method = json_get_string(req, "method", NULL);
+    const Json *id = json_get(req, "id");
+    const Json *params = json_get(req, "params");
+    int is_notification = (id == NULL);
+
+    if (method && strcmp(method, "exit") == 0) {
+        json_free(req);
+        return 1;
+    }
+    if (is_notification) {
+        /* notifications/initialized and friends need no reply. */
+        json_free(req);
+        return 0;
+    }
+    if (!method) {
+        reply_error(emit, emit_ctx, id, -32600, "invalid request: no method");
+        json_free(req);
+        return 0;
+    }
+    if (strcmp(method, "initialize") == 0) {
+        handle_initialize(emit, emit_ctx, id, params);
+    } else if (strcmp(method, "ping") == 0) {
+        reply_result(emit, emit_ctx, id, "{}");
+    } else if (strcmp(method, "tools/list") == 0) {
+        StrBuf result;
+        sb_init(&result);
+        sb_puts(&result, "{\"tools\":");
+        sb_puts(&result, TETHER_TOOLS_JSON);
+        sb_putc(&result, '}');
+        reply_result(emit, emit_ctx, id, result.buf);
+        sb_free(&result);
+    } else if (strcmp(method, "tools/call") == 0) {
+        handle_tools_call(cfg, origin, emit, emit_ctx, id, params);
+    } else {
+        reply_error(emit, emit_ctx, id, -32601, "method not found");
+    }
+    json_free(req);
+    return 0;
+}

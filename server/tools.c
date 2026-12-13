@@ -152,8 +152,12 @@ static int tool_read_journal(TetherConfig *cfg, const Json *args, StrBuf *out) {
     return 0;
 }
 
-int tether_tool_call(TetherConfig *cfg, const char *name, const Json *args,
-                     StrBuf *text_out, char *summary, size_t summary_len) {
+int tether_tool_call(TetherConfig *cfg, const char *origin,
+                     const char *name, const Json *args,
+                     StrBuf *text_out, StrBuf *content_out,
+                     char *summary, size_t summary_len) {
+    (void)origin;      /* Phase 2 tools use it; the v1 four ignore it */
+    (void)content_out; /* capture_screen (Phase 2) is the first user */
     if (summary && summary_len) summary[0] = '\0';
     if (!name) return -1;
 
