@@ -29,6 +29,7 @@
 #include <string.h>
 
 #include "../server/core.h"
+#include "config.h"
 #include "update.h"
 
 static HWND g_notify;
@@ -115,39 +116,15 @@ static const char *tail_of(const char *text, size_t max_chars) {
 
 /* ---------- checkout resolution ---------- */
 
-/* Read repo_dir from tether-app.conf. Returns 1 when recorded. */
+/* repo_dir lives in tether-app.conf; all access goes through the
+ * shared config module (app/config.h) so writes preserve the other
+ * modules' keys. */
 static int read_repo_dir(char *out, size_t out_len) {
-    char path[TETHER_PATH_MAX];
-    data_path(path, sizeof path, "tether-app.conf");
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
-    char line[UPDATE_REPO_DIR_MAX + 64];
-    int found = 0;
-    while (fgets(line, sizeof line, f)) {
-        if (strncmp(line, "repo_dir=", 9) == 0) {
-            char *val = line + 9;
-            val[strcspn(val, "\r\n")] = '\0';
-            if (*val) {
-                snprintf(out, out_len, "%s", val);
-                found = 1;
-            }
-            break;
-        }
-    }
-    fclose(f);
-    return found;
+    return mt_config_get("repo_dir", out, out_len);
 }
 
 static void write_repo_dir(const char *dir) {
-    char path[TETHER_PATH_MAX];
-    data_path(path, sizeof path, "tether-app.conf");
-    FILE *f = fopen(path, "w");
-    if (!f) return;
-    fputs("# Muse Tether app configuration.\n"
-          "# repo_dir: the muse-tether git checkout the Check for updates\n"
-          "# button fetches, rebuilds, and relaunches from.\n", f);
-    fprintf(f, "repo_dir=%s\n", dir);
-    fclose(f);
+    mt_config_set("repo_dir", dir);
 }
 
 static void exe_dir_utf8(char *out, size_t out_len) {

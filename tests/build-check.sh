@@ -54,7 +54,7 @@ fi
 echo "== app, Windows cross-compile =="
 if "$MG" -std=c17 -Wall -Wextra -O2 -mwindows -municode \
         -o build/muse-tether-app.exe \
-        app/main.c app/tether.c app/update.c app/draw_d2d.c \
+        app/main.c app/tether.c app/update.c app/config.c app/draw_d2d.c \
         server/json.c server/core.c \
         -ld2d1 -ldwrite -ldwmapi -lole32 -luser32 -lgdi32; then
     pass "app cross-compiles for Windows, warning-clean"
