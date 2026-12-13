@@ -121,6 +121,8 @@ static char g_status[1024] = "not connected";
 static int g_busy = 0;        /* a tool call is in flight */
 static int g_shell_armed = 0; /* next Enter in the box is a shell command */
 static int g_updating = 0;
+static int g_update_behind = 0; /* a check found an update; next
+                                 * update click applies it */
 
 static void set_status(const char *text) {
     snprintf(g_status, sizeof g_status, "%s", text ? text : "");
@@ -276,26 +278,34 @@ static void on_connect_click(void) {
     refresh();
 }
 
+static void maybe_restore_after_update(void) {
+    /* One-shot: set by the previous instance only when it
+     * disconnected a live connection to apply an update and then
+     * relaunched into this one. Consuming clears the marker. */
+    if (update_consume_restore_connect() && g_tstate == 0)
+        on_connect_click();
+}
+
 static void on_update_click(void) {
     if (g_updating) return;
-    if (g_tstate == 2) {
-        /* The rebuild replaces tether-server.exe too, and a running
-         * server cannot be replaced. */
-        tether_disconnect();
-        g_tstate = 0;
-        g_busy = 0;
-        g_shell_armed = 0;
-        set_status("not connected");
-        add_message(KIND_TETHER, "Tether",
-                    "Disconnected first: the update rebuild also "
-                    "replaces tether-server.exe, which cannot be "
-                    "overwritten while it is running.");
-    }
-    if (update_start(g_hwnd) == 0) {
-        g_updating = 1;
+    /* No disconnect here, ever. A check is side-effect-free; the
+     * disconnect, when one is needed at all, is requested by the
+     * apply flow itself at the moment it is about to pull, through
+     * WM_TETHER_UPDATE_DISCONNECT below. */
+    if (g_update_behind) {
+        if (update_apply_start(g_hwnd) == 0) {
+            g_updating = 1;
+        } else {
+            add_message(KIND_TETHER, "Update",
+                        "An update check or apply is already running.");
+        }
     } else {
-        add_message(KIND_TETHER, "Update",
-                    "An update check is already running.");
+        if (update_check_start(g_hwnd) == 0) {
+            g_updating = 1;
+        } else {
+            add_message(KIND_TETHER, "Update",
+                        "An update check or apply is already running.");
+        }
     }
     refresh();
 }
@@ -442,7 +452,8 @@ static void paint(void) {
     g_update_rect.bottom = (LONG)(ry + 30.0f);
     {
         const char *label = g_updating ? "Checking for updates..."
-                                       : "Check for updates";
+                          : g_update_behind ? "Update now"
+                                            : "Check for updates";
         MtColor fill = (g_hover_update && !g_updating) ? COL_BTN_HOVER : COL_CARD;
         mt_draw_fill_round_rect(g_draw, PAD, ry, RAIL_W - PAD * 2, 30.0f,
                                 8.0f, fill);
@@ -753,8 +764,40 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_TETHER_UPDATE_DISCONNECT: {
+            /* Sent (not posted) by the apply worker, only after it
+             * confirmed the checkout is behind and fast-forwardable.
+             * Runs on this thread; the worker waits for the return. */
+            if (g_tstate == 1 || g_busy) return UPDATE_DISC_REFUSED;
+            if (g_tstate != 2) return UPDATE_DISC_WAS_IDLE;
+            tether_disconnect();
+            g_tstate = 0;
+            g_busy = 0;
+            g_shell_armed = 0;
+            set_status("not connected");
+            add_message(KIND_TETHER, "Tether",
+                        "Disconnected for the update: the rebuild also "
+                        "replaces tether-server.exe, which cannot be "
+                        "overwritten while it is running. The new "
+                        "version will reconnect on its own.");
+            InvalidateRect(hwnd, NULL, FALSE);
+            return UPDATE_DISC_WAS_CONNECTED;
+        }
+        case WM_TETHER_UPDATE_RECONNECT:
+            /* A failed apply that had disconnected left this
+             * instance running; reconnect it in place. */
+            if (g_tstate == 0) on_connect_click();
+            return 0;
         case WM_TETHER_UPDATE_DONE:
             g_updating = 0;
+            if (wp == UPDATE_BEHIND) {
+                /* Nothing was changed or disconnected. The next
+                 * update click is the apply click. */
+                g_update_behind = 1;
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            g_update_behind = 0;
             if (wp == UPDATE_RELAUNCHING) {
                 /* The new binary is already starting; step aside. */
                 DestroyWindow(hwnd);
@@ -827,6 +870,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show) {
 
     ShowWindow(g_hwnd, show);
     UpdateWindow(g_hwnd);
+    maybe_restore_after_update();
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {

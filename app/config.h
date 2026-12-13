@@ -10,7 +10,8 @@
  *
  * Keys in use (docs/BUILD-OUT.md section 8):
  *   repo_dir, agent_command, agent_args, agent_mode,
- *   agent_turn_marker, agent_idle_ms, active_session, voice_wake
+ *   agent_turn_marker, agent_idle_ms, active_session, voice_wake,
+ *   update_restore_connect
  */
 #ifndef MUSE_TETHER_CONFIG_H
 #define MUSE_TETHER_CONFIG_H
