@@ -56,4 +56,33 @@ void mt_draw_text(MtDraw *d, const char *utf8, float x, float y, float w, float 
 /* Measure the height text needs when wrapped at the given width. */
 float mt_measure_text(MtDraw *d, const char *utf8, float w, float font_size, int bold);
 
+/* ---------- bitmaps (additive; BUILD-OUT.md section 7) ----------
+ *
+ * An MtBitmap is an image decoded from a file on disk (PNG, JPEG,
+ * GIF, or BMP in the Windows backend, decoded with WIC). Loading
+ * never crashes: a missing file, an unreadable file, or a format
+ * the decoder refuses all return NULL, and drawing or sizing a
+ * NULL bitmap is a no-op / zero size.
+ *
+ * Sizes are in the draw layer's own units (96-DPI layout pixels,
+ * the same units as every coordinate in this header): a bitmap's
+ * natural size is its pixel dimensions as decoded, so images land
+ * in layout pixels at 100/125/150 percent display scaling exactly
+ * like every other element, because the render target is pinned
+ * to 96 DPI (see draw_d2d.c). mt_draw_bitmap scales the bitmap to
+ * the exact destination rectangle given; it does not preserve
+ * aspect ratio itself, so callers that care compute the rectangle
+ * from mt_draw_bitmap_size first.
+ *
+ * A bitmap is realized against the render target lazily, and is
+ * re-realized if the target is recreated (device loss), so a
+ * loaded bitmap stays drawable across target recreation. Call
+ * mt_draw_bitmap_destroy when done; destroying NULL is a no-op. */
+typedef struct MtBitmap MtBitmap;
+
+MtBitmap *mt_draw_bitmap_load(MtDraw *d, const char *path_utf8);
+void mt_draw_bitmap(MtDraw *d, MtBitmap *bmp, float x, float y, float w, float h);
+void mt_draw_bitmap_size(MtBitmap *bmp, float *w, float *h);
+void mt_draw_bitmap_destroy(MtBitmap *bmp);
+
 #endif /* MUSE_TETHER_DRAW_H */
