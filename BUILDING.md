@@ -173,6 +173,26 @@ session store (`sessions/` in the data directory, one `.jsonl`
 file per session), and the active session's history replays when
 the window opens.
 
+### Voice
+
+The **Mic** button at the left of the input box (the Stop button
+keeps the right while an agent turn runs) toggles push-to-talk
+dictation, as does **Ctrl+Alt+Space** while the window is focused.
+Speech comes from the Eagle Ear engine (`eagle_ear.dll`, loaded at
+runtime; model and wake word are the `voice_dll`, `voice_model`,
+and `voice_wake` keys in `tether-app.conf`). The button reads
+**Listening...** while dictation runs and **Voice off** when voice
+is unavailable; a status card says why in plain words (no DLL, no
+model, or no microphone) and nothing is ever downloaded. Dictated
+text lands in the input box as a live preview over your existing
+text and is committed when the phrase finishes; dictation never
+sends on its own. Phrases beginning with the wake word (default
+"tether") are commands instead: "tether connect", "tether
+disconnect", "tether run <tool>", "tether check for updates",
+"tether send", and "tether stop". The window announces each
+command as a card before running it. For "tether run shell exec"
+the command is the current input-box text.
+
 ### Self-update (developer installs)
 
 The **Check for updates** button serves installs built from a git

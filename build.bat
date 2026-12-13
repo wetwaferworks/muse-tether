@@ -11,7 +11,7 @@ if errorlevel 1 goto :fail
 
 echo Building muse-tether-app.exe ...
 cl /nologo /std:c17 /W4 /O2 /Fe:muse-tether-app.exe ^
-    app\main.c app\tether.c app\update.c app\config.c app\agent.c app\session.c app\draw_d2d.c ^
+    app\main.c app\tether.c app\update.c app\config.c app\agent.c app\session.c app\voice.c app\voice_match.c app\draw_d2d.c ^
     server\json.c server\core.c ^
     /link /SUBSYSTEM:WINDOWS d2d1.lib dwrite.lib dwmapi.lib ole32.lib user32.lib gdi32.lib
 if errorlevel 1 goto :fail

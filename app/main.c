@@ -34,6 +34,7 @@
 #include "config.h"
 #include "agent.h"
 #include "session.h"
+#include "voice.h"
 
 /* ---------- palette ---------- */
 static const MtColor COL_CANVAS = MT_COLOR(14, 19, 25);
@@ -57,6 +58,7 @@ static const MtColor COL_WHITE = MT_COLOR(255, 255, 255);
 #define CARD_PAD 12.0f
 #define CARD_GAP 10.0f
 #define BTN_W 46.0f
+#define MIC_W 100.0f /* mic button inside the input shell, left side */
 #define EDGE 6 /* resize border, px */
 
 /* ---------- messages ---------- */
@@ -123,6 +125,19 @@ static int g_agent_running = 0;
 static RECT g_stop_rect = {0};
 static int g_hover_stop = 0;
 
+/* Voice state (Area B). The mic button sits at the LEFT of the
+ * input shell; the Stop button keeps the RIGHT while an agent turn
+ * runs, so both stay usable at once and layout_edit reserves room
+ * for each on its own side. The input box is modeled as committed
+ * text plus a live preview: g_dict_committed is snapshotted from
+ * the edit control when dictation starts, WM_VOICE_PARTIAL shows
+ * committed + preview, WM_VOICE_FINAL folds the phrase into
+ * committed. */
+static RECT g_mic_rect = {0};
+static int g_hover_mic = 0;
+static char g_dict_committed[MAX_MESSAGE_TEXT] = "";
+static int g_dict_have_base = 0;
+
 /* Rail controls. */
 static RECT g_connect_rect = {0};
 static RECT g_update_rect = {0};
@@ -153,8 +168,46 @@ static void refresh(void) {
 /* ---------- the input box ---------- */
 
 static void run_tool(const char *name); /* below */
+static void on_connect_click(void);     /* below */
+static void on_update_click(void);      /* below */
+static void voice_toggle(void);         /* below */
 
 static void layout_edit(void);
+
+/* The edit control's current text as heap UTF-8 (caller frees),
+ * or NULL when the box is empty or conversion fails. */
+static char *get_edit_utf8(void) {
+    int len = GetWindowTextLengthW(g_edit);
+    if (len <= 0) return NULL;
+    wchar_t *wide = (wchar_t *)malloc(((size_t)len + 1) * sizeof(wchar_t));
+    if (!wide) return NULL;
+    GetWindowTextW(g_edit, wide, len + 1);
+    int need = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
+    char *utf8 = NULL;
+    if (need > 0) {
+        utf8 = (char *)malloc((size_t)need);
+        if (utf8)
+            WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, need, NULL, NULL);
+    }
+    free(wide);
+    return utf8;
+}
+
+static void set_edit_utf8(const char *text) {
+    if (!text) text = "";
+    int need = MultiByteToWideChar(CP_UTF8, 0, text, -1, NULL, 0);
+    if (need <= 0) {
+        SetWindowTextW(g_edit, L"");
+        return;
+    }
+    wchar_t *wide = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+    if (!wide) return;
+    MultiByteToWideChar(CP_UTF8, 0, text, -1, wide, need);
+    SetWindowTextW(g_edit, wide);
+    /* Keep the caret at the end, where the preview grows. */
+    SendMessageW(g_edit, EM_SETSEL, (WPARAM)need - 1, (LPARAM)need - 1);
+    free(wide);
+}
 
 static void edit_send(void) {
     int len = GetWindowTextLengthW(g_edit);
@@ -212,7 +265,25 @@ static void edit_send(void) {
     refresh();
 }
 
+/* Ctrl+Alt+Space toggles dictation. With Alt held the press can
+ * arrive as WM_SYSKEYDOWN rather than WM_KEYDOWN. */
+static int voice_hotkey(UINT msg, WPARAM wp) {
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp == VK_SPACE &&
+        (GetKeyState(VK_CONTROL) & 0x8000) &&
+        (GetKeyState(VK_MENU) & 0x8000))
+        return 1;
+    return 0;
+}
+
 static LRESULT CALLBACK edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (voice_hotkey(msg, wp)) {
+        voice_toggle();
+        return 0;
+    }
+    if ((msg == WM_CHAR || msg == WM_SYSCHAR) && wp == ' ' &&
+        (GetKeyState(VK_CONTROL) & 0x8000) &&
+        (GetKeyState(VK_MENU) & 0x8000))
+        return 0; /* the hotkey's character must not reach the box */
     if (msg == WM_KEYDOWN && wp == VK_RETURN) {
         edit_send();
         return 0;
@@ -238,10 +309,136 @@ static void layout_edit(void) {
     float y = (float)rc.bottom - INPUT_H + 12.0f;
     float w = (float)rc.right - x - PAD;
     /* While an agent turn runs, the Stop button sits at the right
-     * of the input shell; the edit control gives it room. */
+     * of the input shell; the edit control gives it room. The mic
+     * button sits at the left of the shell at all times; the edit
+     * control gives it room too, so the two never collide. */
     if (g_agent_running) w -= 84.0f;
-    SetWindowPos(g_edit, NULL, (int)x + 10, (int)y + 8,
-                 (int)w - 20, 24, SWP_NOZORDER);
+    SetWindowPos(g_edit, NULL, (int)x + 10 + (int)MIC_W + 6, (int)y + 8,
+                 (int)w - 20 - (int)MIC_W - 6, 24, SWP_NOZORDER);
+}
+
+/* ---------- voice (Area B) ---------- */
+
+/* Snapshot the edit text as the committed base for dictation. */
+static void dict_snapshot(void) {
+    char *cur = get_edit_utf8();
+    snprintf(g_dict_committed, sizeof g_dict_committed, "%s",
+             cur ? cur : "");
+    free(cur);
+    g_dict_have_base = 1;
+}
+
+/* Show committed text plus an optional live-preview phrase. */
+static void dict_show(const char *preview) {
+    char buf[MAX_MESSAGE_TEXT * 2];
+    if (preview && preview[0]) {
+        snprintf(buf, sizeof buf, "%s%s%s", g_dict_committed,
+                 g_dict_committed[0] ? " " : "", preview);
+    } else {
+        snprintf(buf, sizeof buf, "%s", g_dict_committed);
+    }
+    set_edit_utf8(buf);
+}
+
+static void voice_toggle(void) {
+    if (voice_status() == VOICE_LISTENING) {
+        voice_stop_dictation();
+    } else {
+        dict_snapshot();
+        voice_start_dictation();
+    }
+    refresh();
+}
+
+/* Run one voice command's shell_exec: the command is the current
+ * input-box text, mirroring edit_send's armed path. */
+static void voice_run_shell(void) {
+    char *cmd = get_edit_utf8();
+    if (!cmd || !cmd[0]) {
+        free(cmd);
+        add_message(KIND_TETHER, "Voice",
+                    "shell_exec needs a command in the input box; "
+                    "nothing was run.");
+        refresh();
+        return;
+    }
+    add_message(KIND_USER, "You (shell_exec)", cmd);
+    if (tether_call_shell(cmd) == 0) {
+        g_busy = 1;
+    } else {
+        add_message(KIND_TETHER, "Tether",
+                    "That command was not sent: the tether is not "
+                    "connected, or another call is still running.");
+    }
+    free(cmd);
+    refresh();
+}
+
+/* Dispatch a WM_VOICE_COMMAND payload: announce what was heard as
+ * a card first, then run the mapped window action. */
+static void voice_command_dispatch(VoiceCommand *cmd) {
+    char action[sizeof cmd->action];
+    char arg[sizeof cmd->arg];
+    char card[600];
+    snprintf(action, sizeof action, "%s", cmd->action);
+    snprintf(arg, sizeof arg, "%s", cmd->arg);
+    snprintf(card, sizeof card, "Voice command heard: %s", cmd->phrase);
+    add_message(KIND_TETHER, "Voice", card);
+
+    if (strcmp(action, "connect") == 0) {
+        if (g_tstate == 2) {
+            add_message(KIND_TETHER, "Voice",
+                        "Already connected; nothing to do.");
+        } else if (g_tstate == 1) {
+            add_message(KIND_TETHER, "Voice",
+                        "A connection attempt is already in progress.");
+        } else {
+            on_connect_click();
+        }
+    } else if (strcmp(action, "disconnect") == 0) {
+        if (g_tstate == 2) {
+            on_connect_click(); /* the Connect action toggles off */
+        } else {
+            add_message(KIND_TETHER, "Voice",
+                        "Not connected; nothing to disconnect.");
+        }
+    } else if (strcmp(action, "run") == 0) {
+        if (strcmp(arg, "shell_exec") == 0) {
+            voice_run_shell();
+        } else if (g_tstate != 2) {
+            add_message(KIND_TETHER, "Voice",
+                        "That tool cannot run: the tether is not "
+                        "connected.");
+        } else {
+            run_tool(arg); /* same dispatch as a rail click */
+        }
+    } else if (strcmp(action, "check_for_updates") == 0) {
+        on_update_click();
+    } else if (strcmp(action, "send") == 0) {
+        if (GetWindowTextLengthW(g_edit) <= 0) {
+            add_message(KIND_TETHER, "Voice",
+                        "Nothing to send: the input box is empty.");
+        } else {
+            edit_send();
+        }
+    } else if (strcmp(action, "stop") == 0) {
+        if (g_agent_running) {
+            agent_stop();
+        } else if (g_shell_armed) {
+            g_shell_armed = 0;
+            add_message(KIND_TETHER, "Tether", "Shell command cancelled.");
+        } else {
+            add_message(KIND_TETHER, "Voice",
+                        "Nothing is running to stop.");
+        }
+    } else {
+        char unk[256];
+        snprintf(unk, sizeof unk,
+                 "That voice command action (\"%s\") is not one this "
+                 "window knows; nothing was run.", action);
+        add_message(KIND_TETHER, "Voice", unk);
+    }
+    refresh();
 }
 
 /* ---------- tools ---------- */
@@ -573,6 +770,33 @@ static void paint(void) {
     }
     mt_draw_fill_round_rect(g_draw, ix, iy, iw, 40.0f, 10.0f, COL_CARD);
     mt_draw_stroke_round_rect(g_draw, ix, iy, iw, 40.0f, 10.0f, COL_BORDER, 1.0f);
+    /* Mic button at the LEFT of the input shell (Stop keeps the
+     * right), so dictation and Stop are usable at the same time.
+     * The label follows the voice status. */
+    {
+        VoiceStatus vs = voice_status();
+        const char *mic_label = "Mic";
+        MtColor mic_fill = g_hover_mic ? COL_BTN_HOVER : COL_CARD;
+        MtColor mic_text = COL_TEXT;
+        if (vs == VOICE_LISTENING) {
+            mic_label = "Listening...";
+            mic_fill = COL_ACCENT;
+            mic_text = COL_WHITE;
+        } else if (vs != VOICE_READY) {
+            mic_label = "Voice off";
+            mic_text = COL_DIM;
+        }
+        g_mic_rect.left = (LONG)(ix + 6.0f);
+        g_mic_rect.top = (LONG)(iy + 6.0f);
+        g_mic_rect.right = (LONG)(ix + 6.0f + MIC_W);
+        g_mic_rect.bottom = (LONG)(iy + 34.0f);
+        mt_draw_fill_round_rect(g_draw, ix + 6.0f, iy + 6.0f, MIC_W,
+                                28.0f, 8.0f, mic_fill);
+        mt_draw_stroke_round_rect(g_draw, ix + 6.0f, iy + 6.0f, MIC_W,
+                                  28.0f, 8.0f, COL_BORDER, 1.0f);
+        draw_button_label(mic_label, ix + 6.0f, iy + 6.0f, MIC_W, 28.0f,
+                          12.0f, mic_text, 0);
+    }
     if (g_agent_running) {
         float sx = ix + iw - 76.0f;
         g_stop_rect.left = (LONG)sx;
@@ -656,6 +880,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_edit_proc = (WNDPROC)SetWindowLongPtrW(g_edit, GWLP_WNDPROC,
                                                      (LONG_PTR)edit_proc);
             layout_edit();
+            /* Voice (Area B): never fails the app; the current
+             * status arrives as WM_VOICE_STATUS. */
+            voice_init(hwnd);
             SetFocus(g_edit);
             /* Resolve the active session and replay its turns as
              * cards (BUILD-OUT section 5). A missing or unreadable
@@ -753,14 +980,16 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int ht = tool_at(pt);
             int hs = (g_agent_running && PtInRect(&g_stop_rect, pt))
                          ? 1 : 0;
+            int hm = PtInRect(&g_mic_rect, pt) ? 1 : 0;
             if (hb != g_hover_btn || hc != g_hover_connect ||
                 hu != g_hover_update || ht != g_hover_tool ||
-                hs != g_hover_stop) {
+                hs != g_hover_stop || hm != g_hover_mic) {
                 g_hover_btn = hb;
                 g_hover_connect = hc;
                 g_hover_update = hu;
                 g_hover_tool = ht;
                 g_hover_stop = hs;
+                g_hover_mic = hm;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -768,12 +997,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSELEAVE:
             g_mouse_tracked = 0;
             if (g_hover_btn || g_hover_connect || g_hover_update ||
-                g_hover_tool != -1 || g_hover_stop) {
+                g_hover_tool != -1 || g_hover_stop || g_hover_mic) {
                 g_hover_btn = 0;
                 g_hover_connect = 0;
                 g_hover_update = 0;
                 g_hover_tool = -1;
                 g_hover_stop = 0;
+                g_hover_mic = 0;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -801,6 +1031,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (g_agent_running && PtInRect(&g_stop_rect, pt)) {
                 agent_stop();
+                return 0;
+            }
+            if (PtInRect(&g_mic_rect, pt)) {
+                voice_toggle();
                 return 0;
             }
             int t = tool_at(pt);
@@ -997,7 +1231,65 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         "turns; the next message starts it again.");
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN:
+            /* Ctrl+Alt+Space when the window itself (not the edit
+             * control) has focus: the same dictation toggle. A
+             * press reaches only the focused control, so this and
+             * edit_proc's handling never double-toggle. */
+            if (voice_hotkey(msg, wp)) {
+                voice_toggle();
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_VOICE_PARTIAL: {
+            char *preview = (char *)lp;
+            if (preview) {
+                if (!g_dict_have_base) dict_snapshot();
+                dict_show(preview);
+                free(preview);
+            }
+            return 0;
+        }
+        case WM_VOICE_FINAL: {
+            char *phrase = (char *)lp;
+            if (phrase) {
+                if (!g_dict_have_base) dict_snapshot();
+                /* The phrase becomes committed text, appended
+                 * after existing text with a separating space.
+                 * Dictation never sends. */
+                if (phrase[0]) {
+                    size_t used = strlen(g_dict_committed);
+                    snprintf(g_dict_committed + used,
+                             sizeof g_dict_committed - used, "%s%s",
+                             used ? " " : "", phrase);
+                }
+                dict_show(NULL);
+                free(phrase);
+            }
+            return 0;
+        }
+        case WM_VOICE_STATUS: {
+            VoiceStatus vs = (VoiceStatus)wp;
+            char *detail = (char *)lp;
+            add_message(KIND_TETHER, "Voice",
+                        detail ? detail : voice_status_text(vs));
+            if (detail) free(detail);
+            InvalidateRect(hwnd, NULL, FALSE); /* mic label follows */
+            return 0;
+        }
+        case WM_VOICE_COMMAND: {
+            VoiceCommand *cmd = (VoiceCommand *)lp;
+            if (cmd) {
+                voice_command_dispatch(cmd);
+                free(cmd);
+            }
+            return 0;
+        }
         case WM_DESTROY:
+            /* Voice first: its worker posts to this window, so it
+             * must be stopped before the window goes away. */
+            voice_shutdown();
             agent_shutdown();
             tether_disconnect();
             if (g_draw) mt_draw_destroy(g_draw);

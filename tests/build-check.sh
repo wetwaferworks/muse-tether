@@ -61,11 +61,20 @@ else
     fail "session store unit test (see build/test-session-latest.log)"
 fi
 
+echo "== voice matcher, native unit test =="
+if gcc -std=c17 -Wall -Wextra -O2 -I app -o build/test_voice \
+        tests/test_voice.c app/voice_match.c \
+        && ./build/test_voice > build/test-voice-latest.log 2>&1; then
+    pass "voice matcher unit test ($(sed -n 's/^test_voice: \([0-9][0-9]*\)\/.*/\1/p' build/test-voice-latest.log) checks)"
+else
+    fail "voice matcher unit test (see build/test-voice-latest.log)"
+fi
+
 echo "== app, Windows cross-compile =="
 if "$MG" -std=c17 -Wall -Wextra -O2 -mwindows -municode \
         -o build/muse-tether-app.exe \
         app/main.c app/tether.c app/update.c app/config.c app/agent.c \
-        app/session.c app/draw_d2d.c \
+        app/session.c app/voice.c app/voice_match.c app/draw_d2d.c \
         server/json.c server/core.c \
         -ld2d1 -ldwrite -ldwmapi -lole32 -luser32 -lgdi32; then
     pass "app cross-compiles for Windows, warning-clean"

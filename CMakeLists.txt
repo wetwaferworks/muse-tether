@@ -21,6 +21,8 @@ if(WIN32)
         app/config.c
         app/agent.c
         app/session.c
+        app/voice.c
+        app/voice_match.c
         app/draw_d2d.c
         server/json.c
         server/core.c)
