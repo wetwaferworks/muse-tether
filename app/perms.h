@@ -44,6 +44,18 @@
  *   form, and flags a 511-character recorded command as probably
  *   truncated (perms_format_prompt).
  *
+ * - Phase 2 (docs/PHASE2.md sections 2.4 and 5): refusals from the
+ *   generalized gate (tether_permission_check_from in core.c) are
+ *   recorded with the connection's origin as a fourth field:
+ *       <UTC timestamp>\tPENDING\t<origin>\t<subject>\n
+ *   where the subject is the string grants match against (the
+ *   command itself for shell_exec; "list_dir <path>",
+ *   "write_file <path> (<n> bytes)", "capture_screen", ...). The
+ *   subject gets the same one-line collapse and 511 cap. In an
+ *   MtPermEntry the subject rides in the existing `command` field,
+ *   so every grant path below operates on subjects exactly as it
+ *   operated on commands; `origin` and `tool_class` are additive.
+ *
  * - tether.conf: the server accepts exactly the values "ask-first"
  *   and "always-allow" for permission_mode (anything else is
  *   ignored and the mode stays ask-first). perms_set_mode writes
@@ -90,8 +102,14 @@
 #define PERMS_RECORDED_CMD_MAX 511
 #define PERMS_CMD_BUF 512
 #define PERMS_TS_BUF 32
-/* Full log line: timestamp + TAB + "PENDING" + TAB + command. */
-#define PERMS_KEY_BUF (PERMS_TS_BUF + 1 + 7 + 1 + PERMS_CMD_BUF)
+#define PERMS_ORIGIN_BUF 32
+#define PERMS_CLASS_BUF 32
+/* Full log line: timestamp + TAB + "PENDING" + TAB + command
+ * (legacy three-field form), or timestamp + TAB + "PENDING" +
+ * TAB + origin + TAB + subject (the Phase 2 four-field form,
+ * docs/PHASE2.md section 2.4). The buffer covers the longer one. */
+#define PERMS_KEY_BUF (PERMS_TS_BUF + 1 + 7 + 1 + PERMS_ORIGIN_BUF + 1 + \
+                       PERMS_CMD_BUF)
 #define PERMS_MAX_PENDING 128
 /* Buffer main.c should hand perms_format_prompt. */
 #define PERMS_PROMPT_BUF 2048
@@ -101,12 +119,30 @@
 
 typedef struct {
     char timestamp[PERMS_TS_BUF]; /* UTC, as recorded by the server */
-    char command[PERMS_CMD_BUF];   /* the recorded command (see above) */
+    char command[PERMS_CMD_BUF];   /* the recorded command (see above);
+                                    * for a four-field line this is the
+                                    * gate SUBJECT, exactly as the
+                                    * legacy field carries the command:
+                                    * grants match against it, and the
+                                    * allow paths operate on it */
     char key[PERMS_KEY_BUF];       /* the full log line, no newline:
                                     * the entry's identity */
     int possibly_truncated;        /* 1 when the recorded command is
                                     * exactly PERMS_RECORDED_CMD_MAX
                                     * characters long */
+    char origin[PERMS_ORIGIN_BUF]; /* the connection the call arrived
+                                    * on: "stdio" or "tailnet". Legacy
+                                    * three-field lines are "stdio". */
+    char tool_class[PERMS_CLASS_BUF]; /* the gated tool class derived
+                                    * from the subject: one of
+                                    * list_dir, read_file, write_file,
+                                    * run_build, capture_screen,
+                                    * shell_exec. Legacy lines are
+                                    * shell_exec; a four-field subject
+                                    * whose first token is none of the
+                                    * known tools is shell_exec (a
+                                    * tailnet shell command carries no
+                                    * prefix). */
 } MtPermEntry;
 
 /* Re-issue callback: main.c supplies a body that calls
@@ -119,15 +155,37 @@ typedef int (*MtPermsReissueFn)(const char *command_utf8, void *ctx);
 
 /* Parse one permission-requests.log line (with or without its
  * trailing newline). Returns 1 and fills *out for a well-formed
- * "<ts>\tPENDING\t<command>" line, 0 for anything else. Pure: no
- * file or global state. */
+ * line, 0 for anything else. Both recorded forms are accepted
+ * (docs/PHASE2.md sections 2.4 and 5):
+ *   legacy:  "<ts>\tPENDING\t<command>"
+ *            origin "stdio", class shell_exec, command = the command
+ *   Phase 2: "<ts>\tPENDING\t<origin>\t<subject>"
+ *            command = the subject; class derived from the
+ *            subject's first token (see MtPermEntry.tool_class).
+ * Pure: no file or global state. */
 int perms_parse_line(const char *line, MtPermEntry *out);
 
-/* Build the prompt-card text for an entry into out. The text states
- * plainly that the command is shown as recorded (collapsed to one
- * line, capped at 511 characters) and, when the entry is at the
- * cap, that it was probably truncated. */
+/* Build the prompt-card text for an entry into out. The text names
+ * the tool, its class, and the recorded argument summary (the
+ * subject). For write_file the subject's path and byte count are
+ * stated as such; for capture_screen the text states a screenshot
+ * was requested and by which connection (the entry's origin); for
+ * a tailnet-origin entry of any class it states the call arrived
+ * over the tailnet. The text also states plainly that the subject
+ * is shown as recorded (collapsed to one line, capped at 511
+ * characters) and, when the entry is at the cap, that it was
+ * probably truncated. */
 void perms_format_prompt(const MtPermEntry *entry, char *out, size_t out_len);
+
+/* Extract the "listener: ..." line's value from machine_status
+ * result text (docs/PHASE2.md sections 4 and 5). Returns 1 and
+ * copies the value (the text after "listener:", trimmed) into out
+ * when a listener line with a non-empty value is present, 0 when
+ * absent, so the app shows nothing about the listener rather than
+ * guessing (an older server sends no such line). Pure: no file or
+ * global state. */
+int perms_parse_listener_line(const char *machine_status_text,
+                              char *out, size_t out_len);
 
 /* 1 when a recorded command can be granted exactly by a grants.txt
  * line, 0 when not (leading '#' or whitespace, or a trailing '*',
@@ -211,6 +269,22 @@ int perms_allow_once_finish(const MtPermEntry *entry);
 
 /* 1 while an allow-once grant is waiting for its call to finish. */
 int perms_allow_once_in_flight(void);
+
+/* Allow once WITHOUT re-issuing (docs/PHASE2.md section 5), for
+ * every case the app did not originate and cannot re-issue: the
+ * new tool classes (for write_file the app never sees the content)
+ * and any tailnet-origin call (the caller is remote). Writes the
+ * transient exact-subject grant + companion record exactly as
+ * perms_allow_once_begin does (companion first, grantability
+ * checked on the subject exactly as on a command, fail closed with
+ * the reason journaled), marks the entry resolved, and journals
+ * plainly: granted once, the caller may retry now. It does NOT
+ * re-issue anything and does NOT enter the begin/finish in-flight
+ * state: the transient line stays in grants.txt until the existing
+ * sweep paths remove it (the startup sweep at the latest), which
+ * is what leaves the caller's retry able to pass the gate.
+ * Returns 1 when the grant was written. */
+int perms_allow_once_grant(const MtPermEntry *entry);
 
 /* Allow forever: append the user-confirmed pattern (validated by
  * perms_pattern_valid; main.c defaults the editable field to the

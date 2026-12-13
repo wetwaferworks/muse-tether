@@ -177,6 +177,33 @@ static void remove_file_if_empty(const char *path) {
 
 /* ---------- parsing (pure) ---------- */
 
+/* The known gated tool classes (docs/PHASE2.md section 2.4). */
+static const char *const k_tool_classes[] = {
+    "list_dir", "read_file", "write_file",
+    "run_build", "capture_screen", "shell_exec",
+};
+
+/* Derive an entry's tool class from its subject: the subject's
+ * first token when it is one of the known gated tools, else
+ * shell_exec. A shell_exec subject is the command itself and
+ * carries no prefix, which is exactly the fall-through case (and
+ * the only form a tailnet shell command can take). */
+static void derive_tool_class(const char *subject,
+                              char *out, size_t out_len) {
+    size_t tok = 0;
+    while (subject[tok] && subject[tok] != ' ' && subject[tok] != '\t')
+        tok++;
+    for (size_t i = 0; i < sizeof k_tool_classes / sizeof k_tool_classes[0];
+         i++) {
+        if (strlen(k_tool_classes[i]) == tok &&
+            memcmp(subject, k_tool_classes[i], tok) == 0) {
+            snprintf(out, out_len, "%s", k_tool_classes[i]);
+            return;
+        }
+    }
+    snprintf(out, out_len, "shell_exec");
+}
+
 int perms_parse_line(const char *line, MtPermEntry *out) {
     if (!line || !out) return 0;
     memset(out, 0, sizeof *out);
@@ -193,8 +220,27 @@ int perms_parse_line(const char *line, MtPermEntry *out) {
     if ((size_t)(tab2 - (tab1 + 1)) != 7 ||
         memcmp(tab1 + 1, "PENDING", 7) != 0)
         return 0;
-    const char *cmd = tab2 + 1;
-    size_t cmd_len = len - (size_t)(cmd - line);
+    const char *rest = tab2 + 1;
+    size_t rest_len = len - (size_t)(rest - line);
+    if (rest_len == 0) return 0;
+
+    /* A third tab marks the Phase 2 four-field form:
+     * "<origin>\t<subject>". The legacy three-field form's command
+     * can never contain a tab (the server collapses tabs to spaces
+     * when recording), so the split is unambiguous. */
+    const char *tab3 = strchr(rest, '\t');
+    const char *cmd = rest;
+    size_t cmd_len = rest_len;
+    if (tab3) {
+        size_t origin_len = (size_t)(tab3 - rest);
+        if (origin_len == 0 || origin_len >= PERMS_ORIGIN_BUF) return 0;
+        memcpy(out->origin, rest, origin_len);
+        out->origin[origin_len] = '\0';
+        cmd = tab3 + 1;
+        cmd_len = len - (size_t)(cmd - line);
+    } else {
+        snprintf(out->origin, sizeof out->origin, "stdio");
+    }
     if (cmd_len == 0 || cmd_len >= PERMS_CMD_BUF) return 0;
 
     memcpy(out->timestamp, line, (size_t)(tab1 - line));
@@ -204,31 +250,134 @@ int perms_parse_line(const char *line, MtPermEntry *out) {
     memcpy(out->key, line, len);
     out->key[len] = '\0';
     out->possibly_truncated = (cmd_len == PERMS_RECORDED_CMD_MAX) ? 1 : 0;
+    if (tab3)
+        derive_tool_class(out->command, out->tool_class,
+                          sizeof out->tool_class);
+    else
+        snprintf(out->tool_class, sizeof out->tool_class, "shell_exec");
+    return 1;
+}
+
+/* Split a write_file subject ("write_file <path> (<n> bytes)",
+ * docs/PHASE2.md section 2.4) into its path and byte count, for
+ * the prompt card. Returns 1 only when the subject has exactly
+ * that shape; the card falls back to the raw subject otherwise. */
+static int write_file_subject_parts(const char *subject,
+                                    char *path, size_t path_len,
+                                    char *bytes, size_t bytes_len) {
+    const char prefix[] = "write_file ";
+    size_t plen = sizeof prefix - 1;
+    if (strncmp(subject, prefix, plen) != 0) return 0;
+    const char *rest = subject + plen;
+    /* Find the last " (" whose tail is "<digits> bytes)" at the
+     * very end of the subject. */
+    const char *found = NULL;
+    for (const char *p = rest; (p = strstr(p, " (")) != NULL; p++) {
+        const char *num = p + 2;
+        const char *q = num;
+        while (*q >= '0' && *q <= '9') q++;
+        if (q > num && strcmp(q, " bytes)") == 0) found = p;
+    }
+    if (!found || found == rest) return 0;
+    size_t n = (size_t)(found - rest);
+    if (n >= path_len) return 0;
+    memcpy(path, rest, n);
+    path[n] = '\0';
+    const char *num = found + 2;
+    size_t bn = strlen(num) - strlen(" bytes)");
+    if (bn == 0 || bn >= bytes_len) return 0;
+    memcpy(bytes, num, bn);
+    bytes[bn] = '\0';
     return 1;
 }
 
 void perms_format_prompt(const MtPermEntry *entry, char *out, size_t out_len) {
     if (!out || out_len == 0) return;
     if (!entry) { snprintf(out, out_len, "Permission requested"); return; }
+    const char *origin = entry->origin[0] ? entry->origin : "stdio";
+    const char *tool_class =
+        entry->tool_class[0] ? entry->tool_class : "shell_exec";
     int n = snprintf(out, out_len,
         "Permission requested at %s\n"
-        "Command, as recorded:\n%s\n"
+        "Tool: %s\n"
+        "Class: %s\n"
+        "Connection (origin): %s\n",
+        entry->timestamp, tool_class, tool_class, origin);
+    if (n < 0 || (size_t)n >= out_len) return;
+    size_t used = (size_t)n;
+    /* Append-or-stop helper: keeps `used` honest on truncation. */
+#define PERMS_APPEND(...) do { \
+        int m = snprintf(out + used, out_len - used, __VA_ARGS__); \
+        if (m < 0 || (size_t)m >= out_len - used) return; \
+        used += (size_t)m; \
+    } while (0)
+    if (strcmp(origin, "tailnet") == 0)
+        PERMS_APPEND("This call arrived over the tailnet.\n");
+    if (strcmp(tool_class, "capture_screen") == 0)
+        PERMS_APPEND("A screenshot was requested, by the '%s' "
+                     "connection.\n", origin);
+    if (strcmp(tool_class, "write_file") == 0) {
+        char path[PERMS_CMD_BUF];
+        char bytes[32];
+        if (write_file_subject_parts(entry->command, path, sizeof path,
+                                     bytes, sizeof bytes))
+            PERMS_APPEND("This write_file request would write the "
+                         "file at path: %s\n"
+                         "Byte count recorded in the subject: %s "
+                         "bytes.\n", path, bytes);
+    }
+    PERMS_APPEND(
+        "Command / subject (the recorded argument summary), as "
+        "recorded:\n%s\n"
         "\n"
         "This command is shown exactly as recorded in "
         "permission-requests.log. The server records a refused "
         "command collapsed onto one line (newlines and tabs become "
         "spaces) and capped at %d characters, so the recorded form "
         "may not be the exact original command.",
-        entry->timestamp, entry->command, PERMS_RECORDED_CMD_MAX);
-    if (n < 0 || (size_t)n >= out_len) return;
+        entry->command, PERMS_RECORDED_CMD_MAX);
     if (entry->possibly_truncated) {
-        snprintf(out + n, out_len - (size_t)n,
+        PERMS_APPEND(
             "\nThis recorded command is %d characters long, the "
             "recording cap, so it was probably truncated: allowing "
             "it runs the recorded (possibly incomplete) command, "
             "not the original.",
             PERMS_RECORDED_CMD_MAX);
     }
+#undef PERMS_APPEND
+}
+
+int perms_parse_listener_line(const char *machine_status_text,
+                              char *out, size_t out_len) {
+    if (!machine_status_text || !out || out_len == 0) return 0;
+    out[0] = '\0';
+    const char prefix[] = "listener:";
+    size_t plen = sizeof prefix - 1;
+    const char *p = machine_status_text;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t line_len = eol ? (size_t)(eol - p) : strlen(p);
+        if (line_len > plen && memcmp(p, prefix, plen) == 0) {
+            const char *v = p + plen;
+            const char *end = p + line_len;
+            while (v < end && (*v == ' ' || *v == '\t')) v++;
+            while (end > v && (end[-1] == '\r' || end[-1] == ' ' ||
+                               end[-1] == '\t'))
+                end--;
+            if (end > v) {
+                size_t n = (size_t)(end - v);
+                if (n >= out_len) return 0; /* would not be the
+                                             * whole value: say
+                                             * nothing, don't guess */
+                memcpy(out, v, n);
+                out[n] = '\0';
+                return 1;
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    return 0;
 }
 
 int perms_command_grantable(const char *command, char *why, size_t why_len) {
@@ -489,6 +638,56 @@ int perms_allow_once_finish(const MtPermEntry *entry) {
 
 int perms_allow_once_in_flight(void) {
     return g_once_active;
+}
+
+/* ---------- allow once, grant without re-issue (Phase 2) ---------- */
+
+int perms_allow_once_grant(const MtPermEntry *entry) {
+    if (!g_ready) perms_init();
+    if (!entry) return 0;
+    /* Grantability applies to the subject exactly as to a command:
+     * a subject that cannot be granted exactly is refused
+     * fail-closed, with the reason journaled. */
+    char why[256];
+    if (!perms_command_grantable(entry->command, why, sizeof why)) {
+        char msg[PERMS_CMD_BUF + 512];
+        snprintf(msg, sizeof msg,
+                 "allow-once (grant only) refused for a recorded "
+                 "subject that cannot be granted exactly (%s): %s",
+                 why, entry->command);
+        perms_journal(msg);
+        return 0;
+    }
+    /* Same transient mechanics as perms_allow_once_begin, companion
+     * FIRST, so a crash after the grants append is still swept on
+     * startup. No re-issue follows: the app did not originate this
+     * call and cannot re-issue it (for write_file it never sees the
+     * content; for tailnet calls the caller is remote). The grant
+     * therefore STAYS in grants.txt until the existing sweep paths
+     * remove it (the startup sweep at the latest), which is what
+     * leaves the caller's retry able to pass the gate exactly
+     * once in substance: one exact-subject line, nothing broader. */
+    if (!append_line(g_transient_path, entry->command)) {
+        journalf("allow-once (grant only) failed: could not write "
+                 "the transient companion file; nothing was granted "
+                 "for", entry->command);
+        return 0;
+    }
+    if (!append_line(g_grants_path, entry->command)) {
+        remove_last_line_equal(g_transient_path, entry->command);
+        remove_file_if_empty(g_transient_path);
+        journalf("allow-once (grant only) failed: could not append "
+                 "to grants.txt; nothing was granted for",
+                 entry->command);
+        return 0;
+    }
+    journalf("allow-once (grant only, no re-issue): transient "
+             "exact-match grant written; granted once, the caller "
+             "may retry now; the app did not re-issue this call, "
+             "and the transient grant is removed by the usual sweep "
+             "(next startup at the latest)", entry->command);
+    mark_resolved(entry);
+    return 1;
 }
 
 /* ---------- allow forever and deny ---------- */
