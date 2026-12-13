@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <initguid.h> /* define the IID_* GUIDs in this translation unit */
 #include <d2d1.h>
+#include <wincodec.h> /* WIC: image decode for the bitmap primitive */
 #include "dwrite_c.h" /* hand-declared DirectWrite: the SDK dwrite.h
                          only compiles as C++, and this file is C */
 
@@ -311,4 +312,156 @@ float mt_measure_text(MtDraw *d, const char *utf8, float w, float font_size, int
     IDWriteTextLayout_GetMetrics(layout, &metrics);
     IDWriteTextLayout_Release(layout);
     return metrics.height;
+}
+
+/* ---------- bitmaps: WIC decode, Direct2D draw ----------
+ *
+ * The decoded WIC source (a format converter pinned to
+ * 32bppPBGRA) is kept for the bitmap's whole life. The Direct2D
+ * bitmap is only a realization of that source against one render
+ * target: it is created lazily on first draw (or first size query
+ * with a target at hand at load time) and recreated when the
+ * render target changes, because mt_draw_end drops a lost target
+ * and mt_draw_begin builds a new one, and a bitmap realized
+ * against the old target cannot draw into the new one.
+ *
+ * Size contract: the converter reports pixel dimensions, and the
+ * render target is pinned to 96 DPI, so one image pixel is one
+ * layout pixel (one draw unit) at any display scaling. The D2D
+ * bitmap is created from the WIC source whose DPI is forced to
+ * 96/96 below (a source image carrying e.g. 72-DPI metadata would
+ * otherwise report a DIP size scaled by 96/72 and land larger
+ * than its pixels); with the DPI pinned, ID2D1Bitmap_GetSize and
+ * the stored pixel size agree, and mt_draw_bitmap_size returns
+ * the pixel dimensions in draw units.
+ */
+struct MtBitmap {
+    IWICFormatConverter *source; /* retained decoded source */
+    ID2D1Bitmap *bitmap;         /* realization against `target` */
+    ID2D1RenderTarget *target;   /* target `bitmap` belongs to (not owned) */
+    float width;                 /* pixels == draw units at 96 DPI */
+    float height;
+};
+
+/* Realize (or re-realize) the D2D bitmap against d's current
+ * target. Returns 1 when b->bitmap is usable with d afterwards. */
+static int bitmap_realize(MtDraw *d, MtBitmap *b) {
+    if (!d || !b || !b->source) return 0;
+    if (!d->target) create_target(d); /* lost earlier; rebuild it */
+    if (!d->target) return 0;
+    if (b->bitmap && b->target == (ID2D1RenderTarget *)d->target) return 1;
+    if (b->bitmap) {
+        ID2D1Bitmap_Release(b->bitmap);
+        b->bitmap = NULL;
+        b->target = NULL;
+    }
+    /* Explicit properties pin the realized bitmap to 96 DPI and
+     * to the converter's premultiplied BGRA format, so the
+     * source image's own DPI metadata cannot rescale it out of
+     * the draw layer's layout units (see the size contract). */
+    D2D1_BITMAP_PROPERTIES bprops;
+    memset(&bprops, 0, sizeof bprops);
+    bprops.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    bprops.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    bprops.dpiX = 96.0f;
+    bprops.dpiY = 96.0f;
+    HRESULT hr = ID2D1RenderTarget_CreateBitmapFromWicBitmap(
+        (ID2D1RenderTarget *)d->target, (IWICBitmapSource *)b->source,
+        &bprops, &b->bitmap);
+    if (FAILED(hr) || !b->bitmap) {
+        b->bitmap = NULL;
+        return 0;
+    }
+    b->target = (ID2D1RenderTarget *)d->target;
+    return 1;
+}
+
+MtBitmap *mt_draw_bitmap_load(MtDraw *d, const char *path_utf8) {
+    if (!d || !path_utf8 || !path_utf8[0]) return NULL;
+    wchar_t *wide = to_wide(path_utf8);
+    if (!wide) return NULL;
+
+    IWICImagingFactory *factory = NULL;
+    IWICBitmapDecoder *decoder = NULL;
+    IWICBitmapFrameDecode *frame = NULL;
+    IWICFormatConverter *converter = NULL;
+    MtBitmap *b = NULL;
+
+    HRESULT hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL,
+                                  CLSCTX_INPROC_SERVER,
+                                  &IID_IWICImagingFactory, (void **)&factory);
+    if (FAILED(hr) || !factory) goto done;
+
+    hr = IWICImagingFactory_CreateDecoderFromFilename(
+        factory, wide, NULL, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
+        &decoder);
+    if (FAILED(hr) || !decoder) goto done;
+
+    hr = IWICBitmapDecoder_GetFrame(decoder, 0, &frame);
+    if (FAILED(hr) || !frame) goto done;
+
+    hr = IWICImagingFactory_CreateFormatConverter(factory, &converter);
+    if (FAILED(hr) || !converter) goto done;
+
+    hr = IWICFormatConverter_Initialize(
+        converter, (IWICBitmapSource *)frame, &GUID_WICPixelFormat32bppPBGRA,
+        WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) goto done;
+
+    UINT pw = 0, ph = 0;
+    hr = IWICFormatConverter_GetSize(converter, &pw, &ph);
+    if (FAILED(hr) || pw == 0 || ph == 0) goto done;
+
+    b = (MtBitmap *)calloc(1, sizeof(MtBitmap));
+    if (!b) goto done;
+    b->source = converter;
+    converter = NULL; /* owned by b now */
+    b->width = (float)pw;
+    b->height = (float)ph;
+    /* Realize now when a target exists, so a decode that D2D
+     * refuses fails the load honestly instead of at first draw.
+     * With no target yet, realization stays lazy and the load
+     * still succeeds on the strength of the WIC decode. */
+    if (d->target) (void)bitmap_realize(d, b);
+
+done:
+    if (converter) IWICFormatConverter_Release(converter);
+    if (frame) IWICBitmapFrameDecode_Release(frame);
+    if (decoder) IWICBitmapDecoder_Release(decoder);
+    if (factory) IWICImagingFactory_Release(factory);
+    free(wide);
+    return b;
+}
+
+void mt_draw_bitmap(MtDraw *d, MtBitmap *bmp, float x, float y, float w, float h) {
+    if (!d || !bmp || !d->target) return;
+    if (w <= 0.0f || h <= 0.0f) return;
+    if (!bitmap_realize(d, bmp)) return;
+    D2D1_RECT_F rect = make_rect_f(x, y, x + w, y + h);
+    ID2D1RenderTarget_DrawBitmap((ID2D1RenderTarget *)d->target, bmp->bitmap,
+                                 &rect, 1.0f,
+                                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, NULL);
+}
+
+void mt_draw_bitmap_size(MtBitmap *bmp, float *w, float *h) {
+    float bw = 0.0f, bh = 0.0f;
+    if (bmp) {
+        if (bmp->bitmap) {
+            D2D1_SIZE_F s = ID2D1Bitmap_GetSize(bmp->bitmap);
+            bw = s.width;
+            bh = s.height;
+        } else {
+            bw = bmp->width;
+            bh = bmp->height;
+        }
+    }
+    if (w) *w = bw;
+    if (h) *h = bh;
+}
+
+void mt_draw_bitmap_destroy(MtBitmap *bmp) {
+    if (!bmp) return;
+    if (bmp->bitmap) ID2D1Bitmap_Release(bmp->bitmap);
+    if (bmp->source) IWICFormatConverter_Release(bmp->source);
+    free(bmp);
 }
