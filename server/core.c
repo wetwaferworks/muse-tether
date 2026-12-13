@@ -1,0 +1,515 @@
+/* core.c - see core.h. Platform specifics sit behind #ifdef _WIN32 so
+ * the core builds and runs on Linux (the bench, and the future second
+ * node) as well as on Windows (the primary target). */
+#ifndef _WIN32
+#define _GNU_SOURCE /* gmtime_r, nanosleep, get_nprocs under -std=c17 */
+#endif
+#include "core.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <direct.h>
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/sysinfo.h>
+#include <sys/statvfs.h>
+#endif
+#endif
+
+/* ---------- small helpers ---------- */
+
+static void copy_str(char *dst, size_t dst_len, const char *src) {
+    if (!dst || dst_len == 0) return;
+    if (!src) src = "";
+    size_t n = strlen(src);
+    if (n >= dst_len) n = dst_len - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static void join_path(char *out, size_t out_len, const char *dir, const char *name) {
+#ifdef _WIN32
+    const char sep = '\\';
+#else
+    const char sep = '/';
+#endif
+    size_t dlen = strlen(dir);
+    if (dlen && dir[dlen - 1] == sep)
+        snprintf(out, out_len, "%s%s", dir, name);
+    else
+        snprintf(out, out_len, "%s%c%s", dir, sep, name);
+}
+
+static void make_dir(const char *path) {
+#ifdef _WIN32
+    _mkdir(path);
+#else
+    mkdir(path, 0700);
+#endif
+}
+
+void tether_now_utc(char *out, size_t out_len) {
+    time_t t = time(NULL);
+    struct tm tmv;
+#ifdef _WIN32
+    gmtime_s(&tmv, &t);
+#else
+    gmtime_r(&t, &tmv);
+#endif
+    strftime(out, out_len, "%Y-%m-%dT%H:%M:%SZ", &tmv);
+}
+
+void tether_oneline(char *dst, size_t dst_len, const char *src, size_t max_len) {
+    if (!dst || dst_len == 0) return;
+    if (!src) src = "";
+    size_t n = 0;
+    while (src[n] && n < max_len && n + 1 < dst_len) {
+        char c = src[n];
+        dst[n] = (c == '\n' || c == '\r' || c == '\t') ? ' ' : c;
+        n++;
+    }
+    dst[n] = '\0';
+}
+
+/* ---------- configuration ---------- */
+
+void tether_data_dir(char *out, size_t out_len) {
+    const char *env = getenv("MUSE_TETHER_HOME");
+    if (env && *env) {
+        copy_str(out, out_len, env);
+        return;
+    }
+#ifdef _WIN32
+    const char *local = getenv("LOCALAPPDATA");
+    if (local && *local) {
+        snprintf(out, out_len, "%s\\MuseTether", local);
+        return;
+    }
+    copy_str(out, out_len, "C:\\MuseTether");
+#else
+    const char *home = getenv("HOME");
+    if (home && *home) {
+        snprintf(out, out_len, "%s/.muse-tether", home);
+        return;
+    }
+    copy_str(out, out_len, ".muse-tether");
+#endif
+}
+
+int tether_config_load(TetherConfig *cfg) {
+    memset(cfg, 0, sizeof *cfg);
+    cfg->permission_mode = PERM_ASK_FIRST;
+    tether_data_dir(cfg->data_dir, sizeof cfg->data_dir);
+    make_dir(cfg->data_dir);
+    join_path(cfg->journal_path, sizeof cfg->journal_path, cfg->data_dir, "tether.journal");
+    join_path(cfg->grants_path, sizeof cfg->grants_path, cfg->data_dir, "grants.txt");
+    join_path(cfg->requests_path, sizeof cfg->requests_path, cfg->data_dir, "permission-requests.log");
+    join_path(cfg->stop_path, sizeof cfg->stop_path, cfg->data_dir, "tether.stop");
+    join_path(cfg->conf_path, sizeof cfg->conf_path, cfg->data_dir, "tether.conf");
+
+    /* tether.conf: key=value lines. Only permission_mode is read in v1. */
+    FILE *f = fopen(cfg->conf_path, "r");
+    if (f) {
+        char line[512];
+        while (fgets(line, sizeof line, f)) {
+            char *eq = strchr(line, '=');
+            if (!eq) continue;
+            *eq = '\0';
+            char *key = line;
+            char *val = eq + 1;
+            while (*val == ' ' || *val == '\t') val++;
+            val[strcspn(val, "\r\n")] = '\0';
+            if (strcmp(key, "permission_mode") == 0) {
+                if (strcmp(val, "always-allow") == 0) cfg->permission_mode = PERM_ALWAYS_ALLOW;
+                else if (strcmp(val, "ask-first") == 0) cfg->permission_mode = PERM_ASK_FIRST;
+            }
+        }
+        fclose(f);
+    } else {
+        /* First run: write a starter config the owner can read and edit. */
+        FILE *w = fopen(cfg->conf_path, "w");
+        if (w) {
+            fputs("# Muse Tether configuration. One key=value per line.\n"
+                  "# permission_mode: ask-first (default) or always-allow.\n"
+                  "# ask-first runs a shell command only when a pattern in\n"
+                  "# grants.txt matches it; anything else is recorded in\n"
+                  "# permission-requests.log and refused. always-allow is\n"
+                  "# the owner's own trust choice: every command runs.\n"
+                  "permission_mode=ask-first\n", w);
+            fclose(w);
+        }
+    }
+
+    /* Environment override wins (used by tests and one-off runs). */
+    const char *env_mode = getenv("MUSE_TETHER_PERMISSION_MODE");
+    if (env_mode) {
+        if (strcmp(env_mode, "always-allow") == 0) cfg->permission_mode = PERM_ALWAYS_ALLOW;
+        else if (strcmp(env_mode, "ask-first") == 0) cfg->permission_mode = PERM_ASK_FIRST;
+    }
+    return 1;
+}
+
+/* ---------- journal ---------- */
+
+void tether_journal(const TetherConfig *cfg, const char *tool,
+                    const char *args_summary, const char *result_summary) {
+    FILE *f = fopen(cfg->journal_path, "a");
+    if (!f) return;
+    char now[32];
+    tether_now_utc(now, sizeof now);
+    fprintf(f, "%s\t%s\t%s\t%s\n", now,
+            tool ? tool : "-", args_summary ? args_summary : "-",
+            result_summary ? result_summary : "-");
+    fclose(f);
+}
+
+int tether_kill_switch_engaged(const TetherConfig *cfg) {
+    FILE *f = fopen(cfg->stop_path, "r");
+    if (f) {
+        fclose(f);
+        return 1;
+    }
+    return 0;
+}
+
+/* ---------- permissions ---------- */
+
+/* A grant pattern matches when the command equals the pattern, or the
+ * pattern ends in '*' and the command starts with the pattern's
+ * prefix. Patterns are read fresh on every check so the owner can edit
+ * grants.txt while the server runs. */
+static int pattern_matches(const char *pattern, const char *command) {
+    size_t plen = strlen(pattern);
+    if (plen == 0) return 0;
+    if (pattern[plen - 1] == '*')
+        return strncmp(command, pattern, plen - 1) == 0;
+    return strcmp(command, pattern) == 0;
+}
+
+static int grants_match(const TetherConfig *cfg, const char *command) {
+    FILE *f = fopen(cfg->grants_path, "r");
+    if (!f) return 0;
+    char line[1024];
+    int matched = 0;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0' || *p == '#') continue;
+        if (pattern_matches(p, command)) { matched = 1; break; }
+    }
+    fclose(f);
+    return matched;
+}
+
+int tether_permission_check(const TetherConfig *cfg, const char *command) {
+    if (cfg->permission_mode == PERM_ALWAYS_ALLOW) return 1;
+    if (grants_match(cfg, command)) return 1;
+    /* Fail closed, and leave a record the owner can act on. */
+    FILE *f = fopen(cfg->requests_path, "a");
+    if (f) {
+        char now[32];
+        char one[512];
+        tether_now_utc(now, sizeof now);
+        tether_oneline(one, sizeof one, command, sizeof one - 1);
+        fprintf(f, "%s\tPENDING\t%s\n", now, one);
+        fclose(f);
+    }
+    return 0;
+}
+
+/* ---------- process execution ---------- */
+
+#ifdef _WIN32
+
+int tether_run_argv(const char *const *argv, int timeout_ms,
+                    char *out, size_t out_len, int *truncated) {
+    /* Build a single command line, quoting arguments that need it. */
+    char cmdline[8192];
+    size_t used = 0;
+    cmdline[0] = '\0';
+    for (int i = 0; argv && argv[i]; i++) {
+        const char *a = argv[i];
+        int quote = strchr(a, ' ') != NULL || strchr(a, '\t') != NULL || *a == '\0';
+        int n = snprintf(cmdline + used, sizeof cmdline - used, "%s%s%s%s",
+                         i ? " " : "", quote ? "\"" : "", a, quote ? "\"" : "");
+        if (n < 0 || (size_t)n >= sizeof cmdline - used) return -1;
+        used += (size_t)n;
+    }
+    return tether_run_shell(cmdline, timeout_ms, out, out_len, truncated);
+}
+
+int tether_run_shell(const char *command, int timeout_ms,
+                     char *out, size_t out_len, int *truncated) {
+    if (truncated) *truncated = 0;
+    if (out_len) out[0] = '\0';
+    if (!command || timeout_ms <= 0) return -1;
+
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
+    sa.lpSecurityDescriptor = NULL;
+    HANDLE rd = NULL, wr = NULL;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+
+    char full[8192];
+    snprintf(full, sizeof full, "cmd.exe /C %s", command);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    if (!CreateProcessA(NULL, full, NULL, NULL, TRUE, CREATE_NO_WINDOW,
+                        NULL, NULL, &si, &pi)) {
+        CloseHandle(rd);
+        CloseHandle(wr);
+        return -1;
+    }
+    CloseHandle(wr);
+
+    size_t len = 0;
+    DWORD waited = 0;
+    int timed_out = 0;
+    for (;;) {
+        DWORD avail = 0;
+        while (PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            char chunk[2048];
+            DWORD want = avail < sizeof chunk ? avail : (DWORD)sizeof chunk;
+            DWORD got = 0;
+            if (!ReadFile(rd, chunk, want, &got, NULL) || got == 0) break;
+            if (out_len) {
+                size_t room = (len + 1 < out_len) ? out_len - 1 - len : 0;
+                size_t take = got < room ? got : room;
+                memcpy(out + len, chunk, take);
+                len += take;
+                out[len] = '\0';
+                if (take < got && truncated) *truncated = 1;
+            }
+        }
+        DWORD wr2 = WaitForSingleObject(pi.hProcess, 50);
+        if (wr2 == WAIT_OBJECT_0) break;
+        waited += 50;
+        if ((int)waited >= timeout_ms) {
+            timed_out = 1;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 2000);
+            break;
+        }
+    }
+    CloseHandle(rd);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (timed_out) return -2;
+    return (int)code;
+}
+
+#else /* POSIX */
+
+int tether_run_argv(const char *const *argv, int timeout_ms,
+                    char *out, size_t out_len, int *truncated) {
+    if (truncated) *truncated = 0;
+    if (out_len) out[0] = '\0';
+    if (!argv || !argv[0] || timeout_ms <= 0) return -1;
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        dup2(pipefd[1], STDOUT_FILENO);
+        dup2(pipefd[1], STDERR_FILENO);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            close(devnull);
+        }
+        execvp(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    close(pipefd[1]);
+    int flags = fcntl(pipefd[0], F_GETFL, 0);
+    fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+
+    size_t len = 0;
+    int status = 0;
+    int elapsed = 0;
+    int timed_out = 0;
+    int child_done = 0;
+    for (;;) {
+        char chunk[2048];
+        ssize_t got = read(pipefd[0], chunk, sizeof chunk);
+        if (got > 0) {
+            if (out_len) {
+                size_t room = (len + 1 < out_len) ? out_len - 1 - len : 0;
+                size_t take = (size_t)got < room ? (size_t)got : room;
+                memcpy(out + len, chunk, take);
+                len += take;
+                out[len] = '\0';
+                if (take < (size_t)got && truncated) *truncated = 1;
+            }
+            continue;
+        }
+        if (!child_done) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) child_done = 1;
+        } else if (got == 0) {
+            break; /* pipe drained and child reaped */
+        }
+        if (!child_done && elapsed >= timeout_ms) {
+            timed_out = 1;
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            child_done = 1;
+        }
+        struct timespec ts = { 0, 10 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+        elapsed += 10;
+        if (child_done && got == 0) break;
+        if (elapsed > timeout_ms + 5000) break; /* safety net */
+    }
+    close(pipefd[0]);
+    if (timed_out) return -2;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return -1;
+}
+
+int tether_run_shell(const char *command, int timeout_ms,
+                     char *out, size_t out_len, int *truncated) {
+    const char *argv[4];
+    argv[0] = "/bin/sh";
+    argv[1] = "-c";
+    argv[2] = command;
+    argv[3] = NULL;
+    return tether_run_argv(argv, timeout_ms, out, out_len, truncated);
+}
+
+#endif /* _WIN32 */
+
+/* ---------- machine status ---------- */
+
+void tether_machine_status(const TetherConfig *cfg, char *out, size_t out_len) {
+    if (!out || out_len == 0) return;
+    out[0] = '\0';
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof ms;
+    GlobalMemoryStatusEx(&ms);
+    ULARGE_INTEGER free_bytes, total_bytes;
+    char vol[8];
+    snprintf(vol, sizeof vol, "%c:\\", cfg->data_dir[0] ? cfg->data_dir[0] : 'C');
+    GetDiskFreeSpaceExA(vol, &free_bytes, &total_bytes, NULL);
+    unsigned long long up_s = GetTickCount64() / 1000ULL;
+    snprintf(out, out_len,
+             "os: Windows\n"
+             "cpus: %lu\n"
+             "memory_total_mb: %llu\n"
+             "memory_free_mb: %llu\n"
+             "disk_free_gb: %.1f\n"
+             "disk_total_gb: %.1f\n"
+             "uptime_seconds: %llu\n",
+             (unsigned long)si.dwNumberOfProcessors,
+             (unsigned long long)(ms.ullTotalPhys / (1024 * 1024)),
+             (unsigned long long)(ms.ullAvailPhys / (1024 * 1024)),
+             (double)free_bytes.QuadPart / (1024.0 * 1024 * 1024),
+             (double)total_bytes.QuadPart / (1024.0 * 1024 * 1024),
+             up_s);
+#elif defined(__linux__)
+    struct utsname un;
+    uname(&un);
+    struct sysinfo info;
+    sysinfo(&info);
+    long cpus = get_nprocs();
+    struct statvfs vfs;
+    double disk_free_gb = -1, disk_total_gb = -1;
+    if (statvfs(cfg->data_dir, &vfs) == 0) {
+        disk_free_gb = (double)(vfs.f_bavail * (double)vfs.f_frsize) / (1024.0 * 1024 * 1024);
+        disk_total_gb = (double)(vfs.f_blocks * (double)vfs.f_frsize) / (1024.0 * 1024 * 1024);
+    }
+    snprintf(out, out_len,
+             "os: %s %s (%s)\n"
+             "cpus: %ld\n"
+             "memory_total_mb: %ld\n"
+             "memory_free_mb: %ld\n"
+             "disk_free_gb: %.1f\n"
+             "disk_total_gb: %.1f\n"
+             "uptime_seconds: %ld\n",
+             un.sysname, un.release, un.machine,
+             cpus,
+             (long)(info.totalram * (unsigned long)info.mem_unit / (1024 * 1024)),
+             (long)(info.freeram * (unsigned long)info.mem_unit / (1024 * 1024)),
+             disk_free_gb, disk_total_gb,
+             (long)info.uptime);
+#else
+    snprintf(out, out_len, "os: unknown\n");
+#endif
+}
+
+/* ---------- tail ---------- */
+
+int tether_read_tail(const char *path, int lines, char *out, size_t out_len) {
+    if (out_len) out[0] = '\0';
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    if (lines <= 0) lines = 50;
+    /* Read the whole file when small; journal files are append-only and
+     * modest in v1. Keep at most the last 1 MiB. */
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    long start = 0;
+    const long cap = 1024 * 1024;
+    if (size > cap) start = size - cap;
+    fseek(f, start, SEEK_SET);
+    size_t want = (size_t)(size - start);
+    char *buf = (char *)malloc(want + 1);
+    if (!buf) { fclose(f); return 0; }
+    size_t got = fread(buf, 1, want, f);
+    fclose(f);
+    buf[got] = '\0';
+    /* Walk back `lines` newlines from the end. */
+    const char *p = buf + got;
+    int seen = 0;
+    while (p > buf) {
+        p--;
+        if (*p == '\n') {
+            seen++;
+            if (seen > lines) { p++; break; }
+        }
+    }
+    if (p < buf) p = buf;
+    size_t n = strlen(p);
+    if (n >= out_len) n = out_len - 1;
+    memcpy(out, p, n);
+    out[n] = '\0';
+    free(buf);
+    return 1;
+}

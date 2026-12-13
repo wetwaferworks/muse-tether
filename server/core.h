@@ -1,0 +1,84 @@
+/* core.h - Muse Tether server core: configuration, journal, permissions,
+ * process execution, and the kill switch.
+ *
+ * Design notes:
+ * - All owner state lives in one data directory (see tether_data_dir).
+ *   Nothing about a specific owner's machine is compiled in.
+ * - Every tool call is journaled, allowed or not.
+ * - The permission model is ask-first by default. In ask-first mode a
+ *   shell command runs only when a grant pattern in grants.txt matches
+ *   it; otherwise the request is recorded in permission-requests.log and
+ *   the call fails closed. always-allow is the owner's explicit choice.
+ * - Kill switch: if a file named tether.stop exists in the data
+ *   directory, the server exits before handling the next request.
+ */
+#ifndef MUSE_TETHER_CORE_H
+#define MUSE_TETHER_CORE_H
+
+#include <stddef.h>
+
+#define TETHER_PATH_MAX 1024
+
+typedef enum {
+    PERM_ASK_FIRST = 0,
+    PERM_ALWAYS_ALLOW = 1
+} PermissionMode;
+
+typedef struct {
+    char data_dir[TETHER_PATH_MAX];
+    char journal_path[TETHER_PATH_MAX];
+    char grants_path[TETHER_PATH_MAX];
+    char requests_path[TETHER_PATH_MAX];
+    char stop_path[TETHER_PATH_MAX];
+    char conf_path[TETHER_PATH_MAX];
+    PermissionMode permission_mode;
+} TetherConfig;
+
+/* Resolve paths and load tether.conf. Creates the data directory when
+ * missing. Returns 1 on success. */
+int tether_config_load(TetherConfig *cfg);
+
+/* Path of the data directory into out (no trailing slash). */
+void tether_data_dir(char *out, size_t out_len);
+
+/* Append one line to the journal: UTC timestamp, tool, args summary,
+ * result summary. Single-line summaries are the caller's job. */
+void tether_journal(const TetherConfig *cfg, const char *tool,
+                    const char *args_summary, const char *result_summary);
+
+/* 1 when the kill switch file is present. */
+int tether_kill_switch_engaged(const TetherConfig *cfg);
+
+/* Permission check for a shell command.
+ * Returns 1 when the command may run. In ask-first mode without a
+ * matching grant, records the pending request and returns 0. */
+int tether_permission_check(const TetherConfig *cfg, const char *command);
+
+/* Run a command through the platform shell, capturing combined
+ * stdout/stderr into out (NUL-terminated, capped at out_len-1 bytes).
+ * Returns the child exit code, or -1 on spawn failure, or -2 on
+ * timeout. *truncated is set when output was cut. */
+int tether_run_shell(const char *command, int timeout_ms,
+                     char *out, size_t out_len, int *truncated);
+
+/* Run a program directly (no shell) with an argv vector (NULL
+ * terminated). Same capture and return contract as tether_run_shell. */
+int tether_run_argv(const char *const *argv, int timeout_ms,
+                    char *out, size_t out_len, int *truncated);
+
+/* Fill a short human-readable machine summary (OS, CPUs, memory, disk
+ * free for the data directory's volume, uptime) as plain text lines. */
+void tether_machine_status(const TetherConfig *cfg, char *out, size_t out_len);
+
+/* Read the last `lines` lines of a text file into out. Returns 1 when
+ * the file existed. */
+int tether_read_tail(const char *path, int lines, char *out, size_t out_len);
+
+/* Current UTC time as "YYYY-MM-DDTHH:MM:SSZ" into out (>= 21 bytes). */
+void tether_now_utc(char *out, size_t out_len);
+
+/* Collapse a string to a single line of at most max_len chars (plus
+ * NUL), replacing newlines with spaces. For journal summaries. */
+void tether_oneline(char *dst, size_t dst_len, const char *src, size_t max_len);
+
+#endif /* MUSE_TETHER_CORE_H */
