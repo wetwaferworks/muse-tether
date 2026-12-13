@@ -1,0 +1,27 @@
+@echo off
+rem Muse Tether - Windows build with MSVC.
+rem Run from a "Developer Command Prompt for VS" (or any prompt where
+rem cl.exe is on PATH), from the repository root.
+setlocal
+
+echo Building tether-server.exe ...
+cl /nologo /std:c17 /W4 /O2 /Fe:tether-server.exe ^
+    server\main.c server\core.c server\tools.c server\json.c
+if errorlevel 1 goto :fail
+
+echo Building muse-tether-app.exe ...
+cl /nologo /std:c17 /W4 /O2 /Fe:muse-tether-app.exe ^
+    app\main.c app\draw_d2d.c ^
+    /link /SUBSYSTEM:WINDOWS d2d1.lib dwrite.lib dwmapi.lib ole32.lib user32.lib gdi32.lib
+if errorlevel 1 goto :fail
+
+echo.
+echo Built: tether-server.exe, muse-tether-app.exe
+endlocal
+exit /b 0
+
+:fail
+echo.
+echo BUILD FAILED - see the compiler output above.
+endlocal
+exit /b 1

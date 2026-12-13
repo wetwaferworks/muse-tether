@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.16)
+project(muse-tether C)
+
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+
+# The Tether server: pure C, libc + OS APIs only.
+add_executable(tether-server
+    server/main.c
+    server/core.c
+    server/tools.c
+    server/json.c)
+
+if(WIN32)
+    # The Tether app: native Win32, Direct2D + DirectWrite through the
+    # house draw layer (app/draw.h, app/draw_d2d.c).
+    add_executable(muse-tether-app WIN32
+        app/main.c
+        app/draw_d2d.c)
+    target_link_libraries(muse-tether-app PRIVATE d2d1 dwrite dwmapi ole32)
+endif()
