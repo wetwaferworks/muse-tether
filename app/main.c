@@ -23,6 +23,8 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <objbase.h> /* CoInitializeEx, COINIT_* (MSVC needs this) */
+#include <commdlg.h> /* GetOpenFileNameW (Area C attach picker) */
+#include <shellapi.h> /* DragQueryFileW (clipboard file drops) */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,10 +32,12 @@
 
 #include "draw.h"
 #include "tether.h"
+#include "../server/core.h" /* tether_data_dir (Area C sessions dir) */
 #include "update.h"
 #include "config.h"
 #include "agent.h"
 #include "session.h"
+#include "image.h"
 #include "voice.h"
 
 /* ---------- palette ---------- */
@@ -75,6 +79,7 @@ typedef struct {
     int kind;
     char label[48];
     char text[MAX_MESSAGE_TEXT];
+    char image[192]; /* stored image NAME (Area C), "" when none */
 } Message;
 
 static Message g_messages[MAX_MESSAGES];
@@ -101,6 +106,16 @@ static void add_message(int kind, const char *label, const char *text) {
     } else {
         snprintf(m->text, sizeof m->text, "%s", text ? text : "");
     }
+    m->image[0] = '\0';
+}
+
+static void add_message_image(int kind, const char *label,
+                              const char *text, const char *image_name) {
+    add_message(kind, label, text);
+    if (g_message_count > 0)
+        snprintf(g_messages[g_message_count - 1].image,
+                 sizeof g_messages[0].image, "%s",
+                 image_name ? image_name : "");
 }
 
 /* ---------- app state ---------- */
@@ -135,6 +150,61 @@ static int g_hover_stop = 0;
  * committed. */
 static RECT g_mic_rect = {0};
 static int g_hover_mic = 0;
+
+/* Image attachments (Area C). The pending list, the Attach
+ * button, the thumbnail strip above the input, and a small bitmap
+ * cache shared by thumbnails and message cards. */
+#define ATTACH_W 64.0f
+#define STRIP_H 52.0f
+static MtImages *g_images = NULL;
+static RECT g_attach_rect = {0};
+static int g_hover_attach = 0;
+static RECT g_thumb_rects[MT_IMAGE_MAX_PENDING];
+static struct {
+    char path[MT_IMAGE_PATH_MAX];
+    MtBitmap *bmp; /* NULL with path set: load failed, placeholder */
+    int used;
+} g_bmp_cache[32];
+static int g_bmp_next = 0;
+
+static void sessions_dir(char *out, size_t out_len) {
+    char base[1024];
+    tether_data_dir(base, sizeof base);
+    snprintf(out, out_len, "%s/sessions", base);
+}
+
+static MtBitmap *cache_bitmap(const char *full_path) {
+    for (int i = 0; i < 32; i++)
+        if (g_bmp_cache[i].used &&
+            strcmp(g_bmp_cache[i].path, full_path) == 0)
+            return g_bmp_cache[i].bmp;
+    int slot = g_bmp_next;
+    g_bmp_next = (g_bmp_next + 1) % 32;
+    if (g_bmp_cache[slot].bmp)
+        mt_draw_bitmap_destroy(g_bmp_cache[slot].bmp);
+    g_bmp_cache[slot].bmp = mt_draw_bitmap_load(g_draw, full_path);
+    snprintf(g_bmp_cache[slot].path, sizeof g_bmp_cache[slot].path,
+             "%s", full_path);
+    g_bmp_cache[slot].used = 1;
+    return g_bmp_cache[slot].bmp;
+}
+
+/* Display height of a card image at the given width: aspect from
+ * the bitmap's natural size, capped; a fixed placeholder height
+ * when the bitmap cannot load. */
+static float card_image_height(const char *image_name, float width) {
+    char dir[1088], full[MT_IMAGE_PATH_MAX];
+    sessions_dir(dir, sizeof dir);
+    snprintf(full, sizeof full, "%s/%s", dir, image_name);
+    MtBitmap *bmp = cache_bitmap(full);
+    if (!bmp) return 64.0f;
+    float nw = 0, nh = 0;
+    mt_draw_bitmap_size(bmp, &nw, &nh);
+    if (nw <= 0 || nh <= 0) return 64.0f;
+    float h = width * nh / nw;
+    if (h > 320.0f) h = 320.0f;
+    return h;
+}
 static char g_dict_committed[MAX_MESSAGE_TEXT] = "";
 static int g_dict_have_base = 0;
 
@@ -209,6 +279,128 @@ static void set_edit_utf8(const char *text) {
     free(wide);
 }
 
+/* ---------- images (Area C): attach, paste ---------- */
+
+static void report_attach_result(MtImageAddResult r) {
+    if (r == MT_IMG_ADD_OK) {
+        refresh();
+    } else if (r == MT_IMG_ADD_UNSUPPORTED) {
+        add_message(KIND_TETHER, "Tether",
+                    "That file is not an image this app can attach "
+                    "(PNG, JPEG, GIF, or BMP). Nothing was attached.");
+        refresh();
+    } else if (r == MT_IMG_ADD_FULL) {
+        add_message(KIND_TETHER, "Tether",
+                    "That is enough images for one message "
+                    "(16 at most). Nothing more was attached.");
+        refresh();
+    } else {
+        add_message(KIND_TETHER, "Tether",
+                    "That file could not be read, so nothing was attached.");
+        refresh();
+    }
+}
+
+static void on_attach_click(void) {
+    wchar_t file[1024] = L"";
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof ofn);
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = 1024;
+    ofn.lpstrFilter = L"Images\0*.png;*.jpg;*.jpeg;*.gif;*.bmp\0"
+                      L"All files\0*.*\0";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return; /* cancelled: no card */
+    char path[MT_IMAGE_PATH_MAX];
+    WideCharToMultiByte(CP_UTF8, 0, file, -1, path, sizeof path,
+                        NULL, NULL);
+    report_attach_result(mt_images_add(g_images, path));
+}
+
+/* Ctrl+V image paste (integration-c section 4): returns 1 when an
+ * image was attached (the key is consumed), 0 to let the EDIT
+ * control's own text paste proceed. */
+static int try_paste_image(void) {
+    if (!g_images || !OpenClipboard(g_hwnd)) return 0;
+    int attached = 0;
+    if (IsClipboardFormatAvailable(CF_HDROP)) {
+        HDROP drop = (HDROP)GetClipboardData(CF_HDROP);
+        if (drop && DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0) > 0) {
+            wchar_t wpath[1024];
+            if (DragQueryFileW(drop, 0, wpath, 1024) > 0) {
+                char path[MT_IMAGE_PATH_MAX];
+                WideCharToMultiByte(CP_UTF8, 0, wpath, -1, path,
+                                    sizeof path, NULL, NULL);
+                attached =
+                    mt_images_add(g_images, path) == MT_IMG_ADD_OK;
+            }
+        }
+    }
+    if (!attached) {
+        UINT png_fmt = RegisterClipboardFormatW(L"PNG");
+        HANDLE h = png_fmt ? GetClipboardData(png_fmt) : NULL;
+        if (h) {
+            void *data = GlobalLock(h);
+            SIZE_T len = GlobalSize(h);
+            if (data && len > 0) {
+                char dir[1024];
+                tether_data_dir(dir, sizeof dir);
+                attached = mt_images_add_clipboard_bytes(
+                               g_images, (const unsigned char *)data,
+                               (size_t)len, dir) == MT_IMG_ADD_OK;
+            }
+            if (data) GlobalUnlock(h);
+        }
+    }
+    if (!attached && IsClipboardFormatAvailable(CF_DIB)) {
+        HANDLE h = GetClipboardData(CF_DIB);
+        if (h) {
+            unsigned char *dib = (unsigned char *)GlobalLock(h);
+            SIZE_T dib_len = GlobalSize(h);
+            if (dib && dib_len > 0) {
+                DWORD header_size = *(const DWORD *)dib;
+                DWORD colors = 0;
+                if (header_size >= 40) {
+                    const BITMAPINFOHEADER *bih =
+                        (const BITMAPINFOHEADER *)dib;
+                    colors = bih->biClrUsed;
+                    if (colors == 0 && bih->biBitCount <= 8)
+                        colors = 1u << bih->biBitCount;
+                }
+                DWORD offbits = 14 + header_size + colors * 4 +
+                    (header_size >= 40 &&
+                     ((const BITMAPINFOHEADER *)dib)->biCompression ==
+                         BI_BITFIELDS ? 12 : 0);
+                size_t total = 14 + (size_t)dib_len;
+                unsigned char *bmp =
+                    (unsigned char *)malloc(total);
+                if (bmp) {
+                    BITMAPFILEHEADER *bfh =
+                        (BITMAPFILEHEADER *)bmp;
+                    bfh->bfType = 0x4D42;
+                    bfh->bfSize = (DWORD)total;
+                    bfh->bfReserved1 = 0;
+                    bfh->bfReserved2 = 0;
+                    bfh->bfOffBits = offbits;
+                    memcpy(bmp + 14, dib, (size_t)dib_len);
+                    char dir[1024];
+                    tether_data_dir(dir, sizeof dir);
+                    attached = mt_images_add_clipboard_bytes(
+                                   g_images, bmp, total,
+                                   dir) == MT_IMG_ADD_OK;
+                    free(bmp);
+                }
+            }
+            if (dib) GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    if (attached) refresh();
+    return attached;
+}
+
 static void edit_send(void) {
     int len = GetWindowTextLengthW(g_edit);
     if (len <= 0) return;
@@ -230,13 +422,64 @@ static void edit_send(void) {
                             "connected, or another call is still running.");
             }
         } else {
-            add_message(KIND_USER, "You", utf8);
+            /* Area C: store pending attachments beside the
+             * session first, so the card, the session record, and
+             * the agent carriage all reference what exists. */
+            MtImageStored stored[MT_IMAGE_MAX_PENDING];
+            int stored_count = 0;
+            int pending = g_images ? mt_images_count(g_images) : 0;
+            int store_ok = 1;
+            if (pending > 0) {
+                char dir[1088];
+                sessions_dir(dir, sizeof dir);
+                char base[256];
+                snprintf(base, sizeof base, "%s", g_session_id);
+                size_t bl = strlen(base);
+                if (bl > 6 && strcmp(base + bl - 6, ".jsonl") == 0)
+                    base[bl - 6] = '\0';
+                store_ok = mt_images_store(g_images, dir, base, stored,
+                                           MT_IMAGE_MAX_PENDING,
+                                           &stored_count);
+            }
+            add_message_image(KIND_USER, "You", utf8,
+                              stored_count ? stored[0].name : "");
             /* The user turn persists at send time (BUILD-OUT
              * section 4): a crash mid-turn loses nothing written. */
-            mt_session_append(g_session_id, "user", "You", utf8, "");
-            /* Area C seam: image paths for this turn go here;
-             * none until the images integration lands. */
-            int rc = agent_start(g_hwnd, utf8, NULL, 0);
+            mt_session_append(g_session_id, "user", "You", utf8,
+                              stored_count ? stored[0].name : "");
+            const char *paths[MT_IMAGE_MAX_PENDING];
+            for (int i = 0; i < stored_count; i++)
+                paths[i] = stored[i].full_path;
+            int rc = agent_start(g_hwnd, utf8,
+                                 stored_count ? paths : NULL,
+                                 stored_count);
+            if (pending > 0 && stored_count == 0) {
+                add_message(KIND_TETHER, "Tether",
+                            "Those images could not be stored beside "
+                            "the session, so they are still attached "
+                            "above the input and were not sent with "
+                            "the message.");
+            } else if (pending > 0) {
+                char cmd[1024], args[1024];
+                int configured =
+                    mt_config_get("agent_command", cmd, sizeof cmd) &&
+                    cmd[0] != '\0';
+                if (!mt_config_get("agent_args", args, sizeof args))
+                    args[0] = '\0';
+                MtImageCarriage mode =
+                    mt_image_carriage_mode(args, configured);
+                char note[768];
+                if (store_ok && stored_count == pending)
+                    snprintf(note, sizeof note, "%s",
+                             mt_image_carriage_note(mode));
+                else
+                    snprintf(note, sizeof note,
+                             "%s Only %d of %d images could be "
+                             "stored.", mt_image_carriage_note(mode),
+                             stored_count, pending);
+                add_message(KIND_TETHER, "Tether", note);
+                if (rc != AGENT_BAD_ARGS) mt_images_clear(g_images);
+            }
             if (rc == AGENT_NOT_CONFIGURED) {
                 char txt[512];
                 agent_not_configured_text(txt, sizeof txt);
@@ -284,6 +527,11 @@ static LRESULT CALLBACK edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         (GetKeyState(VK_CONTROL) & 0x8000) &&
         (GetKeyState(VK_MENU) & 0x8000))
         return 0; /* the hotkey's character must not reach the box */
+    if (msg == WM_KEYDOWN && wp == 'V' &&
+        (GetKeyState(VK_CONTROL) & 0x8000)) {
+        if (try_paste_image()) return 0; /* an image was attached */
+        /* no image on the clipboard: fall through to text paste */
+    }
     if (msg == WM_KEYDOWN && wp == VK_RETURN) {
         edit_send();
         return 0;
@@ -305,7 +553,7 @@ static LRESULT CALLBACK edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 static void layout_edit(void) {
     RECT rc;
     GetClientRect(g_hwnd, &rc);
-    float x = RAIL_W + PAD;
+    float x = RAIL_W + PAD + ATTACH_W + 8.0f;
     float y = (float)rc.bottom - INPUT_H + 12.0f;
     float w = (float)rc.right - x - PAD;
     /* While an agent turn runs, the Stop button sits at the right
@@ -552,7 +800,10 @@ static void on_update_click(void) {
 
 static float card_height(MtDraw *d, const Message *m, float text_w) {
     float text_h = mt_measure_text(d, m->text, text_w, 14.0f, 0);
-    return 16.0f + 6.0f + text_h + CARD_PAD * 2.0f;
+    float h = 16.0f + 6.0f + text_h + CARD_PAD * 2.0f;
+    if (m->image[0])
+        h += card_image_height(m->image, text_w) + CARD_PAD;
+    return h;
 }
 
 /* Roughly centered label in a button: the draw layer measures
@@ -733,6 +984,8 @@ static void paint(void) {
     float area_w = W - area_x - PAD;
     float area_top = TITLE_H + 8.0f;
     float area_bottom = H - INPUT_H - 4.0f;
+    if (g_images && mt_images_count(g_images) > 0)
+        area_bottom -= STRIP_H;
     float text_w = area_w - CARD_PAD * 2.0f;
 
     float total = 0.0f;
@@ -751,18 +1004,79 @@ static void paint(void) {
             mt_draw_text(g_draw, m->label,
                          area_x + CARD_PAD, y + CARD_PAD, text_w, 16.0f,
                          11.0f, m->kind == KIND_TETHER ? COL_DIM : COL_ACCENT, 1);
+            float text_y = y + CARD_PAD + 22.0f;
+            if (m->image[0]) {
+                float ih = card_image_height(m->image, text_w);
+                char dir[1088], full[MT_IMAGE_PATH_MAX];
+                sessions_dir(dir, sizeof dir);
+                snprintf(full, sizeof full, "%s/%s", dir, m->image);
+                MtBitmap *bmp = cache_bitmap(full);
+                if (bmp) {
+                    mt_draw_bitmap(g_draw, bmp, area_x + CARD_PAD,
+                                   text_y, text_w, ih);
+                } else {
+                    mt_draw_fill_round_rect(g_draw, area_x + CARD_PAD,
+                                            text_y, text_w, ih, 8.0f,
+                                            COL_CARD);
+                    mt_draw_text(g_draw, m->image,
+                                 area_x + CARD_PAD + 8.0f, text_y + 8.0f,
+                                 text_w - 16.0f, 16.0f, 11.0f, COL_DIM, 0);
+                }
+                text_y += ih + CARD_PAD;
+            }
             mt_draw_text(g_draw, m->text, area_x + CARD_PAD,
-                         y + CARD_PAD + 22.0f, text_w, h, 14.0f,
+                         text_y, text_w, h, 14.0f,
                          m->kind == KIND_ACTIVITY ? COL_DIM : COL_TEXT, 0);
         }
         y += h + CARD_GAP;
     }
     mt_draw_clip_end(g_draw);
 
-    /* Input row: a rounded shell behind the real EDIT control */
-    float ix = RAIL_W + PAD;
+    /* Thumbnail strip (Area C): pending attachments sit directly
+     * above the input row; clicking one removes it. */
+    if (g_images && mt_images_count(g_images) > 0) {
+        float sy = H - INPUT_H - 4.0f - STRIP_H + 4.0f;
+        float tx = RAIL_W + PAD;
+        int n = mt_images_count(g_images);
+        for (int i = 0; i < n; i++) {
+            MtBitmap *bmp = cache_bitmap(mt_images_path(g_images, i));
+            if (bmp)
+                mt_draw_bitmap(g_draw, bmp, tx, sy + 4.0f, 64.0f, 44.0f);
+            else
+                mt_draw_fill_round_rect(g_draw, tx, sy + 4.0f, 64.0f,
+                                        44.0f, 6.0f, COL_CARD);
+            mt_draw_stroke_round_rect(g_draw, tx, sy + 4.0f, 64.0f,
+                                      44.0f, 6.0f, COL_BORDER, 1.0f);
+            g_thumb_rects[i].left = (LONG)tx;
+            g_thumb_rects[i].top = (LONG)(sy + 4.0f);
+            g_thumb_rects[i].right = (LONG)(tx + 64.0f);
+            g_thumb_rects[i].bottom = (LONG)(sy + 48.0f);
+            tx += 72.0f;
+        }
+        mt_draw_text(g_draw, "click a thumbnail to remove it",
+                     tx + 8.0f, sy + 18.0f, 260.0f, 16.0f, 11.0f,
+                     COL_DIM, 0);
+    }
+
+    /* Input row: a rounded shell behind the real EDIT control.
+     * The Attach button sits left of the shell (Area C). */
+    float ix = RAIL_W + PAD + ATTACH_W + 8.0f;
     float iy = H - INPUT_H + 12.0f;
     float iw = W - ix - PAD;
+    {
+        float ax = RAIL_W + PAD;
+        mt_draw_fill_round_rect(g_draw, ax, iy + 6.0f, ATTACH_W, 28.0f,
+                                8.0f,
+                                g_hover_attach ? COL_BTN_HOVER : COL_CARD);
+        mt_draw_stroke_round_rect(g_draw, ax, iy + 6.0f, ATTACH_W, 28.0f,
+                                  8.0f, COL_BORDER, 1.0f);
+        draw_button_label("Attach", ax, iy + 6.0f, ATTACH_W, 28.0f,
+                          12.0f, COL_TEXT, 0);
+        g_attach_rect.left = (LONG)ax;
+        g_attach_rect.top = (LONG)(iy + 6.0f);
+        g_attach_rect.right = (LONG)(ax + ATTACH_W);
+        g_attach_rect.bottom = (LONG)(iy + 34.0f);
+    }
     if (g_shell_armed) {
         const char *hint = "shell_exec: type a command, Enter runs it, Escape cancels";
         mt_draw_text(g_draw, hint, ix + iw - 430.0f, iy - 18.0f, 430.0f,
@@ -882,6 +1196,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             layout_edit();
             /* Voice (Area B): never fails the app; the current
              * status arrives as WM_VOICE_STATUS. */
+            g_images = mt_images_create();
             voice_init(hwnd);
             SetFocus(g_edit);
             /* Resolve the active session and replay its turns as
@@ -904,7 +1219,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             kind = KIND_AGENT;
                         else if (strcmp(t->role, "tool") == 0)
                             kind = KIND_TOOL;
-                        add_message(kind, t->label, t->text);
+                        add_message_image(kind, t->label, t->text,
+                                          t->image);
                     }
                     mt_session_free(turns, n);
                 }
@@ -981,15 +1297,18 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int hs = (g_agent_running && PtInRect(&g_stop_rect, pt))
                          ? 1 : 0;
             int hm = PtInRect(&g_mic_rect, pt) ? 1 : 0;
+            int ha = PtInRect(&g_attach_rect, pt) ? 1 : 0;
             if (hb != g_hover_btn || hc != g_hover_connect ||
                 hu != g_hover_update || ht != g_hover_tool ||
-                hs != g_hover_stop || hm != g_hover_mic) {
+                hs != g_hover_stop || hm != g_hover_mic ||
+                ha != g_hover_attach) {
                 g_hover_btn = hb;
                 g_hover_connect = hc;
                 g_hover_update = hu;
                 g_hover_tool = ht;
                 g_hover_stop = hs;
                 g_hover_mic = hm;
+                g_hover_attach = ha;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -997,18 +1316,34 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSELEAVE:
             g_mouse_tracked = 0;
             if (g_hover_btn || g_hover_connect || g_hover_update ||
-                g_hover_tool != -1 || g_hover_stop || g_hover_mic) {
+                g_hover_tool != -1 || g_hover_stop || g_hover_mic ||
+                g_hover_attach) {
                 g_hover_btn = 0;
                 g_hover_connect = 0;
                 g_hover_update = 0;
                 g_hover_tool = -1;
                 g_hover_stop = 0;
                 g_hover_mic = 0;
+                g_hover_attach = 0;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
         case WM_LBUTTONDOWN: {
             POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            if (g_images) {
+                int n = mt_images_count(g_images);
+                for (int i = 0; i < n; i++) {
+                    if (PtInRect(&g_thumb_rects[i], pt)) {
+                        mt_images_remove(g_images, i);
+                        refresh();
+                        return 0;
+                    }
+                }
+            }
+            if (PtInRect(&g_attach_rect, pt)) {
+                on_attach_click();
+                return 0;
+            }
             if (PtInRect(&g_btn_close, pt)) {
                 DestroyWindow(hwnd);
                 return 0;
@@ -1292,6 +1627,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             voice_shutdown();
             agent_shutdown();
             tether_disconnect();
+            if (g_images) mt_images_destroy(g_images);
+            for (int i = 0; i < 32; i++)
+                if (g_bmp_cache[i].bmp)
+                    mt_draw_bitmap_destroy(g_bmp_cache[i].bmp);
             if (g_draw) mt_draw_destroy(g_draw);
             if (g_edit_brush) DeleteObject(g_edit_brush);
             PostQuitMessage(0);

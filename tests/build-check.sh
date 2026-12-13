@@ -104,7 +104,7 @@ if "$MG" -std=c17 -Wall -Wextra -O2 -mwindows -municode \
         app/session.c app/image.c app/panels.c app/perms.c \
         app/voice.c app/voice_match.c app/draw_d2d.c \
         server/json.c server/core.c \
-        -ld2d1 -ldwrite -ldwmapi -lole32 -luser32 -lgdi32 -lwindowscodecs; then
+        -ld2d1 -ldwrite -ldwmapi -lole32 -luser32 -lgdi32 -lwindowscodecs -lcomdlg32 -lshell32; then
     pass "app cross-compiles for Windows, warning-clean"
 else
     fail "app Windows cross-compile"
