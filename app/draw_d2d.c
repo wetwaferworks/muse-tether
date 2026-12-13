@@ -25,6 +25,8 @@ struct MtDraw {
     ID2D1SolidColorBrush *brush;
 };
 
+static int create_target(MtDraw *d);
+
 static D2D1_COLOR_F to_d2d(MtColor c) {
     D2D1_COLOR_F out;
     out.r = c.r;
@@ -113,6 +115,28 @@ MtDraw *mt_draw_create(void *window_handle) {
         free(d);
         return NULL;
     }
+    if (!create_target(d)) {
+        IDWriteFactory_Release(d->write_factory);
+        ID2D1Factory_Release(d->factory);
+        free(d);
+        return NULL;
+    }
+    return d;
+}
+
+/* (Re)create the render target and its brush for the current client
+ * size. Also used to recover when the target is lost (device change,
+ * sleep): the app repaints every frame from scratch, so recreation
+ * is all the recovery it needs. */
+static int create_target(MtDraw *d) {
+    if (d->brush) {
+        ID2D1SolidColorBrush_Release(d->brush);
+        d->brush = NULL;
+    }
+    if (d->target) {
+        ID2D1HwndRenderTarget_Release(d->target);
+        d->target = NULL;
+    }
     RECT rc;
     GetClientRect(d->hwnd, &rc);
     D2D1_SIZE_U size = make_size_u((UINT32)(rc.right - rc.left),
@@ -128,17 +152,22 @@ MtDraw *mt_draw_create(void *window_handle) {
     hprops.hwnd = d->hwnd;
     hprops.pixelSize = size;
     hprops.presentOptions = D2D1_PRESENT_OPTIONS_NONE;
-    hr = ID2D1Factory_CreateHwndRenderTarget(d->factory, &props, &hprops, &d->target);
-    if (FAILED(hr)) {
-        IDWriteFactory_Release(d->write_factory);
-        ID2D1Factory_Release(d->factory);
-        free(d);
-        return NULL;
-    }
+    HRESULT hr = ID2D1Factory_CreateHwndRenderTarget(d->factory, &props, &hprops,
+                                                     &d->target);
+    if (FAILED(hr)) return 0;
+    /* The draw layer's contract (draw.h) is coordinates in 96-DPI
+     * units, and the app lays out in window pixels. A fresh render
+     * target adopts the system DPI instead, so at 125% or 150%
+     * display scaling every drawn coordinate lands scaled while the
+     * layout stays in pixels, and bottom-anchored content (the
+     * welcome card, the input box) falls off the window. Pin the
+     * target to 96 DPI: one draw unit is one pixel at any scaling,
+     * which is the layout math the app already does. */
+    ID2D1RenderTarget_SetDpi((ID2D1RenderTarget *)d->target, 96.0f, 96.0f);
     D2D1_COLOR_F white;
     white.r = white.g = white.b = white.a = 1.0f;
     ID2D1HwndRenderTarget_CreateSolidColorBrush(d->target, &white, NULL, &d->brush);
-    return d;
+    return d->brush != NULL;
 }
 
 void mt_draw_destroy(MtDraw *d) {
@@ -157,16 +186,20 @@ void mt_draw_resize(MtDraw *d, unsigned width, unsigned height) {
 }
 
 void mt_draw_begin(MtDraw *d) {
-    if (d && d->target) ID2D1HwndRenderTarget_BeginDraw(d->target);
+    if (!d) return;
+    if (!d->target) create_target(d); /* lost earlier; rebuild it */
+    if (d->target) ID2D1HwndRenderTarget_BeginDraw(d->target);
 }
 
 void mt_draw_end(MtDraw *d) {
     if (!d || !d->target) return;
     HRESULT hr = ID2D1HwndRenderTarget_EndDraw(d->target, NULL, NULL);
     if (hr == (HRESULT)D2DERR_RECREATE_TARGET) {
-        /* The render target was lost (device change, sleep). Recreate
-         * it on the next create cycle; the app repaints every frame
-         * from scratch, so dropping this frame is safe. */
+        /* The render target was lost (device change, sleep). Drop
+         * this frame; the brush belongs to the lost target, so it
+         * goes too. mt_draw_begin recreates both next frame. */
+        ID2D1SolidColorBrush_Release(d->brush);
+        d->brush = NULL;
         ID2D1HwndRenderTarget_Release(d->target);
         d->target = NULL;
     }
