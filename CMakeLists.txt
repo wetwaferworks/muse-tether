@@ -22,6 +22,7 @@ if(WIN32)
         app/agent.c
         app/session.c
         app/image.c
+        app/panels.c
         app/draw_d2d.c
         server/json.c
         server/core.c)
