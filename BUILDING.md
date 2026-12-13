@@ -13,8 +13,9 @@ Two pieces:
   Direct2D and DirectWrite through a thin house draw layer. The
   window has real controls, the rail's Connect button starts the
   server and joins it over stdio, and the server's tools run from
-  the rail. There is no Muse conversation layer yet; the window
-  says so itself rather than pretending.
+  the rail. The conversation layer talks to one configured agent
+  process (below); when none is configured the window says so
+  itself rather than pretending.
 
 Build notes for the Windows build: everything is pure C, including
 under MSVC. The Windows SDK's `dwrite.h` only compiles as C++, so
@@ -154,9 +155,23 @@ card.
   grant matches; the refusal is shown as a card. The app never
   silently allows a command. Escape in the box cancels.
 
-Typing an ordinary message and pressing Enter adds your card and an
-honest status card: there is no Muse conversation layer yet, so
-nothing is sent to a Muse. The window never invents a reply.
+Typing an ordinary message and pressing Enter sends it to the one
+configured agent process (the `agent_command` / `agent_args` keys in
+`tether-app.conf`; any command-line program that answers a prompt,
+for example a model CLI in print mode). In the default `oneshot`
+mode each message runs the command once: the message goes to its
+stdin (and as the final argument when `agent_args` contains
+`{prompt}`), its stdout streams into the reply card, its stderr
+shows as dim activity lines, and a non-zero exit is reported
+honestly. `agent_mode=session` keeps one long-lived process
+instead, ending each turn at the `agent_turn_marker` line or after
+`agent_idle_ms` of quiet. The Stop button (or Escape) ends the
+in-flight turn and keeps the partial reply. When no agent is
+configured, the window posts an honest status card naming the
+remedy; it never invents a reply. Every turn is saved in the
+session store (`sessions/` in the data directory, one `.jsonl`
+file per session), and the active session's history replays when
+the window opens.
 
 ### Self-update (developer installs)
 
@@ -166,26 +181,39 @@ as `repo_dir` in `tether-app.conf` in the data directory; on first
 use that defaults to the folder the app executable lives in, which
 is the checkout root when the app was built with `build.bat`.
 
-On click, each step is reported in the window and journaled to
-`app.journal`:
+Checking and applying are separate clicks, and each step is
+reported in the window and journaled to `app.journal`:
 
-1. `git fetch`, then HEAD is compared with `origin/main`.
-2. Up to date: it says so and stops. Behind: `git pull --ff-only`.
-   A checkout that is not simply behind (local commits, diverged
-   history) stops the update before anything changes.
-3. The running executable is renamed aside (a running program
+1. **Check for updates** only fetches and compares HEAD with
+   `origin/main`. It changes nothing and never disconnects the
+   tether server: up to date says so and stops, with the
+   connection untouched.
+2. When a check finds the checkout behind, the button becomes
+   **Update now**. Clicking it re-checks first (a checkout fixed
+   by hand in the meantime stops the apply before anything
+   changes), then, only at the moment of the pull, drops the
+   connection: the rebuild also replaces `tether-server.exe`,
+   which cannot be overwritten while it is running. A card says
+   why, at that moment and not before.
+3. `git pull --ff-only`. A checkout that is not simply behind
+   (local commits, diverged history) stops the update before
+   anything changes, in both phases.
+4. The running executable is renamed aside (a running program
    cannot be overwritten, but it can be renamed), `build.bat`
-   runs, and on success the new binary is started and this window
+   runs with its output landing in the folder the app runs from,
+   and on success the new binary is started and this window
    exits. If `cl.exe` is not on PATH, it retries once through the
    Visual Studio 2022 Build Tools environment.
-4. If the build fails, the previous executable is put back and
+5. If the build fails, the previous executable is put back and
    this version keeps running, with the end of the build output
-   shown. You are never left with nothing running.
+   shown, and the window reconnects in place. You are never left
+   with nothing running.
 
-The app must be disconnected to update (the rebuild also replaces
-`tether-server.exe`), so Connect is dropped first, with a card
-saying why. The previous binary, left as `muse-tether-app.old.exe`
-after a successful update, is removed on the next start.
+When the update did disconnect a live connection, the new
+instance reconnects on its own at startup (a one-shot marker in
+`tether-app.conf` tells it to; the marker is consumed once). The
+previous binary, left as `muse-tether-app.old.exe` after a
+successful update, is removed on the next start.
 
 The planned shape for general releases is different: download a
 prebuilt binary and swap it in, no checkout or compiler involved.

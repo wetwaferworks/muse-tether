@@ -12,9 +12,12 @@
  * button starts tether-server.exe and joins it over stdio (see
  * tether.c); the server's tools appear in the rail and run on click,
  * their results landing as cards; the Check for updates button runs
- * the developer-install self-update (see update.c). There is still
- * no Muse conversation layer: typed messages get an honest status
- * card, never a pretend reply.
+ * the developer-install self-update (see update.c). The build-out
+ * adds the conversation layer (see agent.c): typed messages go to
+ * the one configured agent process, its replies stream in as cards,
+ * and every turn persists in the session store (see session.c).
+ * When no agent is configured the window says so plainly, never a
+ * pretend reply.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -28,6 +31,9 @@
 #include "draw.h"
 #include "tether.h"
 #include "update.h"
+#include "config.h"
+#include "agent.h"
+#include "session.h"
 
 /* ---------- palette ---------- */
 static const MtColor COL_CANVAS = MT_COLOR(14, 19, 25);
@@ -60,6 +66,8 @@ static const MtColor COL_WHITE = MT_COLOR(255, 255, 255);
 #define KIND_TETHER 0 /* status and system cards */
 #define KIND_USER 1
 #define KIND_TOOL 2   /* a tool result, labeled with the tool's name */
+#define KIND_AGENT 3  /* an assistant turn from the agent process */
+#define KIND_ACTIVITY 4 /* agent stderr, dim activity lines */
 
 typedef struct {
     int kind;
@@ -69,12 +77,16 @@ typedef struct {
 
 static Message g_messages[MAX_MESSAGES];
 static int g_message_count = 0;
+static int g_agent_card = -1; /* g_messages index of the in-progress
+                               * agent card, or -1 */
 
 static void add_message(int kind, const char *label, const char *text) {
     if (g_message_count >= MAX_MESSAGES) {
         memmove(&g_messages[0], &g_messages[1],
                 sizeof(Message) * (MAX_MESSAGES - 1));
         g_message_count = MAX_MESSAGES - 1;
+        if (g_agent_card > 0) g_agent_card--;
+        else if (g_agent_card == 0) g_agent_card = -1;
     }
     Message *m = &g_messages[g_message_count++];
     m->kind = kind;
@@ -104,6 +116,12 @@ static int g_hover_btn = 0; /* 0 none, 1 min, 2 max, 3 close */
 static int g_maximized = 0;
 static RECT g_restore_rect = {0};
 static int g_mouse_tracked = 0;
+
+/* Conversation state. */
+static char g_session_id[64] = "";
+static int g_agent_running = 0;
+static RECT g_stop_rect = {0};
+static int g_hover_stop = 0;
 
 /* Rail controls. */
 static RECT g_connect_rect = {0};
@@ -136,6 +154,8 @@ static void refresh(void) {
 
 static void run_tool(const char *name); /* below */
 
+static void layout_edit(void);
+
 static void edit_send(void) {
     int len = GetWindowTextLengthW(g_edit);
     if (len <= 0) return;
@@ -158,17 +178,31 @@ static void edit_send(void) {
             }
         } else {
             add_message(KIND_USER, "You", utf8);
-            if (g_tstate == 2) {
+            /* The user turn persists at send time (BUILD-OUT
+             * section 4): a crash mid-turn loses nothing written. */
+            mt_session_append(g_session_id, "user", "You", utf8, "");
+            /* Area C seam: image paths for this turn go here;
+             * none until the images integration lands. */
+            int rc = agent_start(g_hwnd, utf8, NULL, 0);
+            if (rc == AGENT_NOT_CONFIGURED) {
+                char txt[512];
+                agent_not_configured_text(txt, sizeof txt);
+                add_message(KIND_TETHER, "Tether", txt);
+                mt_session_append(g_session_id, "tether", "Tether",
+                                  txt, "");
+            } else if (rc == AGENT_BUSY) {
                 add_message(KIND_TETHER, "Tether",
-                            "The tether is connected, but the Muse "
-                            "conversation layer is the next step, so that "
-                            "message was not sent to a Muse yet. The "
-                            "tools in the rail work now.");
+                            "An agent reply is still running; Stop "
+                            "ends it.");
+            } else if (rc == AGENT_OK) {
+                g_agent_running = 1;
+                add_message(KIND_AGENT, "Muse", "");
+                g_agent_card = g_message_count - 1;
+                layout_edit();
             } else {
                 add_message(KIND_TETHER, "Tether",
-                            "Not connected, so that went nowhere. Press "
-                            "Connect in the rail to start the tether "
-                            "server on this machine.");
+                            "That message could not be sent to the "
+                            "agent process.");
             }
         }
         free(utf8);
@@ -189,6 +223,10 @@ static LRESULT CALLBACK edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         refresh();
         return 0;
     }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE && g_agent_running) {
+        agent_stop();
+        return 0;
+    }
     if (msg == WM_CHAR && wp == '\r') return 0;
     return CallWindowProcW(g_edit_proc, hwnd, msg, wp, lp);
 }
@@ -199,6 +237,9 @@ static void layout_edit(void) {
     float x = RAIL_W + PAD;
     float y = (float)rc.bottom - INPUT_H + 12.0f;
     float w = (float)rc.right - x - PAD;
+    /* While an agent turn runs, the Stop button sits at the right
+     * of the input shell; the edit control gives it room. */
+    if (g_agent_running) w -= 84.0f;
     SetWindowPos(g_edit, NULL, (int)x + 10, (int)y + 8,
                  (int)w - 20, 24, SWP_NOZORDER);
 }
@@ -514,7 +555,8 @@ static void paint(void) {
                          area_x + CARD_PAD, y + CARD_PAD, text_w, 16.0f,
                          11.0f, m->kind == KIND_TETHER ? COL_DIM : COL_ACCENT, 1);
             mt_draw_text(g_draw, m->text, area_x + CARD_PAD,
-                         y + CARD_PAD + 22.0f, text_w, h, 14.0f, COL_TEXT, 0);
+                         y + CARD_PAD + 22.0f, text_w, h, 14.0f,
+                         m->kind == KIND_ACTIVITY ? COL_DIM : COL_TEXT, 0);
         }
         y += h + CARD_GAP;
     }
@@ -531,8 +573,38 @@ static void paint(void) {
     }
     mt_draw_fill_round_rect(g_draw, ix, iy, iw, 40.0f, 10.0f, COL_CARD);
     mt_draw_stroke_round_rect(g_draw, ix, iy, iw, 40.0f, 10.0f, COL_BORDER, 1.0f);
+    if (g_agent_running) {
+        float sx = ix + iw - 76.0f;
+        g_stop_rect.left = (LONG)sx;
+        g_stop_rect.top = (LONG)(iy + 6.0f);
+        g_stop_rect.right = (LONG)(ix + iw - 12.0f);
+        g_stop_rect.bottom = (LONG)(iy + 34.0f);
+        mt_draw_fill_round_rect(g_draw, sx, iy + 6.0f, 64.0f, 28.0f,
+                                8.0f,
+                                g_hover_stop ? COL_BTN_HOVER : COL_CARD);
+        mt_draw_stroke_round_rect(g_draw, sx, iy + 6.0f, 64.0f, 28.0f,
+                                  8.0f, COL_BORDER, 1.0f);
+        draw_button_label("Stop", sx, iy + 6.0f, 64.0f, 28.0f, 12.0f,
+                          COL_TEXT, 0);
+    } else {
+        g_stop_rect.left = g_stop_rect.top = 0;
+        g_stop_rect.right = g_stop_rect.bottom = 0;
+    }
 
     mt_draw_end(g_draw);
+}
+
+/* Append one streamed line to the in-progress agent card. */
+static void agent_card_append(const char *line) {
+    if (g_agent_card < 0 || g_agent_card >= g_message_count) return;
+    Message *m = &g_messages[g_agent_card];
+    size_t used = strlen(m->text);
+    if (used > 0 && used + 1 < MAX_MESSAGE_TEXT) {
+        m->text[used++] = '\n';
+        m->text[used] = '\0';
+    }
+    size_t room = MAX_MESSAGE_TEXT - 1 - used;
+    snprintf(m->text + used, room + 1, "%s", line ? line : "");
 }
 
 /* ---------- window controls ---------- */
@@ -585,6 +657,36 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                                      (LONG_PTR)edit_proc);
             layout_edit();
             SetFocus(g_edit);
+            /* Resolve the active session and replay its turns as
+             * cards (BUILD-OUT section 5). A missing or unreadable
+             * active session starts a fresh one. */
+            {
+                MtSessionTurn *turns = NULL;
+                int n = 0;
+                int loaded = 0;
+                if (mt_config_get("active_session", g_session_id,
+                                  sizeof g_session_id) &&
+                    mt_session_load(g_session_id, &turns, &n)) {
+                    loaded = 1;
+                    for (int i = 0; i < n; i++) {
+                        MtSessionTurn *t = &turns[i];
+                        int kind = KIND_TETHER;
+                        if (strcmp(t->role, "user") == 0)
+                            kind = KIND_USER;
+                        else if (strcmp(t->role, "assistant") == 0)
+                            kind = KIND_AGENT;
+                        else if (strcmp(t->role, "tool") == 0)
+                            kind = KIND_TOOL;
+                        add_message(kind, t->label, t->text);
+                    }
+                    mt_session_free(turns, n);
+                }
+                if (!loaded) {
+                    g_session_id[0] = '\0';
+                    mt_session_create(g_session_id,
+                                      sizeof g_session_id);
+                }
+            }
             return 0;
         }
         case WM_SIZE:
@@ -649,12 +751,16 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int hc = PtInRect(&g_connect_rect, pt) ? 1 : 0;
             int hu = PtInRect(&g_update_rect, pt) ? 1 : 0;
             int ht = tool_at(pt);
+            int hs = (g_agent_running && PtInRect(&g_stop_rect, pt))
+                         ? 1 : 0;
             if (hb != g_hover_btn || hc != g_hover_connect ||
-                hu != g_hover_update || ht != g_hover_tool) {
+                hu != g_hover_update || ht != g_hover_tool ||
+                hs != g_hover_stop) {
                 g_hover_btn = hb;
                 g_hover_connect = hc;
                 g_hover_update = hu;
                 g_hover_tool = ht;
+                g_hover_stop = hs;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -662,11 +768,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSELEAVE:
             g_mouse_tracked = 0;
             if (g_hover_btn || g_hover_connect || g_hover_update ||
-                g_hover_tool != -1) {
+                g_hover_tool != -1 || g_hover_stop) {
                 g_hover_btn = 0;
                 g_hover_connect = 0;
                 g_hover_update = 0;
                 g_hover_tool = -1;
+                g_hover_stop = 0;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -690,6 +797,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (PtInRect(&g_update_rect, pt)) {
                 on_update_click();
+                return 0;
+            }
+            if (g_agent_running && PtInRect(&g_stop_rect, pt)) {
+                agent_stop();
                 return 0;
             }
             int t = tool_at(pt);
@@ -805,7 +916,89 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
+        case WM_AGENT_LINE: {
+            char *line = (char *)lp;
+            if (line) {
+                agent_card_append(line);
+                free(line);
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
+        case WM_AGENT_ACTIVITY: {
+            char *line = (char *)lp;
+            if (line) {
+                add_message(KIND_ACTIVITY, "agent", line);
+                free(line);
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
+        case WM_AGENT_DONE: {
+            MtAgentDone *done = (MtAgentDone *)lp;
+            if (done) {
+                g_agent_running = 0;
+                layout_edit();
+                if (done->spawn_failed) {
+                    /* Drop the empty in-progress card; the failure
+                     * card below is the whole story. */
+                    if (g_agent_card >= 0 &&
+                        g_agent_card < g_message_count &&
+                        g_messages[g_agent_card].text[0] == '\0' &&
+                        g_agent_card == g_message_count - 1) {
+                        g_message_count--;
+                    }
+                    g_agent_card = -1;
+                    add_message(KIND_TETHER, "Tether", done->error);
+                } else {
+                    /* Finalize the in-progress card with the full
+                     * turn text, then persist the turn. */
+                    if (g_agent_card >= 0 &&
+                        g_agent_card < g_message_count) {
+                        Message *m = &g_messages[g_agent_card];
+                        snprintf(m->text, sizeof m->text, "%s",
+                                 done->text ? done->text : "");
+                        if (done->stopped) {
+                            size_t used = strlen(m->text);
+                            snprintf(m->text + used,
+                                     sizeof m->text - used,
+                                     "%s[stopped]",
+                                     used ? "\n" : "");
+                        }
+                        if (done->exit_code != 0) {
+                            size_t used = strlen(m->text);
+                            snprintf(m->text + used,
+                                     sizeof m->text - used,
+                                     "%s[agent exited with code %d]",
+                                     used ? "\n" : "",
+                                     done->exit_code);
+                        }
+                    }
+                    g_agent_card = -1;
+                    mt_session_append(g_session_id, "assistant",
+                                      "Muse",
+                                      done->text ? done->text : "",
+                                      "");
+                    if (done->stopped)
+                        mt_session_append(g_session_id, "tether",
+                                          "Tether",
+                                          "Turn stopped by the user.",
+                                          "");
+                }
+                free(done->text);
+                free(done);
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
+        case WM_AGENT_GONE:
+            add_message(KIND_TETHER, "Tether",
+                        "The session agent process exited between "
+                        "turns; the next message starts it again.");
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
         case WM_DESTROY:
+            agent_shutdown();
             tether_disconnect();
             if (g_draw) mt_draw_destroy(g_draw);
             if (g_edit_brush) DeleteObject(g_edit_brush);
@@ -843,10 +1036,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show) {
                 "Good day. This is the Muse Tether window: one window, "
                 "one Muse, nothing in between. Press Connect in the "
                 "rail to start the tether server on this machine, then "
-                "click a tool in the rail to run it. The Muse "
-                "conversation layer is the next step; until it lands, "
-                "typed messages stay in this window and the shell "
-                "tells you so.");
+                "click a tool in the rail to run it. Type below to "
+                "talk to the configured agent; if none is configured "
+                "yet, the shell tells you so and names the remedy.");
 
     WNDCLASSW wc;
     memset(&wc, 0, sizeof wc);

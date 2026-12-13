@@ -51,10 +51,21 @@ else
     fail "server Windows cross-compile"
 fi
 
+echo "== session store, native unit test =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/test_session \
+        tests/test_session.c app/session.c app/config.c \
+        server/core.c server/json.c \
+        && ./build/test_session > build/test-session-latest.log 2>&1; then
+    pass "session store unit test ($(grep -c '^PASS' build/test-session-latest.log) checks)"
+else
+    fail "session store unit test (see build/test-session-latest.log)"
+fi
+
 echo "== app, Windows cross-compile =="
 if "$MG" -std=c17 -Wall -Wextra -O2 -mwindows -municode \
         -o build/muse-tether-app.exe \
-        app/main.c app/tether.c app/update.c app/config.c app/draw_d2d.c \
+        app/main.c app/tether.c app/update.c app/config.c app/agent.c \
+        app/session.c app/draw_d2d.c \
         server/json.c server/core.c \
         -ld2d1 -ldwrite -ldwmapi -lole32 -luser32 -lgdi32; then
     pass "app cross-compiles for Windows, warning-clean"

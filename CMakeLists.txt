@@ -19,6 +19,8 @@ if(WIN32)
         app/tether.c
         app/update.c
         app/config.c
+        app/agent.c
+        app/session.c
         app/draw_d2d.c
         server/json.c
         server/core.c)
