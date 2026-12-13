@@ -156,6 +156,123 @@ static void test_parser(void) {
     CHECK(perms_parse_line(NULL, &e) == 0, "parser: NULL rejected");
 }
 
+/* ---------- Phase 2: four-field lines, classes, prompts ---------- */
+
+static void test_parser_phase2(void) {
+    MtPermEntry e;
+    /* Legacy lines gain the additive fields with the stdio /
+     * shell_exec defaults. */
+    CHECK(perms_parse_line("2026-12-13T10:00:00Z\tPENDING\tgit status\n", &e) == 1 &&
+          strcmp(e.origin, "stdio") == 0,
+          "phase2: legacy line origin is stdio");
+    CHECK(strcmp(e.tool_class, "shell_exec") == 0,
+          "phase2: legacy line class is shell_exec");
+
+    CHECK(perms_parse_line("2026-12-13T10:05:00Z\tPENDING\tstdio\tlist_dir /tmp/tree\n", &e) == 1,
+          "phase2: four-field list_dir line parses");
+    CHECK(strcmp(e.origin, "stdio") == 0 &&
+          strcmp(e.tool_class, "list_dir") == 0,
+          "phase2: list_dir origin and class");
+    CHECK(strcmp(e.command, "list_dir /tmp/tree") == 0,
+          "phase2: subject rides in the command field");
+    CHECK(strcmp(e.key, "2026-12-13T10:05:00Z\tPENDING\tstdio\tlist_dir /tmp/tree") == 0,
+          "phase2: key is the full four-field line");
+
+    CHECK(perms_parse_line("2026-12-13T10:06:00Z\tPENDING\ttailnet\tread_file /tmp/tree/a.txt\n", &e) == 1 &&
+          strcmp(e.origin, "tailnet") == 0 &&
+          strcmp(e.tool_class, "read_file") == 0,
+          "phase2: tailnet read_file class derived");
+    CHECK(perms_parse_line("2026-12-13T10:07:00Z\tPENDING\tstdio\twrite_file /tmp/tree/notes.txt (42 bytes)\n", &e) == 1 &&
+          strcmp(e.tool_class, "write_file") == 0,
+          "phase2: write_file class derived");
+    CHECK(perms_parse_line("2026-12-13T10:08:00Z\tPENDING\tstdio\trun_build tether\n", &e) == 1 &&
+          strcmp(e.tool_class, "run_build") == 0,
+          "phase2: run_build class derived");
+    CHECK(perms_parse_line("2026-12-13T10:09:00Z\tPENDING\ttailnet\tcapture_screen\n", &e) == 1 &&
+          strcmp(e.tool_class, "capture_screen") == 0 &&
+          strcmp(e.command, "capture_screen") == 0,
+          "phase2: capture_screen class derived");
+
+    /* A tailnet shell command has no tool prefix: the subject is
+     * the command itself and the class falls through to shell_exec. */
+    CHECK(perms_parse_line("2026-12-13T10:10:00Z\tPENDING\ttailnet\tgit status\n", &e) == 1 &&
+          strcmp(e.origin, "tailnet") == 0 &&
+          strcmp(e.tool_class, "shell_exec") == 0 &&
+          strcmp(e.command, "git status") == 0,
+          "phase2: tailnet shell command is shell_exec");
+    CHECK(perms_parse_line("2026-12-13T10:11:00Z\tPENDING\tstdio\tfrobnicate /x\n", &e) == 1 &&
+          strcmp(e.tool_class, "shell_exec") == 0,
+          "phase2: unknown first token falls through to shell_exec");
+
+    CHECK(perms_parse_line("2026-12-13T10:12:00Z\tPENDING\t\tgit status\n", &e) == 0,
+          "phase2: four-field line with empty origin rejected");
+    CHECK(perms_parse_line("2026-12-13T10:12:00Z\tPENDING\ttailnet\t\n", &e) == 0,
+          "phase2: four-field line with empty subject rejected");
+
+    /* Prompt text: write_file names path and byte count as such. */
+    char prompt[PERMS_PROMPT_BUF];
+    perms_parse_line("2026-12-13T10:07:00Z\tPENDING\tstdio\twrite_file /tmp/tree/notes.txt (42 bytes)\n", &e);
+    perms_format_prompt(&e, prompt, sizeof prompt);
+    CHECK(strstr(prompt, "Tool: write_file") != NULL &&
+          strstr(prompt, "Class: write_file") != NULL,
+          "phase2 prompt: write_file tool and class named");
+    CHECK(strstr(prompt, "path: /tmp/tree/notes.txt") != NULL,
+          "phase2 prompt: write_file path read as a path");
+    CHECK(strstr(prompt, "Byte count") != NULL &&
+          strstr(prompt, "42 bytes") != NULL,
+          "phase2 prompt: write_file byte count named");
+    CHECK(strstr(prompt, "as recorded") != NULL,
+          "phase2 prompt: recorded-form caveat kept");
+
+    /* Prompt text: capture_screen names the requesting connection,
+     * and a tailnet entry says the call arrived over the tailnet. */
+    perms_parse_line("2026-12-13T10:09:00Z\tPENDING\ttailnet\tcapture_screen\n", &e);
+    perms_format_prompt(&e, prompt, sizeof prompt);
+    CHECK(strstr(prompt, "screenshot was requested") != NULL,
+          "phase2 prompt: capture_screen states a screenshot was requested");
+    CHECK(strstr(prompt, "'tailnet' connection") != NULL,
+          "phase2 prompt: capture_screen names the connection (origin)");
+    CHECK(strstr(prompt, "arrived over the tailnet") != NULL,
+          "phase2 prompt: tailnet entry says it arrived over the tailnet");
+
+    perms_parse_line("2026-12-13T10:10:00Z\tPENDING\ttailnet\tgit status\n", &e);
+    perms_format_prompt(&e, prompt, sizeof prompt);
+    CHECK(strstr(prompt, "arrived over the tailnet") != NULL,
+          "phase2 prompt: tailnet shell entry says it arrived over the tailnet");
+    perms_parse_line("2026-12-13T10:00:00Z\tPENDING\tgit status\n", &e);
+    perms_format_prompt(&e, prompt, sizeof prompt);
+    CHECK(strstr(prompt, "arrived over the tailnet") == NULL,
+          "phase2 prompt: stdio entry makes no tailnet claim");
+}
+
+/* ---------- Phase 2: listener-line parse ---------- */
+
+static void test_listener_line(void) {
+    char out[128];
+    CHECK(perms_parse_listener_line(
+              "os: test\nlistener: listening 100.64.0.1:8737\nuptime: 5\n",
+              out, sizeof out) == 1 &&
+          strcmp(out, "listening 100.64.0.1:8737") == 0,
+          "listener: line extracted from machine_status text");
+    CHECK(perms_parse_listener_line("listener: off", out, sizeof out) == 1 &&
+          strcmp(out, "off") == 0,
+          "listener: final line without newline parses");
+    CHECK(perms_parse_listener_line("listener: connected 100.64.0.2\r\n",
+                                    out, sizeof out) == 1 &&
+          strcmp(out, "connected 100.64.0.2") == 0,
+          "listener: CRLF value is clean");
+    CHECK(perms_parse_listener_line("os: test\nuptime: 5\n",
+                                    out, sizeof out) == 0 && out[0] == '\0',
+          "listener: absent line returns 0 and empty out (no guessing)");
+    CHECK(perms_parse_listener_line("listener:\n", out, sizeof out) == 0,
+          "listener: empty value counts as absent");
+    CHECK(perms_parse_listener_line("notlistener: off\n",
+                                    out, sizeof out) == 0,
+          "listener: prefix must start the line");
+    CHECK(perms_parse_listener_line(NULL, out, sizeof out) == 0,
+          "listener: NULL text returns 0");
+}
+
 /* ---------- matcher edge cases ---------- */
 
 static void test_grantable(void) {
@@ -338,6 +455,63 @@ static void test_allow_forever(void) {
           "forever: grant survives the startup sweep");
 }
 
+/* ---------- Phase 2: allow-once grant without re-issue ---------- */
+
+static void test_allow_once_grant(void) {
+    perms_init();
+    MtPermEntry e;
+    CHECK(perms_parse_line("2026-12-13T11:00:00Z\tPENDING\ttailnet\twrite_file /tmp/tree/notes.txt (42 bytes)\n", &e) == 1,
+          "grant: tailnet write_file entry parses");
+    CHECK(perms_allow_once_grant(&e) == 1, "grant: grant succeeds");
+    const char *grants = read_text("grants.txt");
+    CHECK(grants && count_occurrences(grants,
+              "write_file /tmp/tree/notes.txt (42 bytes)\n") == 1,
+          "grant: exact-subject transient line is in grants.txt");
+    const char *companion = read_text("grants-transient.txt");
+    CHECK(companion && strstr(companion,
+              "write_file /tmp/tree/notes.txt (42 bytes)") != NULL,
+          "grant: companion file records the transient line");
+    CHECK(perms_allow_once_in_flight() == 0,
+          "grant: no re-issue in flight (nothing was re-issued)");
+    const char *journal = read_text("app.journal");
+    CHECK(journal && strstr(journal, "granted once") != NULL &&
+          strstr(journal, "caller may retry now") != NULL,
+          "grant: journal says granted once, the caller may retry now");
+    CHECK(journal && strstr(journal, "no re-issue") != NULL,
+          "grant: journal states plainly there was no re-issue");
+    const char *resolved = read_text("perms-resolved.txt");
+    CHECK(resolved && strstr(resolved, e.key) != NULL,
+          "grant: entry marked resolved in app-side state");
+
+    /* The grant stays until an existing sweep path removes it:
+     * the startup sweep (perms_init) is that path. */
+    CHECK(perms_init() == 1, "grant: restart init succeeds");
+    grants = read_text("grants.txt");
+    CHECK(grants && count_occurrences(grants,
+              "write_file /tmp/tree/notes.txt (42 bytes)\n") == 0,
+          "grant: startup sweep removes the transient grant");
+    CHECK(!file_exists("grants-transient.txt"),
+          "grant: companion file removed by the sweep");
+
+    /* Grantability applies to subjects exactly as to commands:
+     * both of these fail closed and write nothing. */
+    char snapshot[65536];
+    snprintf(snapshot, sizeof snapshot, "%s",
+             read_text("grants.txt") ? read_text("grants.txt") : "");
+    MtPermEntry bad;
+    perms_parse_line("2026-12-13T11:01:00Z\tPENDING\tstdio\t# comment-like\n", &bad);
+    CHECK(perms_allow_once_grant(&bad) == 0,
+          "grant: '#'-leading subject refused fail-closed");
+    perms_parse_line("2026-12-13T11:02:00Z\tPENDING\ttailnet\tread_file /tmp/tree/*\n", &bad);
+    CHECK(perms_allow_once_grant(&bad) == 0,
+          "grant: '*'-trailing subject refused (would be a prefix grant)");
+    const char *after = read_text("grants.txt");
+    CHECK(after && strcmp(after, snapshot) == 0,
+          "grant: refused grants leave grants.txt byte-identical");
+    CHECK(!file_exists("grants-transient.txt"),
+          "grant: refused grants leave no companion file");
+}
+
 /* ---------- mode writer ---------- */
 
 static void test_mode_writer(void) {
@@ -420,12 +594,15 @@ int main(void) {
     setenv("MUSE_TETHER_HOME", g_dir, 1);
 
     test_parser();
+    test_parser_phase2();
+    test_listener_line();
     test_grantable();
     test_poll_and_deny();
     test_allow_once();
     test_allow_once_rollback();
     test_crash_sweep();
     test_allow_forever();
+    test_allow_once_grant();
     test_mode_writer();
     test_mode_missing_file();
     test_kill_switch();
