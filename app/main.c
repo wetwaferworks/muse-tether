@@ -263,6 +263,11 @@ static int g_tstate = 0;
 static unsigned g_gen = 0;
 static TetherInfo g_info;
 static char g_status[1024] = "not connected";
+/* Phase 2 (Area G): the server's listener state, parsed from
+ * machine_status result text by perms_parse_listener_line. Empty
+ * when the server sent no listener line: shown as nothing, never
+ * guessed (docs/integration-g.md section 4). */
+static char g_listener_status[128] = "";
 static int g_busy = 0;        /* a tool call is in flight */
 static int g_shell_armed = 0; /* next Enter in the box is a shell command */
 static int g_updating = 0;
@@ -801,16 +806,39 @@ static void perm_resolve(int idx, const char *outcome) {
 static void perm_allow_once(int idx) {
     MtPermEntry entry = g_perm_cards[idx].entry; /* copy: actions
                                                   * may re-sort */
+    char why[256];
+    if (!perms_command_grantable(entry.command, why, sizeof why)) {
+        add_message(KIND_TETHER, "Tether", why);
+        refresh();
+        return;
+    }
+    if (strcmp(entry.origin, "stdio") != 0 ||
+        strcmp(entry.tool_class, "shell_exec") != 0) {
+        /* Phase 2 (Area G): the new tool classes, and any
+         * tailnet-origin call. The app did not originate these and
+         * cannot re-issue them (for write_file it never sees the
+         * content; a tailnet caller is remote), so grant without
+         * re-issuing. This path starts no call: no g_busy, no
+         * g_once_entry, no finish hook (docs/integration-g.md
+         * section 3). */
+        if (perms_allow_once_grant(&entry)) {
+            perm_resolve(idx,
+                         "granted once; the caller may retry now "
+                         "(nothing was re-issued from here; the "
+                         "temporary grant is removed by the usual "
+                         "sweep)");
+        } else {
+            add_message(KIND_TETHER, "Tether",
+                        "Allow once could not be done; the reason is "
+                        "in app.journal in the data folder.");
+        }
+        refresh();
+        return;
+    }
     if (g_busy || perms_allow_once_in_flight()) {
         add_message(KIND_TETHER, "Tether",
                     "One call at a time: wait for the running call "
                     "to finish before allowing this one.");
-        refresh();
-        return;
-    }
-    char why[256];
-    if (!perms_command_grantable(entry.command, why, sizeof why)) {
-        add_message(KIND_TETHER, "Tether", why);
         refresh();
         return;
     }
@@ -1167,6 +1195,7 @@ static void on_connect_click(void) {
         g_tstate = 0;
         g_busy = 0;
         g_shell_armed = 0;
+        g_listener_status[0] = '\0';
         set_status("not connected");
         add_message(KIND_TETHER, "Tether",
                     "Disconnected. The tether server was stopped; "
@@ -1341,6 +1370,18 @@ static void paint(void) {
     mt_draw_text(g_draw, g_status, PAD, ry, RAIL_W - PAD * 2,
                  status_h + 4.0f, 12.0f, COL_TEXT, 0);
     ry += status_h + 12.0f;
+    /* Phase 2 (Area G): the listener line, only when the server
+     * reported one (docs/integration-g.md section 4). */
+    if (g_listener_status[0]) {
+        char lbuf[160];
+        snprintf(lbuf, sizeof lbuf, "listener: %s", g_listener_status);
+        float lh = mt_measure_text(g_draw, lbuf, RAIL_W - PAD * 2,
+                                   12.0f, 0);
+        if (lh < 16.0f) lh = 16.0f;
+        mt_draw_text(g_draw, lbuf, PAD, ry, RAIL_W - PAD * 2,
+                     lh + 4.0f, 12.0f, COL_TEXT, 0);
+        ry += lh + 12.0f;
+    }
 
     /* Connect / Disconnect */
     g_connect_rect.left = (LONG)PAD;
@@ -2055,6 +2096,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         snprintf(st, sizeof st, "connected\nserver: %s %s",
                                  info->server_name, info->server_version);
                         set_status(st);
+                        g_listener_status[0] = '\0'; /* fills from
+                            the first machine_status result */
                         char card[512];
                         snprintf(card, sizeof card,
                                  "Connected to the tether server (%s %s). "
@@ -2102,6 +2145,16 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         perms_poll();
                         sync_perm_cards();
                     }
+                    /* Phase 2 (Area G): the listener line rides
+                     * the machine_status result text; parse it
+                     * here, the only place that text exists. */
+                    if (strcmp(res->tool, "machine_status") == 0) {
+                        if (!perms_parse_listener_line(
+                                res->text ? res->text : "",
+                                g_listener_status,
+                                sizeof g_listener_status))
+                            g_listener_status[0] = '\0';
+                    }
                     InvalidateRect(hwnd, NULL, FALSE);
                 }
                 free(res->text);
@@ -2126,6 +2179,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_tstate = 0;
                 g_busy = 0;
                 g_shell_armed = 0;
+                g_listener_status[0] = '\0';
                 set_status("the tether server stopped\n"
                            "Press Connect to start it again.");
                 add_message(KIND_TETHER, "Tether",
