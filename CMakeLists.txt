@@ -12,6 +12,10 @@ add_executable(tether-server
     server/json.c
     server/dispatch.c
     server/listener.c)
+if(WIN32)
+    # Winsock + adapter enumeration for the tailnet listener.
+    target_link_libraries(tether-server PRIVATE ws2_32 iphlpapi)
+endif()
 
 if(WIN32)
     # The Tether app: native Win32, Direct2D + DirectWrite through the

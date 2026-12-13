@@ -45,7 +45,7 @@ fi
 
 echo "== server, Windows cross-compile =="
 if "$MG" -std=c17 -Wall -Wextra -O2 -o build/tether-server.exe \
-        server/main.c server/core.c server/tools.c server/json.c server/dispatch.c server/listener.c; then
+        server/main.c server/core.c server/tools.c server/json.c server/dispatch.c server/listener.c -lws2_32 -liphlpapi; then
     pass "server cross-compiles for Windows, warning-clean"
 else
     fail "server Windows cross-compile"
