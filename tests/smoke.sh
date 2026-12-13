@@ -3,7 +3,9 @@
 #
 # Drives build/tether-server over stdio with JSON-RPC lines and checks:
 #   1. initialize handshake
-#   2. tools/list carries the four v1 tools
+#   2. tools/list carries all nine tools (the four v1 tools plus
+#      the Phase 2 suite: list_dir, read_file, write_file,
+#      run_build, capture_screen)
 #   3. machine_status succeeds
 #   4. shell_exec runs under always-allow
 #   4b. ten repeated short commands each keep their output (the
@@ -49,7 +51,13 @@ check "tools/list has shell_exec" "$OUT_ALLOW" '"name":"shell_exec"'
 check "tools/list has repo_status" "$OUT_ALLOW" '"name":"repo_status"'
 check "tools/list has machine_status" "$OUT_ALLOW" '"name":"machine_status"'
 check "tools/list has read_journal" "$OUT_ALLOW" '"name":"read_journal"'
+check "tools/list has list_dir" "$OUT_ALLOW" '"name":"list_dir"'
+check "tools/list has read_file" "$OUT_ALLOW" '"name":"read_file"'
+check "tools/list has write_file" "$OUT_ALLOW" '"name":"write_file"'
+check "tools/list has run_build" "$OUT_ALLOW" '"name":"run_build"'
+check "tools/list has capture_screen" "$OUT_ALLOW" '"name":"capture_screen"'
 check "machine_status reports cpus" "$OUT_ALLOW" 'cpus:'
+check "machine_status carries the listener line" "$OUT_ALLOW" 'listener: off'
 check "machine_status is not an error" "$OUT_ALLOW" '"isError":false'
 check "shell_exec ran under always-allow" "$OUT_ALLOW" 'tether-smoke-ok'
 check "shell_exec reports exit code 0" "$OUT_ALLOW" 'exit_code: 0'
