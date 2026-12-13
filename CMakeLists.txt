@@ -23,6 +23,7 @@ if(WIN32)
         app/session.c
         app/image.c
         app/panels.c
+        app/perms.c
         app/draw_d2d.c
         server/json.c
         server/core.c)

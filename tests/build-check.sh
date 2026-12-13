@@ -79,11 +79,20 @@ else
     fail "panels logic native test (see build/test-panels-latest.log)"
 fi
 
+echo "== permissions model, native unit test =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/test_perms \
+        tests/test_perms.c app/perms.c server/core.c \
+        && ./build/test_perms > build/test-perms-latest.log 2>&1; then
+    pass "permissions model native test ($(tail -1 build/test-perms-latest.log))"
+else
+    fail "permissions model native test (see build/test-perms-latest.log)"
+fi
+
 echo "== app, Windows cross-compile =="
 if "$MG" -std=c17 -Wall -Wextra -O2 -mwindows -municode \
         -o build/muse-tether-app.exe \
         app/main.c app/tether.c app/update.c app/config.c app/agent.c \
-        app/session.c app/image.c app/panels.c app/draw_d2d.c \
+        app/session.c app/image.c app/panels.c app/perms.c app/draw_d2d.c \
         server/json.c server/core.c \
         -ld2d1 -ldwrite -ldwmapi -lole32 -luser32 -lgdi32 -lwindowscodecs; then
     pass "app cross-compiles for Windows, warning-clean"
