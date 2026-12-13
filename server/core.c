@@ -289,9 +289,18 @@ int tether_run_shell(const char *command, int timeout_ms,
     size_t len = 0;
     DWORD waited = 0;
     int timed_out = 0;
+    int exited = 0;
     for (;;) {
-        DWORD avail = 0;
-        while (PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+        /* Read everything the pipe currently holds. This pass also
+         * runs after the child has exited: output the child wrote
+         * before dying sits in the pipe buffer, and stopping the
+         * moment the process exits loses it. That race is why short
+         * commands (echo) came back empty while slow ones did not
+         * (Cortana's setup report, issue 2). */
+        for (;;) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL)) break;
+            if (avail == 0) break;
             char chunk[2048];
             DWORD want = avail < sizeof chunk ? avail : (DWORD)sizeof chunk;
             DWORD got = 0;
@@ -305,14 +314,39 @@ int tether_run_shell(const char *command, int timeout_ms,
                 if (take < got && truncated) *truncated = 1;
             }
         }
+        if (exited) {
+            /* The child is gone and the pipe read empty above. A
+             * grandchild can still hold the write end and deliver a
+             * late trickle, so require a short quiet window (or a
+             * broken pipe, meaning every write end is closed) before
+             * calling the output complete. */
+            int quiet = 0;
+            for (int i = 0; i < 5 && !quiet; i++) {
+                DWORD avail = 0;
+                if (!PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL)) {
+                    quiet = 1; /* pipe broken: nothing more can arrive */
+                } else if (avail > 0) {
+                    break; /* more output: go read it */
+                } else if (i == 4) {
+                    quiet = 1;
+                } else {
+                    Sleep(10);
+                }
+            }
+            if (quiet) break;
+            continue;
+        }
         DWORD wr2 = WaitForSingleObject(pi.hProcess, 50);
-        if (wr2 == WAIT_OBJECT_0) break;
+        if (wr2 == WAIT_OBJECT_0) {
+            exited = 1; /* loop back and drain before returning */
+            continue;
+        }
         waited += 50;
         if ((int)waited >= timeout_ms) {
             timed_out = 1;
             TerminateProcess(pi.hProcess, 1);
             WaitForSingleObject(pi.hProcess, 2000);
-            break;
+            exited = 1; /* drain whatever it wrote before dying */
         }
     }
     CloseHandle(rd);

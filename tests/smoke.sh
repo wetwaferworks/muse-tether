@@ -6,6 +6,8 @@
 #   2. tools/list carries the four v1 tools
 #   3. machine_status succeeds
 #   4. shell_exec runs under always-allow
+#   4b. ten repeated short commands each keep their output (the
+#       pipe-drain regression: fast commands used to lose theirs)
 #   5. shell_exec fails closed under ask-first with no grant, and the
 #      pending request is recorded
 #   6. the journal recorded the calls
@@ -51,6 +53,27 @@ check "machine_status reports cpus" "$OUT_ALLOW" 'cpus:'
 check "machine_status is not an error" "$OUT_ALLOW" '"isError":false'
 check "shell_exec ran under always-allow" "$OUT_ALLOW" 'tether-smoke-ok'
 check "shell_exec reports exit code 0" "$OUT_ALLOW" 'exit_code: 0'
+
+# --- repeated short commands: output must survive the child exiting -------
+# Regression cover for the Windows pipe-drain race (Cortana's setup
+# report, issue 2): a fast command writes its output and exits at
+# once, and a reader that stops at process exit loses what is still
+# buffered in the pipe. Ten short commands, each with its own marker;
+# every marker must come back.
+LOOP_REQ=""
+i=1
+while [ $i -le 10 ]; do
+    LOOP_REQ="$LOOP_REQ{\"jsonrpc\":\"2.0\",\"id\":$((100 + i)),\"method\":\"tools/call\",\"params\":{\"name\":\"shell_exec\",\"arguments\":{\"command\":\"echo tether-loop-$i\"}}}
+"
+    i=$((i + 1))
+done
+OUT_LOOP="$(printf '%s' "$LOOP_REQ" \
+    | MUSE_TETHER_HOME="$HOME_ALLOW" MUSE_TETHER_PERMISSION_MODE=always-allow "$BIN")"
+i=1
+while [ $i -le 10 ]; do
+    check "short command $i keeps its output" "$OUT_LOOP" "tether-loop-$i"
+    i=$((i + 1))
+done
 
 # --- journal --------------------------------------------------------------
 JOURNAL="$HOME_ALLOW/tether.journal"
