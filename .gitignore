@@ -1,0 +1,26 @@
+# Build output
+build/
+out/
+*.o
+*.obj
+*.exe
+*.dll
+*.lib
+*.pdb
+*.ilk
+*.exp
+
+# Editor and OS noise
+.vs/
+.vscode/
+*.user
+Thumbs.db
+.DS_Store
+
+# Local Muse Tether runtime state (never commit your own machine's data)
+.muse-tether/
+tether-data/
+*.journal
+grants.txt
+permission-requests.log
+tether.stop
