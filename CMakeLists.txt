@@ -21,8 +21,9 @@ if(WIN32)
         app/config.c
         app/agent.c
         app/session.c
+        app/image.c
         app/draw_d2d.c
         server/json.c
         server/core.c)
-    target_link_libraries(muse-tether-app PRIVATE d2d1 dwrite dwmapi ole32)
+    target_link_libraries(muse-tether-app PRIVATE d2d1 dwrite dwmapi ole32 windowscodecs)
 endif()

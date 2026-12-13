@@ -61,13 +61,22 @@ else
     fail "session store unit test (see build/test-session-latest.log)"
 fi
 
+echo "== image attachment model, native unit test =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/test_image \
+        tests/test_image.c app/image.c \
+        && ./build/test_image > build/test-image-latest.log 2>&1; then
+    pass "image attachment model native test"
+else
+    fail "image attachment model native test (see build/test-image-latest.log)"
+fi
+
 echo "== app, Windows cross-compile =="
 if "$MG" -std=c17 -Wall -Wextra -O2 -mwindows -municode \
         -o build/muse-tether-app.exe \
         app/main.c app/tether.c app/update.c app/config.c app/agent.c \
-        app/session.c app/draw_d2d.c \
+        app/session.c app/image.c app/draw_d2d.c \
         server/json.c server/core.c \
-        -ld2d1 -ldwrite -ldwmapi -lole32 -luser32 -lgdi32; then
+        -ld2d1 -ldwrite -ldwmapi -lole32 -luser32 -lgdi32 -lwindowscodecs; then
     pass "app cross-compiles for Windows, warning-clean"
 else
     fail "app Windows cross-compile"
