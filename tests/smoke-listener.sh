@@ -12,7 +12,9 @@
 #      nothing dispatched, token values never journaled
 #   2. a non-auth first line: dropped
 #   3. right token: initialize answers, machine_status answers and
-#      its text carries the "listener:" line
+#      its text carries the "listener:" line ("connected <peer>"
+#      during the call itself; the "listening <addr>:<port>" form
+#      is asserted over stdio before any client connects)
 #   4. a gated shell_exec is refused and recorded in
 #      permission-requests.log with origin tailnet (four-field line)
 #   5. kill switch: with tether.stop present, a dispatched call
@@ -74,6 +76,28 @@ while [ $i -lt 50 ]; do
 done
 check "listener journals listening" "$LISTENING" 'listening'
 check "listener bind override journaled" "$LISTENING" 'MUSE_TETHER_LISTEN_ADDR'
+
+# While no client is connected, machine_status over stdio must
+# report the listening state (docs/PHASE2.md section 4: the status
+# is "listening <addr>:<port>" until a peer connects, then
+# "connected <peer addr>"; the TCP section below asserts the
+# connected form during its own call).
+printf '%s\n%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"machine_status","arguments":{}}}' \
+    >&9
+i=0
+STDIO_OUT=""
+while [ $i -lt 50 ]; do
+    STDIO_OUT="$(cat "$WORK/server-stdout.log" 2>/dev/null)"
+    case "$STDIO_OUT" in
+        *listener:*) break ;;
+    esac
+    sleep 0.1
+    i=$((i + 1))
+done
+check "machine_status over stdio reports the listening address" \
+    "$STDIO_OUT" "listening 127.0.0.1:$PORT"
 
 # --- TCP driver -------------------------------------------------------------
 cat > "$WORK/drive.py" <<'PYEOF'
@@ -153,7 +177,8 @@ check "right token authenticates" "$OUT" 'AUTH_REPLY {"jsonrpc":"2.0","id":1,"re
 check "initialize answers after auth" "$OUT" '"name":"muse-tether"'
 check "machine_status answers" "$OUT" 'MACHINE_REPLY {"jsonrpc":"2.0","id":3,"result"'
 check "machine_status carries the listener line" "$OUT" 'listener:'
-check "machine_status reports listening on the test address" "$OUT" "listening 127.0.0.1:$PORT"
+check "machine_status reports the connected peer during a tailnet call" \
+    "$OUT" 'listener: connected 127.0.0.1'
 check "gated shell_exec refused in ask-first" "$OUT" 'SHELL_REPLY {"jsonrpc":"2.0","id":4,"result"'
 check "gated shell_exec is an error" "$OUT" '"isError":true'
 check "gated shell_exec did not run" "$OUT" 'Permission not granted'
