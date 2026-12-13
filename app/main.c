@@ -39,6 +39,7 @@
 #include "session.h"
 #include "image.h"
 #include "panels.h"
+#include "perms.h"
 #include "voice.h"
 
 /* ---------- palette ---------- */
@@ -165,6 +166,25 @@ static const char *const VIEW_NAMES[6] = {
 
 static void set_view(int v); /* defined with the panels wiring */
 static int view_hotkey(UINT msg, WPARAM wp);
+static void perm_mode_confirm(void); /* defined with the perms wiring */
+/* Permissions state (Area E) lives up here because edit_send and
+ * edit_proc, which sit above the perms wiring block, use it. */
+#define MAX_PERM_CARDS 32
+typedef struct {
+    MtPermEntry entry; /* the card OWNS a copy */
+    int resolved;
+    char outcome[256];
+    RECT once_rect, forever_rect, deny_rect;
+} PermCard;
+static PermCard g_perm_cards[MAX_PERM_CARDS];
+static int g_perm_card_count = 0;
+static MtPermEntry g_once_entry; /* the in-flight allow-once */
+static int g_perm_forever_card = -1; /* armed allow-forever card */
+static char g_mode_confirm[32] = ""; /* armed mode-switch target */
+static RECT g_kill_rect = {0};
+static RECT g_mode_rect = {0};
+static char g_perm_mode[32] = PERMS_MODE_ASK_FIRST;
+static void perm_resolve(int idx, const char *outcome);
 
 /* Image attachments (Area C). The pending list, the Attach
  * button, the thumbnail strip above the input, and a small bitmap
@@ -426,7 +446,31 @@ static void edit_send(void) {
     char *utf8 = (char *)malloc((size_t)need);
     if (utf8) {
         WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, need, NULL, NULL);
-        if (g_shell_armed) {
+        if (g_perm_forever_card >= 0) {
+            /* Allow forever (Area E): the box holds the editable
+             * grant pattern for the armed card. Checked before
+             * the shell arm, per integration-e. */
+            int idx = g_perm_forever_card;
+            g_perm_forever_card = -1;
+            char why[256];
+            if (!perms_pattern_valid(utf8, why, sizeof why)) {
+                add_message(KIND_TETHER, "Tether", why);
+            } else if (idx < g_perm_card_count) {
+                MtPermEntry entry = g_perm_cards[idx].entry;
+                if (perms_allow_forever(&entry, utf8)) {
+                    char outcome[300];
+                    snprintf(outcome, sizeof outcome,
+                             "allowed forever: `%s` is now a "
+                             "permanent line in grants.txt", utf8);
+                    perm_resolve(idx, outcome);
+                } else {
+                    add_message(KIND_TETHER, "Tether",
+                                "Allow forever could not be written; "
+                                "the reason is in app.journal in the "
+                                "data folder.");
+                }
+            }
+        } else if (g_shell_armed) {
             g_shell_armed = 0;
             add_message(KIND_USER, "You (shell_exec)", utf8);
             if (tether_call_shell(utf8) == 0) {
@@ -549,7 +593,29 @@ static LRESULT CALLBACK edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         /* no image on the clipboard: fall through to text paste */
     }
     if (msg == WM_KEYDOWN && wp == VK_RETURN) {
+        if (g_mode_confirm[0]) {
+            perm_mode_confirm();
+            return 0;
+        }
         edit_send();
+        return 0;
+    }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE &&
+        g_perm_forever_card >= 0) {
+        g_perm_forever_card = -1;
+        SetWindowTextW(g_edit, L"");
+        add_message(KIND_TETHER, "Tether",
+                    "Allow forever cancelled; nothing was written "
+                    "to grants.txt.");
+        refresh();
+        return 0;
+    }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE && g_mode_confirm[0]) {
+        g_mode_confirm[0] = '\0';
+        add_message(KIND_TETHER, "Tether",
+                    "Permission mode switch cancelled; tether.conf "
+                    "is unchanged.");
+        refresh();
         return 0;
     }
     if (msg == WM_KEYDOWN && wp == VK_ESCAPE && g_shell_armed) {
@@ -669,6 +735,185 @@ static int view_hotkey(UINT msg, WPARAM wp) {
         return 1;
     }
     return 0;
+}
+
+/* ---------- permissions wiring (Area E) ---------- */
+
+#define IDT_PERMS_POLL 1
+
+static int perms_reissue(const char *cmd, void *ctx) {
+    (void)ctx;
+    return tether_call_shell(cmd); /* 0 = in flight */
+}
+
+static void sync_perm_cards(void) {
+    int n = perms_pending_count();
+    for (int i = 0; i < n; i++) {
+        const MtPermEntry *e = perms_pending_at(i);
+        if (!e) continue;
+        int known = 0;
+        for (int j = 0; j < g_perm_card_count; j++)
+            if (strcmp(g_perm_cards[j].entry.key, e->key) == 0) {
+                known = 1;
+                break;
+            }
+        if (known || g_perm_card_count >= MAX_PERM_CARDS) continue;
+        PermCard *c = &g_perm_cards[g_perm_card_count++];
+        c->entry = *e;
+        c->resolved = 0;
+        c->outcome[0] = '\0';
+        memset(&c->once_rect, 0, sizeof(RECT));
+        memset(&c->forever_rect, 0, sizeof(RECT));
+        memset(&c->deny_rect, 0, sizeof(RECT));
+    }
+}
+
+static float perm_card_height(MtDraw *d, const PermCard *c,
+                              float text_w) {
+    char text[PERMS_PROMPT_BUF];
+    perms_format_prompt(&c->entry, text, sizeof text);
+    float th = mt_measure_text(d, text, text_w, 13.5f, 0);
+    float h = CARD_PAD + 16.0f + 6.0f + th + 8.0f + CARD_PAD;
+    h += c->resolved ? 18.0f : 30.0f;
+    return h;
+}
+
+static void perm_resolve(int idx, const char *outcome) {
+    if (idx < 0 || idx >= g_perm_card_count) return;
+    g_perm_cards[idx].resolved = 1;
+    snprintf(g_perm_cards[idx].outcome,
+             sizeof g_perm_cards[idx].outcome, "%s", outcome);
+}
+
+static void perm_allow_once(int idx) {
+    MtPermEntry entry = g_perm_cards[idx].entry; /* copy: actions
+                                                  * may re-sort */
+    if (g_busy || perms_allow_once_in_flight()) {
+        add_message(KIND_TETHER, "Tether",
+                    "One call at a time: wait for the running call "
+                    "to finish before allowing this one.");
+        refresh();
+        return;
+    }
+    char why[256];
+    if (!perms_command_grantable(entry.command, why, sizeof why)) {
+        add_message(KIND_TETHER, "Tether", why);
+        refresh();
+        return;
+    }
+    if (perms_allow_once_begin(&entry, perms_reissue, NULL)) {
+        g_once_entry = entry;
+        g_busy = 1;
+        perm_resolve(idx,
+                     "re-issued; the temporary grant is removed "
+                     "when the call finishes");
+    } else {
+        add_message(KIND_TETHER, "Tether",
+                    "Allow once could not be done; the reason is "
+                    "in app.journal in the data folder.");
+    }
+    refresh();
+}
+
+static void perm_deny(int idx) {
+    MtPermEntry entry = g_perm_cards[idx].entry;
+    perms_deny(&entry);
+    perm_resolve(idx, "denied; nothing was written to grants.txt");
+    refresh();
+}
+
+static void perm_arm_forever(int idx) {
+    g_perm_forever_card = idx;
+    if (g_view != 0) set_view(0);
+    set_edit_utf8(g_perm_cards[idx].entry.command);
+    SetFocus(g_edit);
+    refresh();
+}
+
+/* The mode switch, confirmed (integration-e section 6). */
+static void perm_mode_arm(void) {
+    const char *target =
+        strcmp(g_perm_mode, PERMS_MODE_ALWAYS_ALLOW) == 0
+            ? PERMS_MODE_ASK_FIRST
+            : PERMS_MODE_ALWAYS_ALLOW;
+    snprintf(g_mode_confirm, sizeof g_mode_confirm, "%s", target);
+    if (g_view != 0) set_view(0);
+    if (strcmp(target, PERMS_MODE_ALWAYS_ALLOW) == 0)
+        add_message(KIND_TETHER, "Tether",
+                    "Switch permission mode to always-allow? Every "
+                    "shell command will run without asking. The "
+                    "change is written to tether.conf, journaled, "
+                    "and takes effect on the next Connect. Press "
+                    "Enter in the input box to confirm, Escape to "
+                    "cancel.");
+    else
+        add_message(KIND_TETHER, "Tether",
+                    "Switch permission mode to ask-first? Shell "
+                    "commands will ask before they run unless a "
+                    "grant in grants.txt already covers them. The "
+                    "change is written to tether.conf, journaled, "
+                    "and takes effect on the next Connect. Press "
+                    "Enter in the input box to confirm, Escape to "
+                    "cancel.");
+    SetFocus(g_edit);
+    refresh();
+}
+
+static void perm_mode_confirm(void) {
+    char target[32];
+    snprintf(target, sizeof target, "%s", g_mode_confirm);
+    g_mode_confirm[0] = '\0';
+    if (!perms_set_mode(target)) {
+        add_message(KIND_TETHER, "Tether",
+                    "The permission mode could not be written; "
+                    "the reason is in app.journal in the data "
+                    "folder.");
+        refresh();
+        return;
+    }
+    snprintf(g_perm_mode, sizeof g_perm_mode, "%s", target);
+    char note[320];
+    if (g_tstate == 2 && !g_busy && !perms_allow_once_in_flight() &&
+        !g_updating) {
+        on_connect_click(); /* disconnect */
+        on_connect_click(); /* reconnect */
+        snprintf(note, sizeof note,
+                 "permission mode is now %s; the tether was "
+                 "reconnected so it applies now.", target);
+    } else if (g_tstate == 2) {
+        snprintf(note, sizeof note,
+                 "permission mode is now %s in tether.conf; the "
+                 "tether is busy, so it takes effect on the next "
+                 "Connect.", target);
+    } else {
+        snprintf(note, sizeof note,
+                 "permission mode is now %s; it takes effect on "
+                 "the next Connect.", target);
+    }
+    add_message(KIND_TETHER, "Tether", note);
+    refresh();
+}
+
+static void perm_kill_switch(void) {
+    if (perms_engage_kill_switch()) {
+        char path[1200], note[1500];
+        perms_data_path(path, sizeof path, "tether.stop");
+        snprintf(note, sizeof note,
+                 "Kill switch engaged: tether.stop now exists at "
+                 "%s. The tether server will exit before handling "
+                 "its next request (an idle server exits on the "
+                 "next call, not necessarily this instant). To "
+                 "clear it, delete that file by hand; there is "
+                 "deliberately no button for that, so the switch "
+                 "is a deliberate act in both directions.", path);
+        add_message(KIND_TETHER, "Tether", note);
+    } else {
+        add_message(KIND_TETHER, "Tether",
+                    "The kill switch file could not be created; "
+                    "see app.journal in the data folder.");
+    }
+    if (g_view != 0) set_view(0);
+    refresh();
 }
 
 /* ---------- voice (Area B) ---------- */
@@ -850,6 +1095,11 @@ static void run_tool(const char *name) {
 static void on_connect_click(void) {
     if (g_tstate == 1) return;
     if (g_tstate == 2) {
+        /* Allow-once finish hook: a disconnect also ends the
+         * in-flight call, so its temporary grant comes out. */
+        if (perms_allow_once_in_flight())
+            perms_allow_once_finish(&g_once_entry);
+        KillTimer(g_hwnd, IDT_PERMS_POLL);
         tether_disconnect();
         g_tstate = 0;
         g_busy = 0;
@@ -1077,6 +1327,48 @@ static void paint(void) {
     }
     ry += 46.0f;
 
+    /* Permissions (Area E): pending badge, mode line, mode switch,
+     * kill switch. The badge is a count, not a control: it appears
+     * and disappears purely from perms_pending_count(). */
+    if (perms_pending_count() > 0) {
+        char badge[64];
+        snprintf(badge, sizeof badge, "Permissions: %d pending",
+                 perms_pending_count());
+        mt_draw_fill_round_rect(g_draw, PAD, ry, RAIL_W - PAD * 2,
+                                26.0f, 13.0f, COL_ACCENT);
+        draw_button_label(badge, PAD, ry, RAIL_W - PAD * 2, 26.0f,
+                          12.0f, COL_WHITE, 1);
+        ry += 34.0f;
+    }
+    {
+        char mode_line[64];
+        snprintf(mode_line, sizeof mode_line, "permission_mode: %s",
+                 g_perm_mode);
+        mt_draw_text(g_draw, mode_line, PAD, ry, RAIL_W - PAD * 2,
+                     16.0f, 11.5f, COL_DIM, 0);
+        ry += 20.0f;
+        g_mode_rect.left = (LONG)PAD;
+        g_mode_rect.top = (LONG)ry;
+        g_mode_rect.right = (LONG)(RAIL_W - PAD);
+        g_mode_rect.bottom = (LONG)(ry + 26.0f);
+        mt_draw_fill_round_rect(g_draw, PAD, ry, RAIL_W - PAD * 2,
+                                26.0f, 8.0f, COL_CARD);
+        mt_draw_stroke_round_rect(g_draw, PAD, ry, RAIL_W - PAD * 2,
+                                  26.0f, 8.0f, COL_BORDER, 1.0f);
+        draw_button_label("Switch permission mode", PAD, ry,
+                          RAIL_W - PAD * 2, 26.0f, 12.0f, COL_TEXT, 0);
+        ry += 32.0f;
+        g_kill_rect.left = (LONG)PAD;
+        g_kill_rect.top = (LONG)ry;
+        g_kill_rect.right = (LONG)(RAIL_W - PAD);
+        g_kill_rect.bottom = (LONG)(ry + 26.0f);
+        mt_draw_stroke_round_rect(g_draw, PAD, ry, RAIL_W - PAD * 2,
+                                  26.0f, 8.0f, COL_BORDER, 1.0f);
+        draw_button_label("Kill switch", PAD, ry, RAIL_W - PAD * 2,
+                          26.0f, 12.0f, COL_TEXT, 0);
+        ry += 38.0f;
+    }
+
     /* Tools, when connected */
     if (g_tstate == 2) {
         mt_draw_fill_rect(g_draw, PAD, ry, RAIL_W - PAD * 2, 1.0f, COL_BORDER);
@@ -1116,6 +1408,9 @@ static void paint(void) {
     float total = 0.0f;
     for (int i = 0; i < g_message_count; i++)
         total += card_height(g_draw, &g_messages[i], text_w) + CARD_GAP;
+    for (int i = 0; i < g_perm_card_count; i++)
+        total += perm_card_height(g_draw, &g_perm_cards[i], text_w) +
+                 CARD_GAP;
     float y = area_bottom - total;
     if (y < area_top) y = area_top;
 
@@ -1152,6 +1447,61 @@ static void paint(void) {
             mt_draw_text(g_draw, m->text, area_x + CARD_PAD,
                          text_y, text_w, h, 14.0f,
                          m->kind == KIND_ACTIVITY ? COL_DIM : COL_TEXT, 0);
+        }
+        y += h + CARD_GAP;
+    }
+    /* Permission prompt cards (Area E): after the messages, in
+     * the same bottom-anchored stack. */
+    for (int i = 0; i < g_perm_card_count; i++) {
+        PermCard *c = &g_perm_cards[i];
+        float h = perm_card_height(g_draw, c, text_w);
+        if (y + h >= area_top && y <= area_bottom) {
+            char text[PERMS_PROMPT_BUF];
+            perms_format_prompt(&c->entry, text, sizeof text);
+            float th = mt_measure_text(g_draw, text, text_w, 13.5f, 0);
+            mt_draw_fill_round_rect(g_draw, area_x, y, area_w, h,
+                                    10.0f, COL_CARD);
+            mt_draw_stroke_round_rect(g_draw, area_x, y, area_w, h,
+                                      10.0f, COL_ACCENT, 1.0f);
+            mt_draw_text(g_draw, "Permission", area_x + CARD_PAD,
+                         y + CARD_PAD, text_w, 16.0f, 11.0f,
+                         COL_ACCENT, 1);
+            mt_draw_text(g_draw, text, area_x + CARD_PAD,
+                         y + CARD_PAD + 22.0f, text_w, th, 13.5f,
+                         COL_TEXT, 0);
+            float by = y + CARD_PAD + 22.0f + th + 8.0f;
+            if (c->resolved) {
+                mt_draw_text(g_draw, c->outcome, area_x + CARD_PAD,
+                             by + 4.0f, text_w, 16.0f, 12.0f,
+                             COL_DIM, 0);
+                memset(&c->once_rect, 0, sizeof(RECT));
+                memset(&c->forever_rect, 0, sizeof(RECT));
+                memset(&c->deny_rect, 0, sizeof(RECT));
+            } else {
+                float bx = area_x + CARD_PAD;
+                const struct { const char *label; float w; RECT *r; }
+                btns[3] = {
+                    { "Allow once", 110.0f, &c->once_rect },
+                    { "Allow forever...", 150.0f, &c->forever_rect },
+                    { "Deny", 80.0f, &c->deny_rect },
+                };
+                for (int b = 0; b < 3; b++) {
+                    mt_draw_fill_round_rect(g_draw, bx, by,
+                                            btns[b].w, 28.0f, 8.0f,
+                                            COL_CARD_USER);
+                    mt_draw_stroke_round_rect(g_draw, bx, by,
+                                              btns[b].w, 28.0f, 8.0f,
+                                              COL_BORDER, 1.0f);
+                    draw_button_label(btns[b].label, bx, by,
+                                      btns[b].w, 28.0f, 12.0f,
+                                      COL_TEXT, 0);
+                    btns[b].r->left = (LONG)bx;
+                    btns[b].r->top = (LONG)by;
+                    btns[b].r->right = (LONG)(bx + btns[b].w);
+                    btns[b].r->bottom = (LONG)(by + 28.0f);
+                    bx += btns[b].w + 8.0f;
+                }
+            }
         }
         y += h + CARD_GAP;
     }
@@ -1206,6 +1556,19 @@ static void paint(void) {
         const char *hint = "shell_exec: type a command, Enter runs it, Escape cancels";
         mt_draw_text(g_draw, hint, ix + iw - 430.0f, iy - 18.0f, 430.0f,
                      14.0f, 11.0f, COL_DIM, 0);
+    }
+    if (g_perm_forever_card >= 0) {
+        const char *hint = "allow forever: edit the grant pattern if you want a prefix (end it with *), Enter writes it to grants.txt permanently, Escape cancels";
+        mt_draw_text(g_draw, hint, ix, iy - 18.0f, iw, 14.0f, 11.0f,
+                     COL_DIM, 0);
+    }
+    if (g_mode_confirm[0]) {
+        char hint[128];
+        snprintf(hint, sizeof hint,
+                 "permission mode: Enter confirms the switch to %s, Escape cancels",
+                 g_mode_confirm);
+        mt_draw_text(g_draw, hint, ix, iy - 18.0f, iw, 14.0f, 11.0f,
+                     COL_DIM, 0);
     }
     mt_draw_fill_round_rect(g_draw, ix, iy, iw, 40.0f, 10.0f, COL_CARD);
     mt_draw_stroke_round_rect(g_draw, ix, iy, iw, 40.0f, 10.0f, COL_BORDER, 1.0f);
@@ -1335,6 +1698,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
              * status arrives as WM_VOICE_STATUS. */
             g_images = mt_images_create();
             panels_init();
+            perms_init(); /* sweeps leftover transient grants */
+            perms_poll();
+            sync_perm_cards();
+            perms_get_mode(g_perm_mode, sizeof g_perm_mode);
             voice_init(hwnd);
             SetFocus(g_edit);
             /* Resolve the active session and replay its turns as
@@ -1507,6 +1874,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 on_update_click();
                 return 0;
             }
+            if (PtInRect(&g_mode_rect, pt)) {
+                perm_mode_arm();
+                return 0;
+            }
+            if (PtInRect(&g_kill_rect, pt)) {
+                perm_kill_switch();
+                return 0;
+            }
             if (g_agent_running && PtInRect(&g_stop_rect, pt)) {
                 agent_stop();
                 return 0;
@@ -1519,6 +1894,24 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (PtInRect(&g_view_rects[i], pt)) {
                     set_view(i);
                     return 0;
+                }
+            }
+            if (g_view == 0) {
+                for (int i = g_perm_card_count - 1; i >= 0; i--) {
+                    PermCard *c = &g_perm_cards[i];
+                    if (c->resolved) continue;
+                    if (PtInRect(&c->once_rect, pt)) {
+                        perm_allow_once(i);
+                        return 0;
+                    }
+                    if (PtInRect(&c->forever_rect, pt)) {
+                        perm_arm_forever(i);
+                        return 0;
+                    }
+                    if (PtInRect(&c->deny_rect, pt)) {
+                        perm_deny(i);
+                        return 0;
+                    }
                 }
             }
             int t = tool_at(pt);
@@ -1555,6 +1948,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                  "one to run it here.",
                                  info->server_name, info->server_version);
                         add_message(KIND_TETHER, "Tether", card);
+                        /* Permissions (Area E): start the poll
+                         * timer and surface anything already
+                         * waiting in the requests log. */
+                        SetTimer(hwnd, IDT_PERMS_POLL, 2000, NULL);
+                        perms_poll();
+                        sync_perm_cards();
+                        perms_get_mode(g_perm_mode,
+                                       sizeof g_perm_mode);
                     } else {
                         g_tstate = 0;
                         set_status(info->error);
@@ -1569,10 +1970,24 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_TETHER_RESULT: {
             TetherCallResult *res = (TetherCallResult *)lp;
             if (res) {
+                /* Allow-once finish hook (Area E): the re-issued
+                 * call's result arriving is what removes the
+                 * temporary grant. Before the generation check,
+                 * so a stale-generation result still finishes. */
+                if (perms_allow_once_in_flight() &&
+                    strcmp(res->tool, "shell_exec") == 0)
+                    perms_allow_once_finish(&g_once_entry);
                 if (res->generation == g_gen && g_tstate == 2) {
                     g_busy = 0;
                     add_message(KIND_TOOL, res->tool,
                                 res->text ? res->text : "");
+                    /* A shell_exec refusal writes a fresh log
+                     * entry; poll now so its prompt card lands
+                     * at once, not up to 2 s later. */
+                    if (strcmp(res->tool, "shell_exec") == 0) {
+                        perms_poll();
+                        sync_perm_cards();
+                    }
                     InvalidateRect(hwnd, NULL, FALSE);
                 }
                 free(res->text);
@@ -1580,8 +1995,20 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_TIMER:
+            if (wp == IDT_PERMS_POLL) {
+                if (perms_poll() > 0) {
+                    sync_perm_cards();
+                    refresh();
+                }
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_TETHER_GONE:
             if ((unsigned)wp == g_gen && g_tstate == 2) {
+                if (perms_allow_once_in_flight())
+                    perms_allow_once_finish(&g_once_entry);
+                KillTimer(hwnd, IDT_PERMS_POLL);
                 g_tstate = 0;
                 g_busy = 0;
                 g_shell_armed = 0;
