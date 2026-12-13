@@ -42,6 +42,11 @@ void mt_draw_fill_round_rect(MtDraw *d, float x, float y, float w, float h,
                              float radius, MtColor color);
 void mt_draw_stroke_round_rect(MtDraw *d, float x, float y, float w, float h,
                                float radius, MtColor color, float width);
+/* Draw a straight line between two points. Used for the window
+ * control glyphs (minimize bar, close cross) so they stay crisp at
+ * any size instead of depending on font glyphs. */
+void mt_draw_line(MtDraw *d, float x1, float y1, float x2, float y2,
+                  MtColor color, float width);
 
 /* Draw text inside a box, word-wrapped, top-left aligned. font_size is
  * in the same pixel units as the coordinates. */
