@@ -446,6 +446,37 @@ phase2/g, phase2/d. No branch deletions, no force pushes.
   inside its clone after the same notice; the document is held
   outside the repo pending the same fresh go-ahead.
 
+### Campaign closed (December 13, 2026, finisher crew)
+
+JD was asked in plain words and answered fresh (6:13 PM EST:
+"Yes, go ahead and finish the tool suite"). On that answer:
+
+- **Area D: landed.** docs/TAILNET-CLIENT.md committed on
+  branch phase2/d and merged to main, preserved as written,
+  including its author's two flagged wording items.
+- **Area T: landed and integrated** (branch phase2/t;
+  docs/integration-t.md). filetools.c carries list_dir,
+  read_file, write_file (confine, gate, act; temp-sibling write
+  and rename) and run_build (config-named builds only); screen.c
+  carries capture_screen (gate first; GDI + in-house PNG/base64
+  on Windows; the honest unavailable answer with no desktop).
+  tools/list carries all nine tools; shell_exec rides the
+  generalized gate (four-field request lines, origin recorded);
+  machine_status emits the `listener:` line.
+- **Verification, pristine clone at the closing tip:** the full
+  tests/build-check.sh is green, all steps: server native
+  warning-clean; smoke 35/35; smoke-tools 28/28 (round trips,
+  four escape forms refused, ask-first subjects recorded,
+  grants exact); smoke-listener 25/25 (the 3 checks that waited
+  on T now pass; one pre-T check's expectation was corrected to
+  section 4's status semantics, "connected <peer>" during a live
+  call, with the "listening" form asserted over stdio before any
+  client connects); server and app cross-compile for Windows
+  warning-clean; session 25, panels 31/0, perms 139/0,
+  settings 103/0, voice 49/49.
+- **Phase 2 is closed on the bench.** Everything in section 9
+  still awaits JD's workstation; nothing there is claimed.
+
 ## 9. What awaits JD's workstation (expected, stated now)
 
 The listener on the real tailnet (a 100.64/10 bind on the
