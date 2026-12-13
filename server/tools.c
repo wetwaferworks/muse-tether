@@ -1,17 +1,25 @@
-/* tools.c - shell_exec, repo_status, machine_status, read_journal.
+/* tools.c - shell_exec, repo_status, machine_status, read_journal,
+ * plus the Phase 2 tool suite's dispatch (filetools.c, screen.c).
  *
  * Tool surface notes:
- * - shell_exec is the basic shell JD's ruling calls for, and it is the
- *   only tool gated by the permission model: every other tool here is
- *   read-only.
- * - There is deliberately no delete operation anywhere in this file,
- *   and there will not be one.
+ * - shell_exec is the basic shell JD's ruling calls for. It is
+ *   gated by the permission model, and so is every Phase 2 tool
+ *   (list_dir, read_file, write_file, run_build, capture_screen),
+ *   each under its own gate subject (docs/PHASE2.md section 2.4).
+ *   repo_status, machine_status, and read_journal stay read-only
+ *   and ungated.
+ * - There is deliberately no delete operation anywhere in this
+ *   file, and there will not be one.
  */
 #include "tools.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "filetools.h"
+#include "listener.h"
+#include "screen.h"
 
 const char TETHER_TOOLS_JSON[] =
     "["
@@ -33,12 +41,38 @@ const char TETHER_TOOLS_JSON[] =
     "\"description\":\"Read the tail of the Muse Tether journal: the append-only log of every call this server has handled. Read-only.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
     "\"lines\":{\"type\":\"number\",\"description\":\"How many lines to return (default 50, max 500).\"}"
-    "}}}"
+    "}}},"
+    "{\"name\":\"list_dir\","
+    "\"description\":\"List the entries of a directory inside one of the configured file roots (names, types, sizes; sorted; capped at 500 entries). Governed by the permission model (gate subject 'list_dir <path>') and confined to the file_root entries in tether.conf; paths outside the roots are refused.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+    "\"path\":{\"type\":\"string\",\"description\":\"Directory path, inside a configured file root.\"}"
+    "},\"required\":[\"path\"]}},"
+    "{\"name\":\"read_file\","
+    "\"description\":\"Read a text file inside one of the configured file roots and return its content. Capped at 1 MiB; binary files (containing a NUL byte) are refused plainly. Governed by the permission model (gate subject 'read_file <path>') and confined to the file_root entries in tether.conf.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+    "\"path\":{\"type\":\"string\",\"description\":\"File path, inside a configured file root.\"}"
+    "},\"required\":[\"path\"]}},"
+    "{\"name\":\"write_file\","
+    "\"description\":\"Write text content to a file inside one of the configured file roots (written to a temporary sibling and renamed over the target, so a crash never leaves a torn file; the parent directory must already exist). Governed by the permission model (gate subject 'write_file <path> (<n> bytes)') and confined to the file_root entries in tether.conf. There is no delete operation.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+    "\"path\":{\"type\":\"string\",\"description\":\"File path, inside a configured file root.\"},"
+    "\"content\":{\"type\":\"string\",\"description\":\"The text content to write.\"}"
+    "},\"required\":[\"path\",\"content\"]}},"
+    "{\"name\":\"run_build\","
+    "\"description\":\"Run one of the named builds the owner configured in tether.conf (build.<name>=<command line>) and return its exit code and combined output (capped at 256 KiB; output returns when the build finishes). Free-form commands are shell_exec's job. Governed by the permission model (gate subject 'run_build <name>').\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+    "\"name\":{\"type\":\"string\",\"description\":\"The build name from tether.conf.\"},"
+    "\"timeout_ms\":{\"type\":\"number\",\"description\":\"Timeout in milliseconds (default 300000, max 600000).\"}"
+    "},\"required\":[\"name\"]}},"
+    "{\"name\":\"capture_screen\","
+    "\"description\":\"Capture the workstation desktop and return it as a PNG image. Requires a Windows desktop session; on a machine without one it answers plainly that it is unavailable. Governed by the permission model (gate subject 'capture_screen').\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
     "]";
 
 #define SHELL_OUT_CAP (64 * 1024)
 
-static int tool_shell_exec(TetherConfig *cfg, const Json *args, StrBuf *out) {
+static int tool_shell_exec(TetherConfig *cfg, const char *origin,
+                           const Json *args, StrBuf *out) {
     const char *command = json_get_string(args, "command", NULL);
     if (!command || !*command) {
         sb_puts(out, "shell_exec: missing required argument 'command'.");
@@ -48,7 +82,11 @@ static int tool_shell_exec(TetherConfig *cfg, const Json *args, StrBuf *out) {
     if (tms < 100) tms = 100;
     if (tms > 120000) tms = 120000;
 
-    if (!tether_permission_check(cfg, command)) {
+    /* The generalized gate (docs/PHASE2.md section 2.4): the
+     * subject is the command itself (back-compat with grants.txt),
+     * and the recorded request carries the origin as a fourth
+     * field so tailnet requests are distinguishable in the log. */
+    if (!tether_permission_check_from(cfg, origin, command)) {
         sb_printf(out,
                   "Permission not granted. Muse Tether is in ask-first mode and no "
                   "grant pattern in grants.txt matches this command. The request has "
@@ -129,6 +167,12 @@ static int tool_machine_status(TetherConfig *cfg, const Json *args, StrBuf *out)
     char buf[2048];
     tether_machine_status(cfg, buf, sizeof buf);
     sb_puts(out, buf);
+    /* The listener line the app parses (docs/PHASE2.md section 4):
+     * "listener: off", "listener: listening <addr>:<port>", or
+     * "listener: connected <peer addr>". */
+    char status[128];
+    tether_listener_status(status, sizeof status);
+    sb_printf(out, "listener: %s\n", status);
     return 0;
 }
 
@@ -156,15 +200,13 @@ int tether_tool_call(TetherConfig *cfg, const char *origin,
                      const char *name, const Json *args,
                      StrBuf *text_out, StrBuf *content_out,
                      char *summary, size_t summary_len) {
-    (void)origin;      /* Phase 2 tools use it; the v1 four ignore it */
-    (void)content_out; /* capture_screen (Phase 2) is the first user */
     if (summary && summary_len) summary[0] = '\0';
     if (!name) return -1;
 
     if (strcmp(name, "shell_exec") == 0) {
         const char *cmd = json_get_string(args, "command", "");
         if (summary) tether_oneline(summary, summary_len, cmd, 160);
-        return tool_shell_exec(cfg, args, text_out);
+        return tool_shell_exec(cfg, origin, args, text_out);
     }
     if (strcmp(name, "repo_status") == 0) {
         const char *path = json_get_string(args, "path", "");
@@ -176,6 +218,27 @@ int tether_tool_call(TetherConfig *cfg, const char *origin,
     }
     if (strcmp(name, "read_journal") == 0) {
         return tool_read_journal(cfg, args, text_out);
+    }
+    if (strcmp(name, "list_dir") == 0) {
+        return tether_tool_list_dir(cfg, origin, args, text_out,
+                                    summary, summary_len);
+    }
+    if (strcmp(name, "read_file") == 0) {
+        return tether_tool_read_file(cfg, origin, args, text_out,
+                                     summary, summary_len);
+    }
+    if (strcmp(name, "write_file") == 0) {
+        return tether_tool_write_file(cfg, origin, args, text_out,
+                                      summary, summary_len);
+    }
+    if (strcmp(name, "run_build") == 0) {
+        return tether_tool_run_build(cfg, origin, args, text_out,
+                                     summary, summary_len);
+    }
+    if (strcmp(name, "capture_screen") == 0) {
+        return tether_tool_capture_screen(cfg, origin, text_out,
+                                          content_out, summary,
+                                          summary_len);
     }
     return -1;
 }

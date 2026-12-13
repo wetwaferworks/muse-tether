@@ -9,12 +9,15 @@ add_executable(tether-server
     server/main.c
     server/core.c
     server/tools.c
+    server/filetools.c
+    server/screen.c
     server/json.c
     server/dispatch.c
     server/listener.c)
 if(WIN32)
-    # Winsock + adapter enumeration for the tailnet listener.
-    target_link_libraries(tether-server PRIVATE ws2_32 iphlpapi)
+    # Winsock + adapter enumeration for the tailnet listener;
+    # GDI + user for the capture_screen desktop capture.
+    target_link_libraries(tether-server PRIVATE ws2_32 iphlpapi gdi32 user32)
 endif()
 
 if(WIN32)
