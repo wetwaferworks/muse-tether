@@ -1,0 +1,695 @@
+/* settings.c - see settings.h. Pure C17.
+ *
+ * The pure logic (settings model over config.h, the permission-mode
+ * reader, the first-run ok/missing/remedy checks, the shortcut
+ * table, the view's editing logic) is platform-neutral stdio/string
+ * code and is natively unit-tested on the bench. The only Windows
+ * code is behind #ifdef _WIN32 at the platform seam: probing for
+ * the Tailscale service and opening the browser for sign-in.
+ *
+ * Colors come only from palette.h. Drawing goes only through
+ * draw.h. This file never writes tether.conf.
+ */
+
+#include "settings.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "config.h"
+#include "palette.h"
+#include "../server/core.h" /* tether_data_dir, TETHER_PATH_MAX */
+
+/* ---------- small helpers ---------- */
+
+static void copy_str(char *dst, size_t dst_len, const char *src) {
+    if (!dst || dst_len == 0) return;
+    if (!src) src = "";
+    size_t n = strlen(src);
+    if (n >= dst_len) n = dst_len - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static void join_path(char *out, size_t out_len, const char *dir,
+                      const char *name) {
+#ifdef _WIN32
+    const char sep = '\\';
+#else
+    const char sep = '/';
+#endif
+    if (!dir || !*dir) {
+        copy_str(out, out_len, name);
+        return;
+    }
+    size_t dlen = strlen(dir);
+    if (dlen && dir[dlen - 1] == sep)
+        snprintf(out, out_len, "%s%s", dir, name);
+    else
+        snprintf(out, out_len, "%s%c%s", dir, sep, name);
+}
+
+int mt_settings_path_exists(const char *path) {
+    if (!path || !*path) return 0;
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+/* ---------- settings model ---------- */
+
+int mt_settings_agent_mode_valid(const char *value) {
+    if (!value) return 0;
+    return strcmp(value, "oneshot") == 0 || strcmp(value, "session") == 0;
+}
+
+int mt_settings_get_repo_dir(char *out, size_t n) { return mt_config_get("repo_dir", out, n); }
+int mt_settings_set_repo_dir(const char *v) { return mt_config_set("repo_dir", v); }
+int mt_settings_get_agent_command(char *out, size_t n) { return mt_config_get("agent_command", out, n); }
+int mt_settings_set_agent_command(const char *v) { return mt_config_set("agent_command", v); }
+int mt_settings_get_agent_args(char *out, size_t n) { return mt_config_get("agent_args", out, n); }
+int mt_settings_set_agent_args(const char *v) { return mt_config_set("agent_args", v); }
+int mt_settings_get_agent_mode(char *out, size_t n) { return mt_config_get("agent_mode", out, n); }
+int mt_settings_get_voice_wake(char *out, size_t n) { return mt_config_get("voice_wake", out, n); }
+int mt_settings_set_voice_wake(const char *v) { return mt_config_set("voice_wake", v); }
+
+int mt_settings_set_agent_mode(const char *value) {
+    if (!mt_settings_agent_mode_valid(value)) return 0;
+    return mt_config_set("agent_mode", value);
+}
+
+int mt_settings_read_permission_mode_from(const char *conf_path,
+                                          char *out, size_t out_len) {
+    if (out && out_len) out[0] = '\0';
+    if (!conf_path || !out || out_len == 0) return 0;
+    FILE *f = fopen(conf_path, "rb");
+    if (!f) return 0;
+    char line[512];
+    int found = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (strncmp(line, "permission_mode=", 16) != 0) continue;
+        char *val = line + 16;
+        while (*val == ' ' || *val == '\t') val++;
+        val[strcspn(val, "\r\n \t")] = '\0';
+        if (strcmp(val, "ask-first") == 0 ||
+            strcmp(val, "always-allow") == 0) {
+            copy_str(out, out_len, val);
+            found = 1;
+        }
+        break; /* first occurrence decides, matching the server */
+    }
+    fclose(f);
+    return found;
+}
+
+int mt_settings_read_permission_mode(char *out, size_t out_len) {
+    char dir[TETHER_PATH_MAX];
+    char path[TETHER_PATH_MAX];
+    tether_data_dir(dir, sizeof dir);
+    join_path(path, sizeof path, dir, "tether.conf");
+    return mt_settings_read_permission_mode_from(path, out, out_len);
+}
+
+int mt_settings_load(MtSettings *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof *out);
+    mt_config_get("repo_dir", out->repo_dir, sizeof out->repo_dir);
+    mt_config_get("agent_command", out->agent_command, sizeof out->agent_command);
+    mt_config_get("agent_args", out->agent_args, sizeof out->agent_args);
+    if (!mt_config_get("agent_mode", out->agent_mode, sizeof out->agent_mode))
+        copy_str(out->agent_mode, sizeof out->agent_mode, "oneshot");
+    if (!mt_config_get("voice_wake", out->voice_wake, sizeof out->voice_wake))
+        copy_str(out->voice_wake, sizeof out->voice_wake, "tether");
+    out->permission_mode_known =
+        mt_settings_read_permission_mode(out->permission_mode,
+                                         sizeof out->permission_mode);
+    return 1;
+}
+
+int mt_settings_save(const MtSettings *s) {
+    if (!s) return 0;
+    if (!mt_settings_agent_mode_valid(s->agent_mode)) return 0;
+    int ok = 1;
+    if (!mt_config_set("repo_dir", s->repo_dir)) ok = 0;
+    if (!mt_config_set("agent_command", s->agent_command)) ok = 0;
+    if (!mt_config_set("agent_args", s->agent_args)) ok = 0;
+    if (!mt_config_set("agent_mode", s->agent_mode)) ok = 0;
+    if (!mt_config_set("voice_wake", s->voice_wake)) ok = 0;
+    return ok;
+}
+
+/* ---------- first-run checks (pure) ---------- */
+
+static void check_fill(MtCheckResult *out, MtCheckId id, int ok, int blocking,
+                       const char *name, const char *detail,
+                       const char *remedy) {
+    memset(out, 0, sizeof *out);
+    out->id = id;
+    out->ok = ok ? 1 : 0;
+    out->blocking = blocking ? 1 : 0;
+    copy_str(out->name, sizeof out->name, name);
+    copy_str(out->detail, sizeof out->detail, detail);
+    copy_str(out->remedy, sizeof out->remedy, ok ? "" : remedy);
+}
+
+void mt_check_server_exe(const MtFirstRunProbes *p, MtCheckResult *out) {
+    int ok = p && p->server_exe_present;
+    check_fill(out, MT_CHECK_SERVER_EXE, ok, 1, "Tether server",
+               ok ? "tether-server is beside the app."
+                  : "tether-server was not found beside the app.",
+               "Put tether-server.exe in the same folder as the app "
+               "(the release download includes both), then check again.");
+}
+
+void mt_check_agent_configured(const MtFirstRunProbes *p, MtCheckResult *out) {
+    int ok = p && p->agent_command && p->agent_command[0];
+    check_fill(out, MT_CHECK_AGENT_CONFIGURED, ok, 1, "Agent configured",
+               ok ? "An agent command is set."
+                  : "No agent command is set yet.",
+               "Set Agent command in Settings below (the local agent "
+               "program the conversation layer runs), then Save.");
+}
+
+void mt_check_repo_dir(const MtFirstRunProbes *p, MtCheckResult *out) {
+    int set = p && p->repo_dir && p->repo_dir[0];
+    int ok = set && p->repo_dir_exists && p->repo_is_git;
+    const char *detail = "The repository folder is a git checkout.";
+    const char *remedy =
+        "Set Repository folder in Settings to your muse-tether git "
+        "checkout (the folder containing .git), then Save.";
+    if (!set) {
+        detail = "No repository folder is set yet.";
+    } else if (!p->repo_dir_exists) {
+        detail = "The repository folder does not exist.";
+        remedy = "Set Repository folder in Settings to a folder that "
+                 "exists on this machine, then Save.";
+    } else if (!p->repo_is_git) {
+        detail = "The repository folder exists but is not a git checkout.";
+        remedy = "Point Repository folder at the muse-tether checkout "
+                 "(the folder containing .git), then Save.";
+    }
+    check_fill(out, MT_CHECK_REPO_DIR, ok, 1, "Repository folder",
+               detail, remedy);
+}
+
+void mt_check_tailscale(const MtFirstRunProbes *p, MtCheckResult *out) {
+    int ok = p && p->tailscale_present;
+    check_fill(out, MT_CHECK_TAILSCALE, ok, 1, "Tailscale",
+               ok ? "Tailscale answers on this machine."
+                  : "Tailscale was not found on this machine.",
+               "Install Tailscale on this computer and sign in to your "
+               "tailnet; the tether reaches the other machine through it.");
+}
+
+void mt_check_eagle_ear(const MtFirstRunProbes *p, MtCheckResult *out) {
+    int dll = p && p->eagle_dll_present;
+    int model = p && p->eagle_model_present;
+    int ok = dll && model;
+    const char *detail = "Eagle Ear voice engine and model are present.";
+    const char *remedy =
+        "Voice input stays off until the Eagle Ear DLL and its model "
+        "are in place; everything else works without them.";
+    if (!dll && !model) {
+        detail = "Eagle Ear DLL and model are not present (optional).";
+    } else if (!dll) {
+        detail = "The Eagle Ear model is present but the DLL is not (optional).";
+    } else if (!model) {
+        detail = "The Eagle Ear DLL is present but its model is not (optional).";
+        remedy = "Download the Eagle Ear model (its weights keep their "
+                 "own CC-BY-4.0 license) into the model folder; voice "
+                 "input stays off until then, and everything else works.";
+    }
+    /* Reported, never blocking: section 11. */
+    check_fill(out, MT_CHECK_EAGLE_EAR, ok, 0, "Eagle Ear voice (optional)",
+               detail, remedy);
+}
+
+int mt_first_run_run(const MtFirstRunProbes *p, MtCheckResult *out, int max) {
+    if (!out || max <= 0) return 0;
+    MtCheckResult all[MT_CHECK_COUNT];
+    mt_check_server_exe(p, &all[0]);
+    mt_check_agent_configured(p, &all[1]);
+    mt_check_repo_dir(p, &all[2]);
+    mt_check_tailscale(p, &all[3]);
+    mt_check_eagle_ear(p, &all[4]);
+    int n = max < MT_CHECK_COUNT ? max : MT_CHECK_COUNT;
+    memcpy(out, all, (size_t)n * sizeof *out);
+    return n;
+}
+
+int mt_first_run_blocking_pass(const MtCheckResult *r, int count) {
+    if (!r || count <= 0) return 0;
+    for (int i = 0; i < count; i++)
+        if (r[i].blocking && !r[i].ok) return 0;
+    return 1;
+}
+
+int mt_first_run_all_pass(const MtCheckResult *r, int count) {
+    if (!r || count <= 0) return 0;
+    for (int i = 0; i < count; i++)
+        if (!r[i].ok) return 0;
+    return 1;
+}
+
+/* ---------- platform seam: probing ---------- */
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <shellapi.h> /* ShellExecuteW */
+
+/* Tailscale is present when the CLI is on PATH or the Tailscale
+ * service exists and is not stopped. */
+static int platform_tailscale_present(void) {
+    wchar_t found[MAX_PATH];
+    if (SearchPathW(NULL, L"tailscale.exe", NULL, MAX_PATH, found, NULL) > 0)
+        return 1;
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) return 0;
+    SC_HANDLE svc = OpenServiceW(scm, L"Tailscale", SERVICE_QUERY_STATUS);
+    int present = 0;
+    if (svc) {
+        SERVICE_STATUS_PROCESS st;
+        DWORD need = 0;
+        if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO,
+                                 (LPBYTE)&st, sizeof st, &need) &&
+            st.dwCurrentState != SERVICE_STOPPED)
+            present = 1;
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return present;
+}
+
+int mt_signin_open(void) {
+    HINSTANCE rc = ShellExecuteW(NULL, L"open", L"https://claude.ai/login",
+                                 NULL, NULL, SW_SHOWNORMAL);
+    return (INT_PTR)rc > 32;
+}
+#else
+static int platform_tailscale_present(void) {
+    /* No service manager to ask on the bench; the CLI on PATH is
+     * the portable signal. system() is avoided on purpose. */
+    return mt_settings_path_exists("/usr/bin/tailscale") ||
+           mt_settings_path_exists("/usr/local/bin/tailscale");
+}
+
+int mt_signin_open(void) {
+    /* Opening a browser is a Windows-app act; the bench build has
+     * no browser to open. Reported honestly as not done. */
+    return 0;
+}
+#endif /* _WIN32 */
+
+void mt_first_run_probe(MtFirstRunProbes *p, const char *app_dir,
+                        const MtSettings *settings,
+                        const char *eagle_model_dir,
+                        char *repo_buf, size_t repo_buf_len,
+                        char *agent_buf, size_t agent_buf_len) {
+    if (!p) return;
+    memset(p, 0, sizeof *p);
+    if (!app_dir) app_dir = "";
+    if (settings) {
+        copy_str(repo_buf, repo_buf_len, settings->repo_dir);
+        copy_str(agent_buf, agent_buf_len, settings->agent_command);
+    } else {
+        if (repo_buf && repo_buf_len) repo_buf[0] = '\0';
+        if (agent_buf && agent_buf_len) agent_buf[0] = '\0';
+    }
+    p->repo_dir = repo_buf;
+    p->agent_command = agent_buf;
+
+    char path[TETHER_PATH_MAX];
+#ifdef _WIN32
+    join_path(path, sizeof path, app_dir, "tether-server.exe");
+#else
+    join_path(path, sizeof path, app_dir, "tether-server");
+    if (!mt_settings_path_exists(path))
+        join_path(path, sizeof path, app_dir, "tether-server.exe");
+#endif
+    p->server_exe_present = mt_settings_path_exists(path);
+
+    if (repo_buf && *repo_buf) {
+        p->repo_dir_exists = mt_settings_path_exists(repo_buf);
+        char gitpath[TETHER_PATH_MAX];
+        join_path(gitpath, sizeof gitpath, repo_buf, ".git");
+        p->repo_is_git = mt_settings_path_exists(gitpath);
+    }
+    p->tailscale_present = platform_tailscale_present();
+
+#ifdef _WIN32
+    join_path(path, sizeof path, app_dir, "eagle_ear.dll");
+#else
+    join_path(path, sizeof path, app_dir, "libeagle_ear.so");
+    if (!mt_settings_path_exists(path))
+        join_path(path, sizeof path, app_dir, "eagle_ear.dll");
+#endif
+    p->eagle_dll_present = mt_settings_path_exists(path);
+    if (eagle_model_dir && *eagle_model_dir) {
+        p->eagle_model_present = mt_settings_path_exists(eagle_model_dir);
+    } else {
+        join_path(path, sizeof path, app_dir, "eagle-ear-model");
+        p->eagle_model_present = mt_settings_path_exists(path);
+    }
+}
+
+/* ---------- sign-in text ---------- */
+
+const char MT_SIGNIN_TEXT[] =
+    "Sign-in happens in your browser, at the official Muse login "
+    "page, with your saved password or passkey. This app never sees "
+    "or stores your password, and it never extracts tokens, cookies, "
+    "or saved passwords from the browser. Nothing returns to the app "
+    "yet: the sign-in return flow is a later step.";
+
+/* ---------- shortcuts (normative data, section 11) ---------- */
+
+static const MtShortcut k_shortcuts[] = {
+    { "Ctrl+Enter",     "Send the message",                    MT_ACTION_SEND,        -1 },
+    { "Ctrl+Alt+Space", "Push-to-talk (voice dictation)",      MT_ACTION_PUSH_TO_TALK, -1 },
+    { "Ctrl+1",         "Switch to the Chat view",             MT_ACTION_SWITCH_VIEW, MT_VIEW_CHAT },
+    { "Ctrl+2",         "Switch to the Files view",            MT_ACTION_SWITCH_VIEW, MT_VIEW_FILES },
+    { "Ctrl+3",         "Switch to the Journal view",          MT_ACTION_SWITCH_VIEW, MT_VIEW_JOURNAL },
+    { "Ctrl+4",         "Switch to the Activity view",         MT_ACTION_SWITCH_VIEW, MT_VIEW_ACTIVITY },
+    { "Ctrl+5",         "Switch to the Settings view",         MT_ACTION_SWITCH_VIEW, MT_VIEW_SETTINGS },
+    { "Esc",            "Stop the running agent, or cancel the armed shell command",
+      MT_ACTION_STOP_CANCEL, -1 },
+};
+
+int mt_shortcuts_count(void) {
+    return (int)(sizeof k_shortcuts / sizeof k_shortcuts[0]);
+}
+
+const MtShortcut *mt_shortcuts(void) { return k_shortcuts; }
+
+const MtShortcut *mt_shortcut_for_view_key(int digit) {
+    if (digit < 1 || digit > MT_VIEW_COUNT) return NULL;
+    for (int i = 0; i < mt_shortcuts_count(); i++)
+        if (k_shortcuts[i].action == MT_ACTION_SWITCH_VIEW &&
+            k_shortcuts[i].view == digit - 1)
+            return &k_shortcuts[i];
+    return NULL;
+}
+
+/* ---------- Settings view ---------- */
+
+static const char *k_field_labels[MT_FIELD_COUNT] = {
+    "Repository folder (repo_dir)",
+    "Agent command (agent_command)",
+    "Agent arguments (agent_args)",
+    "Agent mode (agent_mode: oneshot or session)",
+    "Voice wake phrase (voice_wake)",
+};
+
+char *mt_settings_field_buffer(MtSettingsView *v, MtSettingsField f,
+                               size_t *out_len) {
+    if (!v) return NULL;
+    char *buf = NULL;
+    size_t cap = 0;
+    switch (f) {
+        case MT_FIELD_REPO_DIR:      buf = v->settings.repo_dir;      cap = sizeof v->settings.repo_dir; break;
+        case MT_FIELD_AGENT_COMMAND: buf = v->settings.agent_command; cap = sizeof v->settings.agent_command; break;
+        case MT_FIELD_AGENT_ARGS:    buf = v->settings.agent_args;    cap = sizeof v->settings.agent_args; break;
+        case MT_FIELD_AGENT_MODE:    buf = v->settings.agent_mode;    cap = sizeof v->settings.agent_mode; break;
+        case MT_FIELD_VOICE_WAKE:    buf = v->settings.voice_wake;    cap = sizeof v->settings.voice_wake; break;
+        default: return NULL;
+    }
+    if (out_len) *out_len = cap;
+    return buf;
+}
+
+void mt_settings_view_init(MtSettingsView *view) {
+    if (!view) return;
+    memset(view, 0, sizeof *view);
+    view->focus = -1;
+    mt_settings_load(&view->settings);
+    copy_str(view->status, sizeof view->status,
+             "Changes are not saved until you press Save.");
+}
+
+void mt_settings_view_set_checks(MtSettingsView *view,
+                                 const MtCheckResult *results, int count) {
+    if (!view) return;
+    if (!results || count < 0) count = 0;
+    if (count > MT_CHECK_COUNT) count = MT_CHECK_COUNT;
+    view->check_count = count;
+    for (int i = 0; i < count; i++) view->checks[i] = results[i];
+}
+
+int mt_settings_char(MtSettingsView *view, int codepoint) {
+    if (!view || view->focus < 0 || view->focus >= MT_FIELD_COUNT) return 0;
+    size_t cap = 0;
+    char *buf = mt_settings_field_buffer(view, (MtSettingsField)view->focus, &cap);
+    if (!buf) return 0;
+    size_t len = strlen(buf);
+    if (codepoint == 8 || codepoint == 127) {
+        if (len) buf[len - 1] = '\0';
+        return 1;
+    }
+    if (codepoint < 32 || codepoint > 126) return 0;
+    if (len + 1 >= cap) return 0;
+    buf[len] = (char)codepoint;
+    buf[len + 1] = '\0';
+    return 1;
+}
+
+static MtSettingsClick view_save(MtSettingsView *view) {
+    if (!mt_settings_agent_mode_valid(view->settings.agent_mode)) {
+        copy_str(view->status, sizeof view->status,
+                 "Not saved: Agent mode must be oneshot or session.");
+        return MT_SETTINGS_CLICK_SAVE_FAILED;
+    }
+    if (mt_settings_save(&view->settings)) {
+        /* Refresh the read-only permission display after a save. */
+        view->settings.permission_mode_known =
+            mt_settings_read_permission_mode(view->settings.permission_mode,
+                                           sizeof view->settings.permission_mode);
+        copy_str(view->status, sizeof view->status,
+                 "Saved to tether-app.conf through the app config.");
+        return MT_SETTINGS_CLICK_SAVED;
+    }
+    copy_str(view->status, sizeof view->status,
+             "Save failed: tether-app.conf could not be written.");
+    return MT_SETTINGS_CLICK_SAVE_FAILED;
+}
+
+MtSettingsClick mt_settings_key(MtSettingsView *view, MtSettingsKey key) {
+    if (!view) return MT_SETTINGS_CLICK_NONE;
+    switch (key) {
+        case MT_SETTINGS_KEY_TAB:
+            view->focus = view->focus < 0 ? 0
+                          : (view->focus + 1) % MT_FIELD_COUNT;
+            return MT_SETTINGS_CLICK_FIELD;
+        case MT_SETTINGS_KEY_SHIFT_TAB:
+            view->focus = view->focus <= 0 ? MT_FIELD_COUNT - 1
+                                           : view->focus - 1;
+            return MT_SETTINGS_CLICK_FIELD;
+        case MT_SETTINGS_KEY_ENTER:
+            return view_save(view);
+        case MT_SETTINGS_KEY_ESCAPE:
+            view->focus = -1;
+            return MT_SETTINGS_CLICK_NONE;
+        default:
+            return MT_SETTINGS_CLICK_NONE;
+    }
+}
+
+static int in_rect(float px, float py, float x, float y, float w, float h) {
+    return px >= x && px < x + w && py >= y && py < y + h;
+}
+
+MtSettingsClick mt_settings_click(MtSettingsView *view, float px, float py) {
+    if (!view) return MT_SETTINGS_CLICK_NONE;
+    if (in_rect(px, py, view->save_x, view->save_y, view->save_w, view->save_h))
+        return view_save(view);
+    if (in_rect(px, py, view->signin_x, view->signin_y,
+                view->signin_w, view->signin_h)) {
+        if (mt_signin_open()) {
+            copy_str(view->status, sizeof view->status,
+                     "Sign-in opened in your browser. Nothing returns "
+                     "to the app yet.");
+            return MT_SETTINGS_CLICK_SIGNIN;
+        }
+        copy_str(view->status, sizeof view->status,
+                 "The browser could not be opened from here.");
+        return MT_SETTINGS_CLICK_SIGNIN_FAILED;
+    }
+    if (in_rect(px, py, view->perm_x, view->perm_y, view->perm_w, view->perm_h))
+        return MT_SETTINGS_CLICK_PERMISSIONS;
+    for (int i = 0; i < MT_FIELD_COUNT; i++) {
+        if (in_rect(px, py, view->field_x[i], view->field_y[i],
+                    view->field_w[i], view->field_h[i])) {
+            view->focus = i;
+            return MT_SETTINGS_CLICK_FIELD;
+        }
+    }
+    return MT_SETTINGS_CLICK_NONE;
+}
+
+/* Paint helpers: fixed-row layout so paint and the stored hit
+ * regions always agree. */
+#define ROW_LABEL_H 18.0f
+#define ROW_FIELD_H 30.0f
+#define ROW_GAP 10.0f
+#define SECTION_GAP 22.0f
+
+float mt_settings_paint_checklist_card(MtDraw *d, const MtCheckResult *results,
+                                       int count, float x, float y, float w) {
+    if (!d || !results || count <= 0) return 0.0f;
+    /* First pass: measure, so the card fill can be painted before
+     * any text (the draw layer paints in call order). */
+    float detail_h[MT_CHECK_COUNT];
+    float remedy_h[MT_CHECK_COUNT];
+    float total = 12.0f + 20.0f + 6.0f;
+    for (int i = 0; i < count; i++) {
+        detail_h[i] = mt_measure_text(d, results[i].detail, w - 104.0f, 12.0f, 0);
+        if (detail_h[i] < 15.0f) detail_h[i] = 15.0f;
+        remedy_h[i] = 0.0f;
+        total += 17.0f + detail_h[i] + 2.0f;
+        if (!results[i].ok && results[i].remedy[0]) {
+            remedy_h[i] = mt_measure_text(d, results[i].remedy, w - 104.0f, 12.0f, 0);
+            if (remedy_h[i] < 15.0f) remedy_h[i] = 15.0f;
+            total += remedy_h[i] + 6.0f;
+        }
+    }
+    mt_draw_fill_round_rect(d, x, y, w, total, 10.0f, MT_PAL_SURFACE);
+    mt_draw_stroke_round_rect(d, x, y, w, total, 10.0f, MT_PAL_BORDER, 1.0f);
+    float cy = y + 12.0f;
+    mt_draw_text(d, "FIRST RUN", x + 12.0f, cy, w - 24.0f, 16.0f,
+                 11.0f, MT_PAL_ACCENT, 1);
+    cy += 20.0f;
+    for (int i = 0; i < count; i++) {
+        const MtCheckResult *r = &results[i];
+        MtColor mark = r->ok ? MT_PAL_OK
+                       : (r->blocking ? MT_PAL_BAD : MT_PAL_WARN);
+        mt_draw_text(d, r->ok ? "OK" : "MISSING", x + 12.0f, cy, 64.0f,
+                     16.0f, 11.0f, mark, 1);
+        mt_draw_text(d, r->name, x + 80.0f, cy, w - 92.0f, 16.0f,
+                     12.5f, MT_PAL_TEXT, 1);
+        cy += 17.0f;
+        mt_draw_text(d, r->detail, x + 80.0f, cy, w - 104.0f,
+                     detail_h[i] + 2.0f, 12.0f, MT_PAL_TEXT_DIM, 0);
+        cy += detail_h[i] + 2.0f;
+        if (remedy_h[i] > 0.0f) {
+            mt_draw_text(d, r->remedy, x + 80.0f, cy, w - 104.0f,
+                         remedy_h[i] + 2.0f, 12.0f, MT_PAL_TEXT, 0);
+            cy += remedy_h[i] + 6.0f;
+        }
+    }
+    return total;
+}
+
+float mt_settings_paint(MtDraw *d, MtSettingsView *view,
+                        float x, float y, float w, float h) {
+    (void)h; /* the coordinator scrolls using the returned height */
+    if (!d || !view) return 0.0f;
+    float cy = y;
+
+    mt_draw_text(d, "Settings", x, cy, w, 24.0f, 17.0f, MT_PAL_TEXT, 1);
+    cy += 28.0f;
+    mt_draw_text(d, "Saved through the app config to tether-app.conf. "
+                    "The permission mode below is the server's and is "
+                    "shown read-only here.",
+                 x, cy, w, 32.0f, 12.0f, MT_PAL_TEXT_DIM, 0);
+    cy += 36.0f;
+
+    for (int i = 0; i < MT_FIELD_COUNT; i++) {
+        mt_draw_text(d, k_field_labels[i], x, cy, w, ROW_LABEL_H, 12.0f,
+                     MT_PAL_TEXT_DIM, 1);
+        cy += ROW_LABEL_H;
+        view->field_x[i] = x;
+        view->field_y[i] = cy;
+        view->field_w[i] = w;
+        view->field_h[i] = ROW_FIELD_H;
+        mt_draw_fill_round_rect(d, x, cy, w, ROW_FIELD_H, 8.0f, MT_PAL_FIELD);
+        mt_draw_stroke_round_rect(d, x, cy, w, ROW_FIELD_H, 8.0f,
+                                  view->focus == i ? MT_PAL_BORDER_FOCUS
+                                                   : MT_PAL_BORDER,
+                                  1.0f);
+        size_t cap = 0;
+        const char *buf = mt_settings_field_buffer(view, (MtSettingsField)i, &cap);
+        char shown[MT_SETTINGS_ARGS_MAX + 2];
+        copy_str(shown, sizeof shown, buf ? buf : "");
+        if (view->focus == i) {
+            size_t n = strlen(shown);
+            if (n + 1 < sizeof shown) {
+                shown[n] = '|';
+                shown[n + 1] = '\0';
+            }
+        }
+        mt_draw_text(d, shown, x + 10.0f, cy + 7.0f, w - 20.0f, 18.0f,
+                     13.0f, MT_PAL_TEXT, 0);
+        cy += ROW_FIELD_H + ROW_GAP;
+    }
+
+    /* Permission mode: display only, with the route to Area E. */
+    view->perm_x = x;
+    view->perm_y = cy;
+    view->perm_w = w;
+    view->perm_h = ROW_FIELD_H;
+    mt_draw_fill_round_rect(d, x, cy, w, ROW_FIELD_H, 8.0f,
+                            view->hover_perm ? MT_PAL_HOVER : MT_PAL_SURFACE);
+    mt_draw_stroke_round_rect(d, x, cy, w, ROW_FIELD_H, 8.0f, MT_PAL_BORDER, 1.0f);
+    {
+        char line[256];
+        if (view->settings.permission_mode_known)
+            snprintf(line, sizeof line,
+                     "Permission mode (server, read-only): %s  -  change it in Permissions",
+                     view->settings.permission_mode);
+        else
+            snprintf(line, sizeof line,
+                     "Permission mode (server, read-only): ask-first (the server default; "
+                     "no tether.conf value yet)  -  change it in Permissions");
+        mt_draw_text(d, line, x + 10.0f, cy + 7.0f, w - 20.0f, 18.0f,
+                     12.5f, MT_PAL_TEXT, 0);
+    }
+    cy += ROW_FIELD_H + SECTION_GAP;
+
+    /* Save + Sign in buttons. */
+    view->save_x = x; view->save_y = cy; view->save_w = 150.0f; view->save_h = 34.0f;
+    mt_draw_fill_round_rect(d, x, cy, 150.0f, 34.0f, 8.0f,
+                            view->hover_save ? MT_PAL_ACCENT_HOVER : MT_PAL_ACCENT);
+    mt_draw_text(d, "Save settings", x + 22.0f, cy + 9.0f, 120.0f, 18.0f,
+                 13.0f, MT_PAL_ON_ACCENT, 1);
+    view->signin_x = x + 162.0f; view->signin_y = cy;
+    view->signin_w = 150.0f; view->signin_h = 34.0f;
+    mt_draw_fill_round_rect(d, x + 162.0f, cy, 150.0f, 34.0f, 8.0f,
+                            view->hover_signin ? MT_PAL_HOVER : MT_PAL_SURFACE);
+    mt_draw_stroke_round_rect(d, x + 162.0f, cy, 150.0f, 34.0f, 8.0f,
+                              MT_PAL_BORDER, 1.0f);
+    mt_draw_text(d, "Sign in", x + 162.0f + 48.0f, cy + 9.0f, 80.0f, 18.0f,
+                 13.0f, MT_PAL_TEXT, 1);
+    cy += 42.0f;
+    {
+        float th = mt_measure_text(d, view->status, w, 12.0f, 0);
+        if (th < 15.0f) th = 15.0f;
+        mt_draw_text(d, view->status, x, cy, w, th + 2.0f, 12.0f,
+                     MT_PAL_ACCENT, 0);
+        cy += th + 6.0f;
+        float sh = mt_measure_text(d, MT_SIGNIN_TEXT, w, 12.0f, 0);
+        if (sh < 15.0f) sh = 15.0f;
+        mt_draw_text(d, MT_SIGNIN_TEXT, x, cy, w, sh + 2.0f, 12.0f,
+                     MT_PAL_TEXT_DIM, 0);
+        cy += sh + SECTION_GAP;
+    }
+
+    /* First-run checklist, permanently at home here. */
+    if (view->check_count > 0) {
+        cy += mt_settings_paint_checklist_card(d, view->checks,
+                                               view->check_count, x, cy, w);
+        cy += SECTION_GAP;
+    }
+
+    /* Shortcuts, read from the same table the window uses. */
+    mt_draw_text(d, "SHORTCUTS", x, cy, w, 16.0f, 11.0f, MT_PAL_TEXT_DIM, 1);
+    cy += 20.0f;
+    for (int i = 0; i < mt_shortcuts_count(); i++) {
+        const MtShortcut *s = &mt_shortcuts()[i];
+        mt_draw_text(d, s->keys, x, cy, 150.0f, 16.0f, 12.5f, MT_PAL_TEXT, 1);
+        mt_draw_text(d, s->action_text, x + 160.0f, cy, w - 160.0f, 16.0f,
+                     12.5f, MT_PAL_TEXT_DIM, 0);
+        cy += 19.0f;
+    }
+    return cy - y;
+}
