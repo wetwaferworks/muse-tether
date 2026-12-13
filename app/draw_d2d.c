@@ -7,7 +7,8 @@
 #include <windows.h>
 #include <initguid.h> /* define the IID_* GUIDs in this translation unit */
 #include <d2d1.h>
-#include <dwrite.h>
+#include "dwrite_c.h" /* hand-declared DirectWrite: the SDK dwrite.h
+                         only compiles as C++, and this file is C */
 
 #include <stdlib.h>
 #include <string.h>
@@ -224,6 +225,19 @@ void mt_draw_stroke_round_rect(MtDraw *d, float x, float y, float w, float h,
     rr.radiusY = radius;
     ID2D1HwndRenderTarget_DrawRoundedRectangle(d->target, &rr, (ID2D1Brush *)d->brush,
                                                 width, NULL);
+}
+
+void mt_draw_line(MtDraw *d, float x1, float y1, float x2, float y2,
+                  MtColor color, float width) {
+    if (!d || !d->target || !d->brush) return;
+    set_brush(d, color);
+    D2D1_POINT_2F a, b;
+    a.x = x1;
+    a.y = y1;
+    b.x = x2;
+    b.y = y2;
+    ID2D1HwndRenderTarget_DrawLine(d->target, a, b, (ID2D1Brush *)d->brush,
+                                   width, NULL);
 }
 
 static IDWriteTextLayout *layout_for(MtDraw *d, const char *utf8, float w,
