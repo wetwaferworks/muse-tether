@@ -140,8 +140,14 @@ int mcp_leg_connect(McpLeg *leg, const BridgeConfig *cfg, int first_attempt,
         }
     }
     json_free(j);
-    if (leg->tool_count != EXPECTED_COUNT) {
-        snprintf(err, err_len, "tools/list returned %d tools, not the server's nine", leg->tool_count);
+    /* Coordinator integration fix (Phase 3, at the Phase 4 merge):
+     * the cache mirrors the server's tools/list as returned; the
+     * Phase 2 nine are required to be present (checked below), but
+     * the suite may legitimately grow (Phase 4 added window,
+     * process, clipboard, and transfer tools), so an exact count
+     * is not demanded. The hello count reports the true number. */
+    if (leg->tool_count == 0) {
+        snprintf(err, err_len, "tools/list returned no tools");
         mcp_leg_close(leg);
         return 0;
     }
