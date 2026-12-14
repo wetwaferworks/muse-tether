@@ -11,9 +11,12 @@ add_executable(tether-server
     server/tools.c
     server/filetools.c
     server/screen.c
+    server/systools.c
     server/json.c
     server/dispatch.c
-    server/listener.c)
+    server/listener.c
+    server/transfer.c
+    server/sha256.c)
 if(WIN32)
     # Winsock + adapter enumeration for the tailnet listener;
     # GDI + user for the capture_screen desktop capture.
@@ -49,8 +52,12 @@ if(WIN32)
         app/voice.c
         app/voice_match.c
         app/settings.c
+        app/palette_file.c
+        app/keys.c
+        app/account.c
+        app/tray.c
         app/draw_d2d.c
         server/json.c
         server/core.c)
-    target_link_libraries(muse-tether-app PRIVATE d2d1 dwrite dwmapi ole32 windowscodecs comdlg32 shell32)
+    target_link_libraries(muse-tether-app PRIVATE d2d1 dwrite dwmapi ole32 windowscodecs comdlg32 shell32 advapi32)
 endif()

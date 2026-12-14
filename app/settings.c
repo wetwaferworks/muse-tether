@@ -20,6 +20,8 @@
 
 #include "config.h"
 #include "palette.h"
+#include "palette_file.h"
+#include "keys.h"
 #include "../server/core.h" /* tether_data_dir, TETHER_PATH_MAX */
 
 /* ---------- small helpers ---------- */
@@ -121,6 +123,9 @@ int mt_settings_load(MtSettings *out) {
         copy_str(out->agent_mode, sizeof out->agent_mode, "oneshot");
     if (!mt_config_get("voice_wake", out->voice_wake, sizeof out->voice_wake))
         copy_str(out->voice_wake, sizeof out->voice_wake, "tether");
+    if (!mt_config_get("appearance", out->appearance, sizeof out->appearance))
+        copy_str(out->appearance, sizeof out->appearance, "dark");
+    mt_config_get("palette_file", out->palette_file, sizeof out->palette_file);
     out->permission_mode_known =
         mt_settings_read_permission_mode(out->permission_mode,
                                          sizeof out->permission_mode);
@@ -136,6 +141,9 @@ int mt_settings_save(const MtSettings *s) {
     if (!mt_config_set("agent_args", s->agent_args)) ok = 0;
     if (!mt_config_set("agent_mode", s->agent_mode)) ok = 0;
     if (!mt_config_set("voice_wake", s->voice_wake)) ok = 0;
+    if (!mt_config_set("appearance",
+                       s->appearance[0] ? s->appearance : "dark")) ok = 0;
+    if (!mt_config_set("palette_file", s->palette_file)) ok = 0;
     return ok;
 }
 
@@ -401,6 +409,7 @@ static const char *k_field_labels[MT_FIELD_COUNT] = {
     "Agent arguments (agent_args)",
     "Agent mode (agent_mode: oneshot or session)",
     "Voice wake phrase (voice_wake)",
+    "Palette file (palette_file; empty = built-in palette)",
 };
 
 char *mt_settings_field_buffer(MtSettingsView *v, MtSettingsField f,
@@ -414,6 +423,7 @@ char *mt_settings_field_buffer(MtSettingsView *v, MtSettingsField f,
         case MT_FIELD_AGENT_ARGS:    buf = v->settings.agent_args;    cap = sizeof v->settings.agent_args; break;
         case MT_FIELD_AGENT_MODE:    buf = v->settings.agent_mode;    cap = sizeof v->settings.agent_mode; break;
         case MT_FIELD_VOICE_WAKE:    buf = v->settings.voice_wake;    cap = sizeof v->settings.voice_wake; break;
+        case MT_FIELD_PALETTE_FILE:  buf = v->settings.palette_file;  cap = sizeof v->settings.palette_file; break;
         default: return NULL;
     }
     if (out_len) *out_len = cap;
@@ -424,6 +434,13 @@ void mt_settings_view_init(MtSettingsView *view) {
     if (!view) return;
     memset(view, 0, sizeof *view);
     view->focus = -1;
+    view->key_capture = -1;
+    mt_keys_load(&view->bindings);
+    copy_str(view->key_status, sizeof view->key_status,
+             "Click a shortcut row, then press the new combination.");
+    copy_str(view->palette_status, sizeof view->palette_status,
+             "Palette files are re-checked about every two seconds "
+             "while the app runs, and by the Reload button below.");
     mt_settings_load(&view->settings);
     copy_str(view->status, sizeof view->status,
              "Changes are not saved until you press Save.");
@@ -518,6 +535,56 @@ MtSettingsClick mt_settings_click(MtSettingsView *view, float px, float py) {
     }
     if (in_rect(px, py, view->perm_x, view->perm_y, view->perm_w, view->perm_h))
         return MT_SETTINGS_CLICK_PERMISSIONS;
+    /* Phase 4 appearance buttons: dark / light / system. */
+    {
+        static const char *const names[3] = { "dark", "light", "system" };
+        for (int i = 0; i < 3; i++) {
+            if (view->appr_w > 0 &&
+                in_rect(px, py, view->appr_x[i], view->appr_y,
+                        view->appr_w, view->appr_h)) {
+                copy_str(view->settings.appearance,
+                         sizeof view->settings.appearance, names[i]);
+                mt_palette_save_appearance(i);
+                copy_str(view->palette_status, sizeof view->palette_status,
+                         i == 2 ? "Appearance: system (the app follows "
+                                  "the Windows light/dark choice at "
+                                  "startup and on Reload)."
+                                : "Appearance changed; the window "
+                                  "re-applies its palette now.");
+                return MT_SETTINGS_CLICK_APPEARANCE;
+            }
+        }
+    }
+    if (view->palreload_w > 0 &&
+        in_rect(px, py, view->palreload_x, view->palreload_y,
+                view->palreload_w, view->palreload_h))
+        return MT_SETTINGS_CLICK_APPEARANCE; /* window reloads + notes */
+    /* Phase 4 keyboard rows and reset. */
+    if (view->keyrow_w > 0) {
+        for (int i = 0; i < MT_KEYACT_COUNT; i++) {
+            if (in_rect(px, py, view->keyrow_x[i], view->keyrow_y[i],
+                        view->keyrow_w, view->keyrow_h)) {
+                view->key_capture = i;
+                snprintf(view->key_status, sizeof view->key_status,
+                         "Press the new combination for '%s' "
+                         "(Esc cancels, Delete turns it Off).",
+                         mt_keyact_name(i));
+                return MT_SETTINGS_CLICK_KEYS;
+            }
+        }
+        if (in_rect(px, py, view->keyreset_x, view->keyreset_y,
+                    view->keyreset_w, view->keyreset_h)) {
+            view->key_capture = -1;
+            if (mt_keys_reset(&view->bindings))
+                copy_str(view->key_status, sizeof view->key_status,
+                         "Shortcuts are back to the shipped defaults (saved).");
+            else
+                copy_str(view->key_status, sizeof view->key_status,
+                         "Shortcuts are back to the shipped defaults, "
+                         "but saving to tether-app.conf failed.");
+            return MT_SETTINGS_CLICK_KEYS;
+        }
+    }
     for (int i = 0; i < MT_FIELD_COUNT; i++) {
         if (in_rect(px, py, view->field_x[i], view->field_y[i],
                     view->field_w[i], view->field_h[i])) {
@@ -526,6 +593,51 @@ MtSettingsClick mt_settings_click(MtSettingsView *view, float px, float py) {
         }
     }
     return MT_SETTINGS_CLICK_NONE;
+}
+
+
+/* ---------- Phase 4: key capture and palette note ---------- */
+
+void mt_settings_note_palette_result(MtSettingsView *view,
+                                     const char *plain_text) {
+    if (!view) return;
+    copy_str(view->palette_status, sizeof view->palette_status,
+             plain_text ? plain_text : "");
+}
+
+MtSettingsClick mt_settings_capture_key(MtSettingsView *view,
+                                        int ctrl, int alt, int shift,
+                                        int vk) {
+    if (!view || view->key_capture < 0) return MT_SETTINGS_CLICK_NONE;
+    int action = view->key_capture;
+    if (vk == 0x1B && !ctrl && !alt && !shift) { /* Esc cancels */
+        view->key_capture = -1;
+        copy_str(view->key_status, sizeof view->key_status,
+                 "Rebind cancelled; the previous shortcut is unchanged.");
+        return MT_SETTINGS_CLICK_KEYS;
+    }
+    char spec[128];
+    if (vk == 0x2E && !ctrl && !alt && !shift) /* Delete = Off */
+        copy_str(spec, sizeof spec, "Off");
+    else
+        mt_keys_spec_from_chord(ctrl, alt, shift, vk, spec, sizeof spec);
+    char err[256];
+    if (!mt_keys_set(&view->bindings, action, spec, err, sizeof err)) {
+        copy_str(view->key_status, sizeof view->key_status, err);
+        return MT_SETTINGS_CLICK_KEYS; /* stays armed: try another */
+    }
+    view->key_capture = -1;
+    if (mt_keys_save(&view->bindings)) {
+        char pretty[128];
+        mt_keys_format(&view->bindings.b[action], pretty, sizeof pretty);
+        snprintf(view->key_status, sizeof view->key_status,
+                 "%s is now %s (saved).", mt_keyact_name(action), pretty);
+    } else {
+        copy_str(view->key_status, sizeof view->key_status,
+                 "The new shortcut works now, but saving it to "
+                 "tether-app.conf failed.");
+    }
+    return MT_SETTINGS_CLICK_KEYS;
 }
 
 /* Paint helpers: fixed-row layout so paint and the stored hit
@@ -682,15 +794,78 @@ float mt_settings_paint(MtDraw *d, MtSettingsView *view,
         cy += SECTION_GAP;
     }
 
-    /* Shortcuts, read from the same table the window uses. */
-    mt_draw_text(d, "SHORTCUTS", x, cy, w, 16.0f, 11.0f, MT_PAL_TEXT_DIM, 1);
+    /* Phase 4 (F-38/U-16): appearance + palette file. */
+    mt_draw_text(d, "APPEARANCE", x, cy, w, 16.0f, 11.0f, MT_PAL_TEXT_DIM, 1);
     cy += 20.0f;
-    for (int i = 0; i < mt_shortcuts_count(); i++) {
-        const MtShortcut *s = &mt_shortcuts()[i];
-        mt_draw_text(d, s->keys, x, cy, 150.0f, 16.0f, 12.5f, MT_PAL_TEXT, 1);
-        mt_draw_text(d, s->action_text, x + 160.0f, cy, w - 160.0f, 16.0f,
-                     12.5f, MT_PAL_TEXT_DIM, 0);
-        cy += 19.0f;
+    {
+        static const char *const labels[3] = { "Dark", "Light", "System" };
+        int cur = mt_appearance_parse(view->settings.appearance);
+        view->appr_y = cy; view->appr_w = 110.0f; view->appr_h = 30.0f;
+        for (int i = 0; i < 3; i++) {
+            float bx = x + (float)i * 118.0f;
+            view->appr_x[i] = bx;
+            mt_draw_fill_round_rect(d, bx, cy, 110.0f, 30.0f, 8.0f,
+                                    cur == i ? MT_PAL_ACCENT : MT_PAL_SURFACE);
+            mt_draw_stroke_round_rect(d, bx, cy, 110.0f, 30.0f, 8.0f,
+                                      MT_PAL_BORDER, 1.0f);
+            mt_draw_text(d, labels[i], bx + 12.0f, cy + 7.0f, 90.0f, 16.0f,
+                         12.5f, cur == i ? MT_PAL_ON_ACCENT : MT_PAL_TEXT, 1);
+        }
+        cy += 38.0f;
+        view->palreload_x = x; view->palreload_y = cy;
+        view->palreload_w = 170.0f; view->palreload_h = 30.0f;
+        mt_draw_fill_round_rect(d, x, cy, 170.0f, 30.0f, 8.0f,
+                                view->hover_palreload ? MT_PAL_HOVER : MT_PAL_SURFACE);
+        mt_draw_stroke_round_rect(d, x, cy, 170.0f, 30.0f, 8.0f, MT_PAL_BORDER, 1.0f);
+        mt_draw_text(d, "Reload palette file", x + 14.0f, cy + 7.0f, 150.0f,
+                     16.0f, 12.5f, MT_PAL_TEXT, 0);
+        cy += 38.0f;
+        float ph2 = mt_measure_text(d, view->palette_status, w, 12.0f, 0);
+        if (ph2 < 15.0f) ph2 = 15.0f;
+        mt_draw_text(d, view->palette_status, x, cy, w, ph2 + 2.0f, 12.0f,
+                     MT_PAL_TEXT_DIM, 0);
+        cy += ph2 + SECTION_GAP;
     }
+
+    /* Phase 4 (F-43): keyboard shortcuts, rebindable. The rows
+     * show the live bindings the window dispatches from, not the
+     * shipped table; the shipped table is the Reset target. */
+    mt_draw_text(d, "KEYBOARD SHORTCUTS", x, cy, w, 16.0f, 11.0f,
+                 MT_PAL_TEXT_DIM, 1);
+    cy += 20.0f;
+    view->keyrow_w = w; view->keyrow_h = 24.0f;
+    for (int i = 0; i < MT_KEYACT_COUNT; i++) {
+        view->keyrow_x[i] = x;
+        view->keyrow_y[i] = cy;
+        int armed = view->key_capture == i;
+        if (armed)
+            mt_draw_fill_round_rect(d, x, cy - 2.0f, w, 24.0f, 6.0f,
+                                    MT_PAL_SURFACE);
+        char spec[128];
+        if (armed)
+            copy_str(spec, sizeof spec, "press a key combination...");
+        else
+            mt_keys_format(&view->bindings.b[i], spec, sizeof spec);
+        mt_draw_text(d, spec, x, cy, 190.0f, 16.0f, 12.5f,
+                     armed ? MT_PAL_ACCENT : MT_PAL_TEXT, 1);
+        mt_draw_text(d, mt_keyact_name(i), x + 200.0f, cy, w - 200.0f,
+                     16.0f, 12.5f, MT_PAL_TEXT_DIM, 0);
+        cy += 26.0f;
+    }
+    {
+        float kh = mt_measure_text(d, view->key_status, w, 12.0f, 0);
+        if (kh < 15.0f) kh = 15.0f;
+        mt_draw_text(d, view->key_status, x, cy, w, kh + 2.0f, 12.0f,
+                     MT_PAL_ACCENT, 0);
+        cy += kh + 8.0f;
+    }
+    view->keyreset_x = x; view->keyreset_y = cy;
+    view->keyreset_w = 190.0f; view->keyreset_h = 30.0f;
+    mt_draw_fill_round_rect(d, x, cy, 190.0f, 30.0f, 8.0f,
+                            view->hover_keyreset ? MT_PAL_HOVER : MT_PAL_SURFACE);
+    mt_draw_stroke_round_rect(d, x, cy, 190.0f, 30.0f, 8.0f, MT_PAL_BORDER, 1.0f);
+    mt_draw_text(d, "Reset to defaults", x + 16.0f, cy + 7.0f, 160.0f, 16.0f,
+                 12.5f, MT_PAL_TEXT, 0);
+    cy += 38.0f;
     return cy - y;
 }

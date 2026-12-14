@@ -177,10 +177,15 @@ static void remove_file_if_empty(const char *path) {
 
 /* ---------- parsing (pure) ---------- */
 
-/* The known gated tool classes (docs/PHASE2.md section 2.4). */
+/* The known gated tool classes (docs/PHASE2.md section 2.4, plus
+ * the Phase 4 hands classes: F-09 windows/processes and F-10
+ * clipboard, from the server-hands crew's landed subjects). */
 static const char *const k_tool_classes[] = {
     "list_dir", "read_file", "write_file",
     "run_build", "capture_screen", "shell_exec",
+    "list_windows", "list_processes",
+    "process_start", "process_focus", "process_stop",
+    "clipboard_read", "clipboard_write",
 };
 
 /* Derive an entry's tool class from its subject: the subject's
@@ -291,6 +296,29 @@ static int write_file_subject_parts(const char *subject,
     return 1;
 }
 
+/* Extract "<n>" from a trailing " (<n> bytes)" in a subject (the
+ * clipboard_write form, mirroring write_file's recorded shape).
+ * Returns 1 only when the tail has exactly that shape. */
+static int subject_byte_count(const char *subject,
+                              char *bytes, size_t bytes_len) {
+    size_t len = strlen(subject);
+    const char tail[] = " bytes)";
+    size_t tlen = sizeof tail - 1;
+    if (len <= tlen || strcmp(subject + len - tlen, tail) != 0) return 0;
+    const char *open = strrchr(subject, '(');
+    if (!open || open == subject) return 0;
+    const char *num = open + 1;
+    const char *end = subject + len - tlen;
+    if (end <= num) return 0;
+    for (const char *q = num; q < end; q++)
+        if (*q < '0' || *q > '9') return 0;
+    size_t bn = (size_t)(end - num);
+    if (bn >= bytes_len) return 0;
+    memcpy(bytes, num, bn);
+    bytes[bn] = '\0';
+    return 1;
+}
+
 void perms_format_prompt(const MtPermEntry *entry, char *out, size_t out_len) {
     if (!out || out_len == 0) return;
     if (!entry) { snprintf(out, out_len, "Permission requested"); return; }
@@ -316,6 +344,36 @@ void perms_format_prompt(const MtPermEntry *entry, char *out, size_t out_len) {
     if (strcmp(tool_class, "capture_screen") == 0)
         PERMS_APPEND("A screenshot was requested, by the '%s' "
                      "connection.\n", origin);
+    if (strcmp(tool_class, "list_windows") == 0)
+        PERMS_APPEND("A list of the windows open on this machine "
+                     "was requested, by the '%s' connection.\n", origin);
+    if (strcmp(tool_class, "list_processes") == 0)
+        PERMS_APPEND("A list of the processes running on this "
+                     "machine was requested, by the '%s' "
+                     "connection.\n", origin);
+    if (strcmp(tool_class, "process_start") == 0)
+        PERMS_APPEND("Starting a program was requested; the "
+                     "subject names the program path to start.\n");
+    if (strcmp(tool_class, "process_focus") == 0)
+        PERMS_APPEND("Bringing a process window to the front was "
+                     "requested; the subject names the process "
+                     "id.\n");
+    if (strcmp(tool_class, "process_stop") == 0)
+        PERMS_APPEND("Stopping a process was requested; the "
+                     "subject names the process id.\n");
+    if (strcmp(tool_class, "clipboard_read") == 0)
+        PERMS_APPEND("Reading this machine's clipboard was "
+                     "requested, by the '%s' connection.\n", origin);
+    if (strcmp(tool_class, "clipboard_write") == 0) {
+        char bytes[32];
+        if (subject_byte_count(entry->command, bytes, sizeof bytes))
+            PERMS_APPEND("Writing to this machine's clipboard was "
+                         "requested. Byte count recorded in the "
+                         "subject: %s bytes.\n", bytes);
+        else
+            PERMS_APPEND("Writing to this machine's clipboard was "
+                         "requested.\n");
+    }
     if (strcmp(tool_class, "write_file") == 0) {
         char path[PERMS_CMD_BUF];
         char bytes[32];

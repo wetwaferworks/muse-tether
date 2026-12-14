@@ -31,7 +31,7 @@ mkdir -p build
 
 echo "== server, native =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/tether-server \
-        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/json.c server/dispatch.c server/listener.c; then
+        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/sha256.c server/json.c server/dispatch.c server/listener.c; then
     pass "server builds natively, warning-clean"
 else
     fail "server native build"
@@ -49,6 +49,12 @@ else
     fail "tool suite smoke test (see build/smoke-tools-latest.log)"
 fi
 
+if ./tests/smoke-hands.sh ./build/tether-server > build/smoke-hands-latest.log 2>&1; then
+    pass "server-hands smoke test ($(grep -c '^PASS' build/smoke-hands-latest.log) checks)"
+else
+    fail "server-hands smoke test (see build/smoke-hands-latest.log)"
+fi
+
 if ./tests/smoke-listener.sh ./build/tether-server > build/smoke-listener-latest.log 2>&1; then
     pass "listener smoke test ($(grep -c '^PASS' build/smoke-listener-latest.log) checks)"
 else
@@ -61,9 +67,38 @@ else
     fail "bridge smoke test (see build/smoke-bridge-latest.log)"
 fi
 
+echo "== transfer tools (Phase 4 F-06.1), native unit test =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/test_transfer \
+        tests/test_transfer.c server/transfer.c server/sha256.c \
+        server/core.c server/json.c \
+        && ./build/test_transfer > build/test-transfer-latest.log 2>&1; then
+    pass "transfer tools unit test ($(grep -c '^PASS' build/test-transfer-latest.log) checks)"
+else
+    fail "transfer tools unit test (see build/test-transfer-latest.log)"
+fi
+
+echo "== transfer client + wire smoke (Phase 4 F-06.2) =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/transfer_harness \
+        tests/transfer_harness.c server/listener.c server/dispatch.c \
+        server/transfer.c server/sha256.c server/core.c server/json.c -lpthread \
+        && gcc -std=c17 -Wall -Wextra -O2 -o build/tether-put \
+        client/tether-put.c server/json.c server/sha256.c \
+        && gcc -std=c17 -Wall -Wextra -O2 -o build/fake_connect_proxy \
+        tests/fake_connect_proxy.c -lpthread; then
+    pass "transfer harness, client, and proxy build natively, warning-clean"
+else
+    fail "transfer harness/client/proxy build"
+fi
+
+if ./tests/smoke-transfer.sh > build/smoke-transfer-latest.log 2>&1; then
+    pass "transfer wire smoke test ($(grep -c '^PASS' build/smoke-transfer-latest.log) checks)"
+else
+    fail "transfer wire smoke test (see build/smoke-transfer-latest.log)"
+fi
+
 echo "== server, Windows cross-compile =="
 if "$MG" -std=c17 -Wall -Wextra -O2 -o build/tether-server.exe \
-        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/json.c server/dispatch.c server/listener.c -lws2_32 -liphlpapi -lgdi32 -luser32; then
+        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/sha256.c server/json.c server/dispatch.c server/listener.c -lws2_32 -liphlpapi -lgdi32 -luser32; then
     pass "server cross-compiles for Windows, warning-clean"
 else
     fail "server Windows cross-compile"
@@ -132,11 +167,22 @@ fi
 
 echo "== settings and first-run, native unit test =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/test_settings \
-        tests/test_settings.c app/settings.c app/config.c server/core.c \
+        tests/test_settings.c app/settings.c app/config.c app/palette_file.c app/keys.c server/core.c \
         && ./build/test_settings > build/test-settings-latest.log 2>&1; then
     pass "settings native test ($(tail -1 build/test-settings-latest.log))"
 else
     fail "settings native test (see build/test-settings-latest.log)"
+fi
+
+echo "== Phase 4 app surfaces, native unit test =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/test_surfaces \
+        tests/test_surfaces.c app/palette_file.c app/keys.c \
+        app/account.c app/tray.c app/settings.c app/config.c \
+        server/core.c \
+        && ./build/test_surfaces > build/test-surfaces-latest.log 2>&1; then
+    pass "Phase 4 app surfaces native test ($(tail -1 build/test-surfaces-latest.log))"
+else
+    fail "Phase 4 app surfaces native test (see build/test-surfaces-latest.log)"
 fi
 
 echo "== voice matcher, native unit test =="
@@ -154,8 +200,9 @@ if "$MG" -std=c17 -Wall -Wextra -O2 -mwindows -municode \
         app/main.c app/tether.c app/update.c app/config.c app/agent.c \
         app/session.c app/image.c app/panels.c app/perms.c \
         app/voice.c app/voice_match.c app/settings.c app/draw_d2d.c \
+        app/palette_file.c app/keys.c app/account.c app/tray.c \
         server/json.c server/core.c \
-        -ld2d1 -ldwrite -ldwmapi -lole32 -luser32 -lgdi32 -lwindowscodecs -lcomdlg32 -lshell32; then
+        -ld2d1 -ldwrite -ldwmapi -lole32 -luser32 -lgdi32 -lwindowscodecs -lcomdlg32 -lshell32 -ladvapi32; then
     pass "app cross-compiles for Windows, warning-clean"
 else
     fail "app Windows cross-compile"

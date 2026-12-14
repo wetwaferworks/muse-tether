@@ -20,6 +20,8 @@
 #include "filetools.h"
 #include "listener.h"
 #include "screen.h"
+#include "systools.h"
+#include "transfer.h"
 
 const char TETHER_TOOLS_JSON[] =
     "["
@@ -66,7 +68,28 @@ const char TETHER_TOOLS_JSON[] =
     "},\"required\":[\"name\"]}},"
     "{\"name\":\"capture_screen\","
     "\"description\":\"Capture the workstation desktop and return it as a PNG image. Requires a Windows desktop session; on a machine without one it answers plainly that it is unavailable. Governed by the permission model (gate subject 'capture_screen').\","
-    "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+    "{\"name\":\"list_windows\","
+    "\"description\":\"List the visible titled top-level windows on the workstation desktop (window handle, owning pid, class, title). Requires a Windows desktop session; on a machine without one it answers plainly that it is unavailable. Governed by the permission model (gate subject 'list_windows').\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+    "{\"name\":\"list_processes\","
+    "\"description\":\"List the processes running on the workstation (pid, parent pid, thread count, executable name). Requires a Windows desktop session; on a machine without one it answers plainly that it is unavailable. Governed by the permission model (gate subject 'list_processes').\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+    "{\"name\":\"process_control\","
+    "\"description\":\"Start, focus, or stop a program on the workstation. Every action is its own gate subject: 'process_start <path>', 'process_focus <pid>', 'process_stop <pid>'; termination is a gated action class of its own, never folded into a broader grant. Requires a Windows desktop session; on a machine without one it answers plainly that it is unavailable.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+    "\"action\":{\"type\":\"string\",\"description\":\"One of: start, focus, stop.\"},"
+    "\"path\":{\"type\":\"string\",\"description\":\"Program path, required for action start.\"},"
+    "\"pid\":{\"type\":\"number\",\"description\":\"Process id, required for actions focus and stop.\"}"
+    "},\"required\":[\"action\"]}},"
+    "{\"name\":\"clipboard_read\","
+    "\"description\":\"Read text from the workstation clipboard (capped at 1 MiB; text only). A data access like a file read: governed by the permission model (gate subject 'clipboard_read'); the content is never journaled, only the fact and size of the read. Requires a Windows desktop session; on a machine without one it answers plainly that it is unavailable.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+    "{\"name\":\"clipboard_write\","
+    "\"description\":\"Place text on the workstation clipboard for the owner to paste (capped at 1 MiB). Governed by the permission model (gate subject 'clipboard_write (<n> bytes)'); the content is never journaled, only its size. Requires a Windows desktop session; on a machine without one it answers plainly that it is unavailable.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+    "\"text\":{\"type\":\"string\",\"description\":\"The text to place on the clipboard.\"}"
+    "},\"required\":[\"text\"]}}"
     "]";
 
 #define SHELL_OUT_CAP (64 * 1024)
@@ -239,6 +262,36 @@ int tether_tool_call(TetherConfig *cfg, const char *origin,
         return tether_tool_capture_screen(cfg, origin, text_out,
                                           content_out, summary,
                                           summary_len);
+    }
+    if (strcmp(name, "list_windows") == 0) {
+        return tether_tool_list_windows(cfg, origin, text_out,
+                                        summary, summary_len);
+    }
+    if (strcmp(name, "list_processes") == 0) {
+        return tether_tool_list_processes(cfg, origin, text_out,
+                                          summary, summary_len);
+    }
+    if (strcmp(name, "process_control") == 0) {
+        return tether_tool_process_control(cfg, origin, args, text_out,
+                                           summary, summary_len);
+    }
+    if (strcmp(name, "clipboard_read") == 0) {
+        return tether_tool_clipboard_read(cfg, origin, text_out,
+                                          content_out, summary,
+                                          summary_len);
+    }
+    if (strcmp(name, "clipboard_write") == 0) {
+        return tether_tool_clipboard_write(cfg, origin, args, text_out,
+                                           summary, summary_len);
+    }
+    /* Phase 4 F-06: the transfer tools route to transfer.c,
+     * which carries their confine/gate/journal behavior in the
+     * same shapes filetools.c uses. */
+    {
+        int trc = tether_transfer_tool_call(cfg, origin, name, args,
+                                            text_out, summary,
+                                            summary_len);
+        if (trc != -1) return trc;
     }
     return -1;
 }

@@ -10,6 +10,7 @@
 
 #include "json.h"
 #include "tools.h"
+#include "transfer.h"
 
 #define TETHER_SERVER_NAME "muse-tether"
 #define TETHER_SERVER_VERSION "0.2.0"
@@ -172,7 +173,18 @@ int tether_dispatch_line(TetherConfig *cfg, const char *origin,
         StrBuf result;
         sb_init(&result);
         sb_puts(&result, "{\"tools\":");
-        sb_puts(&result, TETHER_TOOLS_JSON);
+        /* The served list is TETHER_TOOLS_JSON with the Phase 4
+         * F-06 transfer fragment (TETHER_TRANSFER_TOOLS_JSON, its
+         * own array of five) spliced in before the closing
+         * bracket, so the transfer tools register from transfer.c
+         * without tools.c carrying a second copy of their JSON. */
+        {
+            size_t n = strlen(TETHER_TOOLS_JSON);
+            if (n && TETHER_TOOLS_JSON[n - 1] == ']') n--;
+            sb_putn(&result, TETHER_TOOLS_JSON, n);
+            sb_putc(&result, ',');
+            sb_puts(&result, TETHER_TRANSFER_TOOLS_JSON + 1);
+        }
         sb_putc(&result, '}');
         reply_result(emit, emit_ctx, id, result.buf);
         sb_free(&result);
