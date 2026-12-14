@@ -109,6 +109,16 @@ static int g_line_off[MAX_FILE_LINES];       /* line start offsets */
 static int g_line_count = 0;
 static int g_view_scroll = 0;                /* first visible line */
 static int g_view_visible = 1;
+/* Last paint's Files sub-area rects, so panels_wheel_at can route
+ * the wheel to the tree or the viewer by the pointer's position. */
+static float g_list_rx = 0, g_list_ry = 0, g_list_rw = 0, g_list_rh = 0;
+static float g_view_rx = 0, g_view_ry = 0, g_view_rw = 0, g_view_rh = 0;
+
+/* The viewer's last page is a full page (see paint_sessions). */
+static int view_max_scroll(void) {
+    int m = g_line_count - g_view_visible;
+    return m < 0 ? 0 : m;
+}
 
 /* journals */
 static char g_data_dir[TETHER_PATH_MAX] = "";
@@ -651,6 +661,13 @@ static void paint_sessions(MtDraw *d, float x, float y, float w,
     if (g_sess_sel >= g_sess_scroll + visible)
         g_sess_scroll = g_sess_sel - visible + 1;
     if (g_sess_scroll < 0) g_sess_scroll = 0;
+    /* The last page is a full page: scrolling further only showed
+     * blank space below the final row. */
+    {
+        int max_scroll = g_session_count - visible;
+        if (max_scroll < 0) max_scroll = 0;
+        if (g_sess_scroll > max_scroll) g_sess_scroll = max_scroll;
+    }
 
     mt_draw_clip_begin(d, x, top, w, avail);
     float ry = top;
@@ -709,6 +726,14 @@ static void paint_files(MtDraw *d, float x, float y, float w, float h) {
     if (g_file_sel >= g_file_scroll + visible)
         g_file_scroll = g_file_sel - visible + 1;
     if (g_file_scroll < 0) g_file_scroll = 0;
+    {
+        int max_scroll = g_vis_count - visible;
+        if (max_scroll < 0) max_scroll = 0;
+        if (g_file_scroll > max_scroll) g_file_scroll = max_scroll;
+    }
+    g_list_rx = x; g_list_ry = top; g_list_rw = list_w; g_list_rh = avail;
+    g_view_rx = view_x; g_view_ry = top; g_view_rw = view_w;
+    g_view_rh = avail;
 
     /* The tree/list. */
     mt_draw_clip_begin(d, x, top, list_w, avail);
@@ -772,8 +797,8 @@ static void paint_files(MtDraw *d, float x, float y, float w, float h) {
     int vlines = (int)(((y + h) - vy) / 16.0f);
     if (vlines < 1) vlines = 1;
     g_view_visible = vlines;
-    if (g_view_scroll > g_line_count - 1)
-        g_view_scroll = g_line_count > 0 ? g_line_count - 1 : 0;
+    if (g_view_scroll > view_max_scroll())
+        g_view_scroll = view_max_scroll();
     if (g_view_scroll < 0) g_view_scroll = 0;
     mt_draw_clip_begin(d, view_x, vy, view_w, (y + h) - vy);
     float ly = vy;
@@ -876,6 +901,116 @@ void panels_paint(MtDraw *d, float x, float y, float w, float h) {
     }
 }
 
+/* ---------- shared scroll model (see panels.h) ---------- */
+
+#define SCROLL_MIN_THUMB 24.0f
+#define SCROLL_NOTCH_PX 54.0f /* the journal wheel step, established */
+
+void panels_scroll_init(PanelsScroll *s) {
+    if (!s) return;
+    s->offset = 0.0f;
+    s->total = 0.0f;
+}
+
+float panels_scroll_max(float total, float view_h) {
+    float m = total - view_h;
+    return m > 0.0f ? m : 0.0f;
+}
+
+int panels_scroll_at_bottom(const PanelsScroll *s) {
+    return s && s->offset <= 0.5f;
+}
+
+void panels_scroll_set_total(PanelsScroll *s, float new_total) {
+    if (!s) return;
+    if (new_total < 0.0f) new_total = 0.0f;
+    if (!panels_scroll_at_bottom(s))
+        s->offset += new_total - s->total;
+    s->total = new_total;
+}
+
+float panels_scroll_clamp(PanelsScroll *s, float view_h) {
+    if (!s) return 0.0f;
+    float m = panels_scroll_max(s->total, view_h);
+    if (s->offset > m) s->offset = m;
+    if (s->offset < 0.0f) s->offset = 0.0f;
+    return s->offset;
+}
+
+void panels_scroll_by(PanelsScroll *s, float delta, float view_h) {
+    if (!s) return;
+    s->offset += delta;
+    panels_scroll_clamp(s, view_h);
+}
+
+void panels_scroll_wheel_steps(PanelsScroll *s, float steps,
+                               float view_h) {
+    panels_scroll_by(s, steps * SCROLL_NOTCH_PX, view_h);
+}
+
+void panels_scroll_page(PanelsScroll *s, int dir, float view_h) {
+    if (!s || dir == 0) return;
+    float step = view_h - 40.0f;
+    if (step < 40.0f) step = 40.0f;
+    panels_scroll_by(s, dir > 0 ? step : -step, view_h);
+}
+
+void panels_scroll_to_bottom(PanelsScroll *s) {
+    if (s) s->offset = 0.0f;
+}
+
+void panels_scroll_to_top(PanelsScroll *s, float view_h) {
+    if (!s) return;
+    s->offset = panels_scroll_max(s->total, view_h);
+}
+
+static void thumb_size(const PanelsScroll *s, float view_h,
+                       float track_h, float *out_h) {
+    float h = track_h;
+    if (s->total > 0.0f && view_h < s->total)
+        h = track_h * view_h / s->total;
+    if (h < SCROLL_MIN_THUMB) h = SCROLL_MIN_THUMB;
+    if (h > track_h) h = track_h;
+    *out_h = h;
+}
+
+void panels_scroll_thumb(const PanelsScroll *s, float view_h,
+                         float track_y, float track_h,
+                         float *out_y, float *out_h) {
+    if (!s || !out_y || !out_h) return;
+    if (track_h <= 0.0f) {
+        *out_y = track_y;
+        *out_h = 0.0f;
+        return;
+    }
+    float th;
+    thumb_size(s, view_h, track_h, &th);
+    float m = panels_scroll_max(s->total, view_h);
+    float off = s->offset;
+    if (off > m) off = m;
+    if (off < 0.0f) off = 0.0f;
+    float travel = track_h - th;
+    float frac_from_top = (m > 0.0f) ? (m - off) / m : 0.0f;
+    *out_y = track_y + frac_from_top * travel;
+    *out_h = th;
+}
+
+float panels_scroll_offset_for_thumb_y(const PanelsScroll *s,
+                                       float view_h, float track_y,
+                                       float track_h, float thumb_y) {
+    if (!s) return 0.0f;
+    float m = panels_scroll_max(s->total, view_h);
+    if (m <= 0.0f || track_h <= 0.0f) return 0.0f;
+    float th;
+    thumb_size(s, view_h, track_h, &th);
+    float travel = track_h - th;
+    if (travel <= 0.0f) return 0.0f;
+    float frac = (thumb_y - track_y) / travel;
+    if (frac < 0.0f) frac = 0.0f;
+    if (frac > 1.0f) frac = 1.0f;
+    return (1.0f - frac) * m;
+}
+
 /* ---------- events ---------- */
 
 int panels_click(float mx, float my, PanelsAction *out) {
@@ -928,29 +1063,62 @@ static void journal_scroll_by(float delta) {
     g_jfollow[v] = (g_jscroll[v] >= max_scroll - 1.0f);
 }
 
+static void files_wheel(int steps, int to_viewer) {
+    if (to_viewer) {
+        g_view_scroll -= steps * 3;
+        if (g_view_scroll < 0) g_view_scroll = 0;
+        if (g_view_scroll > view_max_scroll())
+            g_view_scroll = view_max_scroll();
+    } else {
+        int max_scroll = g_vis_count - g_file_visible;
+        if (max_scroll < 0) max_scroll = 0;
+        g_file_scroll -= steps * 3;
+        if (g_file_scroll < 0) g_file_scroll = 0;
+        if (g_file_scroll > max_scroll) g_file_scroll = max_scroll;
+    }
+}
+
 void panels_wheel(int steps) {
     float delta = -(float)steps * 54.0f;
     switch (g_view) {
-        case PANELS_VIEW_SESSIONS:
+        case PANELS_VIEW_SESSIONS: {
+            int max_scroll = g_session_count - g_sess_visible;
+            if (max_scroll < 0) max_scroll = 0;
             g_sess_scroll -= steps * 3;
             if (g_sess_scroll < 0) g_sess_scroll = 0;
-            if (g_sess_scroll > g_session_count - 1)
-                g_sess_scroll = g_session_count > 0 ? g_session_count - 1 : 0;
+            if (g_sess_scroll > max_scroll) g_sess_scroll = max_scroll;
             break;
+        }
         case PANELS_VIEW_FILES:
-            if (g_open_loaded && g_open_result == PANELS_FILE_OK) {
-                g_view_scroll -= steps * 3;
-                if (g_view_scroll < 0) g_view_scroll = 0;
-            } else {
-                g_file_scroll -= steps * 3;
-                if (g_file_scroll < 0) g_file_scroll = 0;
-            }
+            files_wheel(steps,
+                        g_open_loaded && g_open_result == PANELS_FILE_OK);
             break;
         case PANELS_VIEW_JOURNAL:
         case PANELS_VIEW_ACTIVITY:
             journal_scroll_by(delta);
             break;
     }
+}
+
+void panels_wheel_at(float mx, float my, int steps) {
+    /* Files has two scrollable sub-areas side by side. Before this
+     * routing existed, opening a file captured the wheel for the
+     * viewer and a long tree beside it could not be wheeled at all
+     * (its rows were reachable only by keyboard selection). */
+    if (g_view == PANELS_VIEW_FILES && g_open_loaded &&
+        g_open_result == PANELS_FILE_OK) {
+        if (mx >= g_list_rx && mx < g_list_rx + g_list_rw &&
+            my >= g_list_ry && my < g_list_ry + g_list_rh) {
+            files_wheel(steps, 0);
+            return;
+        }
+        if (mx >= g_view_rx && mx < g_view_rx + g_view_rw &&
+            my >= g_view_ry && my < g_view_ry + g_view_rh) {
+            files_wheel(steps, 1);
+            return;
+        }
+    }
+    panels_wheel(steps);
 }
 
 int panels_key(int key, PanelsAction *out) {
@@ -1005,8 +1173,8 @@ int panels_key(int key, PanelsAction *out) {
             if (key == PANELS_KEY_PAGE_DOWN) {
                 if (g_open_loaded && g_open_result == PANELS_FILE_OK) {
                     g_view_scroll += g_view_visible;
-                    if (g_view_scroll > g_line_count - 1)
-                        g_view_scroll = g_line_count > 0 ? g_line_count - 1 : 0;
+                    if (g_view_scroll > view_max_scroll())
+                        g_view_scroll = view_max_scroll();
                 } else {
                     g_file_sel += g_file_visible;
                     if (g_file_sel > g_vis_count - 1) g_file_sel = g_vis_count - 1;
