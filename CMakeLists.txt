@@ -63,5 +63,5 @@ if(WIN32)
         app/draw_d2d.c
         server/json.c
         server/core.c)
-    target_link_libraries(muse-tether-app PRIVATE d2d1 dwrite dwmapi ole32 windowscodecs comdlg32 shell32 advapi32)
+    target_link_libraries(muse-tether-app PRIVATE d2d1 dwrite dwmapi ole32 windowscodecs comdlg32 shell32 advapi32 bcrypt)
 endif()

@@ -214,7 +214,7 @@ fi
 
 echo "== settings and first-run, native unit test =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/test_settings \
-        tests/test_settings.c app/settings.c app/config.c app/palette_file.c app/keys.c server/core.c \
+        tests/test_settings.c app/settings.c app/config.c app/palette_file.c app/keys.c app/remote.c server/core.c server/json.c \
         && ./build/test_settings > build/test-settings-latest.log 2>&1; then
     pass "settings native test ($(tail -1 build/test-settings-latest.log))"
 else
@@ -260,7 +260,7 @@ if "$MG" -std=c17 -Wall -Wextra -O2 -mwindows -municode \
         app/voice.c app/voice_match.c app/settings.c app/draw_d2d.c \
         app/palette_file.c app/keys.c app/account.c app/tray.c app/browser_panel.c \
         server/json.c server/core.c \
-        -ld2d1 -ldwrite -ldwmapi -lole32 -luser32 -lgdi32 -lwindowscodecs -lcomdlg32 -lshell32 -ladvapi32; then
+        -ld2d1 -ldwrite -ldwmapi -lole32 -luser32 -lgdi32 -lwindowscodecs -lcomdlg32 -lshell32 -ladvapi32 -lbcrypt; then
     pass "app cross-compiles for Windows, warning-clean"
 else
     fail "app Windows cross-compile"

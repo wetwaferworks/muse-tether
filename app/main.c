@@ -204,6 +204,35 @@ static int chat_is_remote(void) {
 static void chat_stop(void) {
     if (g_turn_remote) remote_stop(); else agent_stop();
 }
+/* Render the remote transport's current status as a Tether
+ * card (integration-remote hook 9's render points). */
+static void remote_render_status_card(void) {
+    RemoteStatusInfo ri;
+    remote_get_status_info(&ri);
+    char txt[512];
+    remote_status_text(ri.status, &ri, txt, sizeof txt);
+    add_message(KIND_TETHER, "Tether", txt);
+}
+/* The remote settings as last acted on by the window, so a
+ * Settings save that changes them can drive the transport
+ * lifecycle (connect on switch to remote, shutdown on switch
+ * to local, restart on a remote-field change). */
+static MtSettings g_remote_snap;
+static int g_remote_snap_valid = 0;
+static void remote_snapshot_take(const MtSettings *s) {
+    g_remote_snap = *s;
+    g_remote_snap_valid = 1;
+}
+static int remote_tuple_changed(const MtSettings *s) {
+    return strcmp(s->agent_transport,
+                  g_remote_snap.agent_transport) != 0 ||
+           strcmp(s->remote_target, g_remote_snap.remote_target) != 0 ||
+           strcmp(s->remote_host, g_remote_snap.remote_host) != 0 ||
+           strcmp(s->remote_port, g_remote_snap.remote_port) != 0 ||
+           strcmp(s->remote_chatd_command,
+                  g_remote_snap.remote_chatd_command) != 0;
+}
+static void settings_note_view_left(void); /* with the settings wiring */
 static RECT g_stop_rect = {0};
 static int g_hover_stop = 0;
 
@@ -841,6 +870,7 @@ static void layout_edit(void) {
 
 static void set_view(int v) {
     if (v == g_view) { refresh(); return; }
+    if (g_view == 5 && v != 5) settings_note_view_left();
     g_view = v;
     if (v >= 1 && v <= 4) {
         static const PanelsView map[5] = {
@@ -1230,6 +1260,11 @@ static void account_sync(void) {
     mt_tray_set_state(g_tstate);
 }
 
+static void settings_note_view_left(void) {
+    /* The show-once token never outlives the Settings view. */
+    mt_settings_clear_token_once(&g_settings_view);
+}
+
 static void handle_settings_click(MtSettingsClick c) {
     if (c == MT_SETTINGS_CLICK_PERMISSIONS) {
         /* Area E's surface is the Chat prompt cards plus the
@@ -1238,6 +1273,40 @@ static void handle_settings_click(MtSettingsClick c) {
     } else if (c == MT_SETTINGS_CLICK_SAVED) {
         run_first_run_checks();
         palette_reload(1); /* appearance / palette_file may have changed */
+        /* Phase 3: act on a remote-settings change (the
+         * transport lifecycle of integration-remote hook 7). */
+        MtSettings s;
+        mt_settings_load(&s);
+        if (!g_remote_snap_valid) {
+            remote_snapshot_take(&s);
+        } else if (remote_tuple_changed(&s)) {
+            int was_remote =
+                strcmp(g_remote_snap.agent_transport, "remote") == 0;
+            int now_remote =
+                strcmp(s.agent_transport, "remote") == 0;
+            remote_snapshot_take(&s);
+            if (now_remote && !was_remote) {
+                remote_connect(g_hwnd);
+                remote_render_status_card();
+            } else if (!now_remote && was_remote) {
+                remote_shutdown();
+            } else if (now_remote) {
+                /* Remote fields changed under the live
+                 * transport: restart so chatd reads them. */
+                remote_shutdown();
+                remote_connect(g_hwnd);
+            }
+        }
+    } else if (c == MT_SETTINGS_CLICK_TOKEN_GENERATED ||
+               c == MT_SETTINGS_CLICK_TOKEN_REPLACED) {
+        /* A new chat pairing token is on disk (settings
+         * integration note, hook 2): restart the transport so
+         * the running chatd learns it from the file. The token
+         * value never enters remote.c or this file. */
+        if (chat_is_remote()) {
+            remote_shutdown();
+            remote_connect(g_hwnd);
+        }
     } else if (c == MT_SETTINGS_CLICK_APPEARANCE) {
         palette_reload(1);
     } else if (c == MT_SETTINGS_CLICK_KEYS) {
@@ -2045,6 +2114,9 @@ static void paint(void) {
         if (g_settings_scroll > max_scroll)
             g_settings_scroll = max_scroll;
         mt_draw_clip_begin(g_draw, px, py, pw, ph);
+        /* The switch guard's fact, kept current at every paint
+         * (settings integration note, hook 1). */
+        g_settings_view.turn_running = g_agent_running;
         g_settings_need = mt_settings_paint(
             g_draw, &g_settings_view, px, py - g_settings_scroll,
             pw, ph);
@@ -2177,15 +2249,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             /* Phase 3 (CHAT-SPAN 4.3, 4.4): with the remote
              * transport selected, start the rendezvous at
              * startup and render the current status as a card.
-             * Local mode never touches the remote module. */
+             * Local mode never touches the remote module. The
+             * settings snapshot is taken either way, so the
+             * first Settings save can act on a change. */
+            {
+                MtSettings s0;
+                mt_settings_load(&s0);
+                remote_snapshot_take(&s0);
+            }
             if (chat_is_remote()) {
                 remote_connect(hwnd);
-                RemoteStatusInfo ri;
-                remote_get_status_info(&ri);
-                char txt[512];
-                remote_status_text(ri.status, &ri, txt,
-                                   sizeof txt);
-                add_message(KIND_TETHER, "Tether", txt);
+                remote_render_status_card();
             }
             return 0;
         }
