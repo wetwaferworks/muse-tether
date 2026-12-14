@@ -55,6 +55,12 @@ else
     fail "listener smoke test (see build/smoke-listener-latest.log)"
 fi
 
+if ./tests/smoke-bridge.sh > build/smoke-bridge-latest.log 2>&1; then
+    pass "bridge smoke test ($(grep -c '^PASS' build/smoke-bridge-latest.log) checks)"
+else
+    fail "bridge smoke test (see build/smoke-bridge-latest.log)"
+fi
+
 echo "== server, Windows cross-compile =="
 if "$MG" -std=c17 -Wall -Wextra -O2 -o build/tether-server.exe \
         server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/json.c server/dispatch.c server/listener.c -lws2_32 -liphlpapi -lgdi32 -luser32; then
