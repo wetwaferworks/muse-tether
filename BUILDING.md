@@ -129,7 +129,7 @@ It is created on first run and holds:
 
 | File | What it is |
 | --- | --- |
-| `tether.conf` | Configuration. `permission_mode=ask-first` (default) or `always-allow`. |
+| `tether.conf` | The server's configuration, its only source: the setup keys (`pairing_token`, `listen`, `listen_port`, `file_root`) and `permission_mode=ask-first` (default) or `always-allow`. Written by hand or by the app's Settings, Server setup section (see Setting up the server below). |
 | `grants.txt` | Allow-forever patterns for the shell, one per line. A pattern matches a command exactly, or as a prefix when it ends in `*` (for example `git status*`). Lines starting with `#` are comments. Read fresh on every check: edit it while the server runs. |
 | `permission-requests.log` | Pending permission requests recorded in ask-first mode when no grant matched. The command was refused; nothing ran. |
 | `tether.journal` | The append-only journal: one line per call (UTC time, tool, arguments summary, result summary). Also readable through the `read_journal` tool. |
@@ -154,11 +154,72 @@ design.
 
 ### The tailnet rule
 
-This build has no network listener at all. When the network transport
-lands, the server will bind the machine's Tailscale interface only:
-the tether exists inside your own tailnet, never on a public
-interface, with no port forwarding. A Muse account plus Tailscale
+The server's listener binds the machine's Tailscale interface only
+(an address in 100.64.0.0/10, found at runtime): the tether exists
+inside your own tailnet, never on a public interface, with no port
+forwarding, and every connection must present the pairing token.
+The listener is off until you turn it on (Settings, Server setup,
+or `listen=on` in `tether.conf`). A Muse account plus Tailscale
 on both computers is the whole requirement list.
+
+## Setting up the server
+
+Everything the server needs is set inside the app. Launch
+`muse-tether-app.exe`, open **Settings**, and use the
+**Server setup** section:
+
+1. **Pairing token.** The section shows whether a token is set,
+   never its value. Press **Generate token** to mint one: 128
+   bits from the operating system's CSPRNG, written by the app
+   into `tether.conf` in the data directory, and shown exactly
+   once, so copy it then. A client connecting over the tailnet
+   must present this token. If a token is already set,
+   including one placed by hand, the button reads
+   **Regenerate token** and the first press only shows the
+   warning: a new token replaces the old one in `tether.conf`
+   and invalidates it for every client. A second press,
+   **Confirm regenerate**, is the act that mints. **Replace
+   token** instead writes a token you paste into its field
+   (for example one generated on another machine).
+2. **Listener.** Toggle **Listener: on** and set the port
+   (default 8737).
+3. **File roots.** Press **Add folder...** and pick each folder
+   the server's file tools may touch (up to 8); select a row
+   and **Remove selected** to drop one. With no roots, the
+   file tools refuse every call.
+4. Press **Apply server setup**. The app writes `listen`,
+   `listen_port`, and the `file_root` lines to `tether.conf`
+   (the token buttons write at once; they are not part of
+   Apply). The server reads `tether.conf` when it starts, so
+   the configuration applies on the next **Connect**; when a
+   local tether is connected and idle, the app reconnects it
+   at once so the server restarts on the new configuration.
+5. Press **Connect**. The STATUS panel then reads
+   `listener: listening` with the machine's tailnet address.
+
+The permission mode stays **ask-first** unless you switch it
+(see Permissions below); the setup surface never changes it.
+No step above needs a text editor or a hand-edited file.
+
+### The manual path (advanced)
+
+`tether.conf` in the data directory remains the server's only
+configuration source, and a hand-edited file stays
+authoritative: the app surface is a writer of that file, not
+a replacement store, and it preserves the keys and comments
+it does not own. The keys (see also docs/PHASE2.md, section
+2.3):
+
+| Key | Meaning |
+| --- | --- |
+| `permission_mode` | `ask-first` (default) or `always-allow`. |
+| `pairing_token` | The shared secret a tailnet client must present. The listener will not start without one. |
+| `listen` | `on` or `off` (default `off`): start the tailnet listener. |
+| `listen_port` | The listener's port (default 8737). |
+| `file_root` | A folder the file tools may touch; repeat the line for up to 8. |
+| `browser_downloads_root`, `browser_exe`, `browser_profile.<name>`, `build.<name>` | The browser and build tool configuration (Phase 4). |
+
+Changes to the file apply when the server next starts.
 
 ## Running the app
 
@@ -277,7 +338,9 @@ on purpose; delete the file by hand.
 
 The Settings view edits `repo_dir`, `agent_command`,
 `agent_args`, `agent_mode`, and the voice wake word (Tab moves
-between fields, Enter saves). Its permission row routes to the
+between fields, Enter saves). Its **Server setup** section
+configures the server itself (pairing token, listener, file
+roots) in the same view; see Setting up the server above. Its permission row routes to the
 Chat permission cards; the mode itself is only ever written
 through the confirmed rail switch above. The **Sign in** button
 opens the official Muse login in your browser: sign-in happens
