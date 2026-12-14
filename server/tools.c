@@ -22,6 +22,7 @@
 #include "screen.h"
 #include "systools.h"
 #include "transfer.h"
+#include "input.h"
 
 const char TETHER_TOOLS_JSON[] =
     "["
@@ -292,6 +293,15 @@ int tether_tool_call(TetherConfig *cfg, const char *origin,
                                             text_out, summary,
                                             summary_len);
         if (trc != -1) return trc;
+    }
+    /* Phase 4 F-01: the input tools route to input.c, which
+     * carries their gate, journal, kill-switch, and yield
+     * behavior in the same shapes as transfer.c. */
+    {
+        int irc = tether_input_tool_call(cfg, origin, name, args,
+                                         text_out, summary,
+                                         summary_len);
+        if (irc != -1) return irc;
     }
     return -1;
 }

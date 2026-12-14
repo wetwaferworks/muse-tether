@@ -55,6 +55,18 @@ else
     fail "server-hands smoke test (see build/smoke-hands-latest.log)"
 fi
 
+echo "== tool-list fragments parse (Phase 4 coordinator regression) =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/test_tools_json \
+        tests/test_tools_json.c server/tools.c server/filetools.c \
+        server/screen.c server/systools.c server/transfer.c \
+        server/sha256.c server/input.c server/listener.c \
+        server/dispatch.c server/core.c server/json.c -lpthread \
+        && ./build/test_tools_json > build/test-tools-json-latest.log 2>&1; then
+    pass "tool-list fragments parse ($(grep -c '^PASS' build/test-tools-json-latest.log) fragment checks)"
+else
+    fail "tool-list fragments parse (see build/test-tools-json-latest.log)"
+fi
+
 if ./tests/smoke-listener.sh ./build/tether-server > build/smoke-listener-latest.log 2>&1; then
     pass "listener smoke test ($(grep -c '^PASS' build/smoke-listener-latest.log) checks)"
 else
@@ -74,7 +86,7 @@ fi
 echo "== transfer client + wire smoke (Phase 4 F-06.2) =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/transfer_harness \
         tests/transfer_harness.c server/listener.c server/dispatch.c \
-        server/transfer.c server/sha256.c server/core.c server/json.c -lpthread \
+        server/transfer.c server/sha256.c server/input.c server/core.c server/json.c -lpthread \
         && gcc -std=c17 -Wall -Wextra -O2 -o build/tether-put \
         client/tether-put.c server/json.c server/sha256.c \
         && gcc -std=c17 -Wall -Wextra -O2 -o build/fake_connect_proxy \

@@ -78,19 +78,19 @@
     "\"x\":{\"type\":\"number\",\"description\":\"Optional absolute screen X coordinate to move to first.\"}," \
     "\"y\":{\"type\":\"number\",\"description\":\"Optional absolute screen Y coordinate to move to first.\"}" \
     "},\"required\":[\"button\"]}}," \
-    "\"name\":\"mouse_scroll\"," \
+    "{\"name\":\"mouse_scroll\"," \
     "\"description\":\"Scroll the mouse wheel by delta notches (positive scrolls up, negative down) at the current pointer position, or at (x, y) when both coordinates are given. One discrete, gated action. Governed by the permission model (gate subject 'mouse_scroll'). Requires a Windows desktop session; on a machine without one it answers plainly that it is unavailable. Local hands win: local input since the last remote action makes the call yield without acting.\"," \
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{" \
     "\"delta\":{\"type\":\"number\",\"description\":\"Wheel notches: positive up, negative down, never zero.\"}," \
     "\"x\":{\"type\":\"number\",\"description\":\"Optional absolute screen X coordinate to move to first.\"}," \
     "\"y\":{\"type\":\"number\",\"description\":\"Optional absolute screen Y coordinate to move to first.\"}" \
     "},\"required\":[\"delta\"]}}," \
-    "\"name\":\"key_press\"," \
+    "{\"name\":\"key_press\"," \
     "\"description\":\"Press one chord of named keys, e.g. 'ctrl+shift+esc', 'alt+tab', 'enter', 'f5', or a single letter or digit key. The grammar is named keys joined by '+': free text cannot be spelled through this tool (that is type_text's job), so a key_press journal subject names the action and never a secret. Governed by the permission model (gate subject 'key_press <keys>'). Requires a Windows desktop session; on a machine without one it answers plainly that it is unavailable. Local hands win: local input since the last remote action makes the call yield without acting.\"," \
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{" \
     "\"keys\":{\"type\":\"string\",\"description\":\"One chord of named keys joined by '+', e.g. 'ctrl+shift+esc'.\"}" \
     "},\"required\":[\"keys\"]}}," \
-    "\"name\":\"type_text\"," \
+    "{\"name\":\"type_text\"," \
     "\"description\":\"Type text into the focused window, one discrete gated call (max 8192 bytes). The typed content is NEVER journaled and never echoed: the journal summary and result carry only the character count and, on Windows, the target window's class and title. Governed by the permission model (gate subject 'type_text (<n> chars)'). Requires a Windows desktop session; on a machine without one it answers plainly that it is unavailable. Local hands win: local input since the last remote action makes the call yield without acting.\"," \
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{" \
     "\"text\":{\"type\":\"string\",\"description\":\"The text to type into the focused window.\"}" \
