@@ -179,13 +179,20 @@ static void remove_file_if_empty(const char *path) {
 
 /* The known gated tool classes (docs/PHASE2.md section 2.4, plus
  * the Phase 4 hands classes: F-09 windows/processes and F-10
- * clipboard, from the server-hands crew's landed subjects). */
+ * clipboard, from the server-hands crew's landed subjects, plus
+ * the Phase 4 F-01 input classes: mouse_move, mouse_click,
+ * mouse_scroll, key_press, type_text, from the input crew's
+ * landed subjects in docs/integration-phase4-input.md).
+ * input_status is ungated and read-only, so it never appears in
+ * permission-requests.log and deliberately has no class here. */
 static const char *const k_tool_classes[] = {
     "list_dir", "read_file", "write_file",
     "run_build", "capture_screen", "shell_exec",
     "list_windows", "list_processes",
     "process_start", "process_focus", "process_stop",
     "clipboard_read", "clipboard_write",
+    "mouse_move", "mouse_click", "mouse_scroll",
+    "key_press", "type_text",
 };
 
 /* Derive an entry's tool class from its subject: the subject's
@@ -296,6 +303,30 @@ static int write_file_subject_parts(const char *subject,
     return 1;
 }
 
+/* Extract "<n>" from a trailing " (<n> chars)" in a subject (the
+ * type_text form, F-01: the subject carries the character count
+ * only, never any of the typed content). Returns 1 only when the
+ * tail has exactly that shape. */
+static int subject_char_count(const char *subject,
+                              char *chars, size_t chars_len) {
+    size_t len = strlen(subject);
+    const char tail[] = " chars)";
+    size_t tlen = sizeof tail - 1;
+    if (len <= tlen || strcmp(subject + len - tlen, tail) != 0) return 0;
+    const char *open = strrchr(subject, '(');
+    if (!open || open == subject) return 0;
+    const char *num = open + 1;
+    const char *end = subject + len - tlen;
+    if (end <= num) return 0;
+    for (const char *q = num; q < end; q++)
+        if (*q < '0' || *q > '9') return 0;
+    size_t bn = (size_t)(end - num);
+    if (bn >= chars_len) return 0;
+    memcpy(chars, num, bn);
+    chars[bn] = '\0';
+    return 1;
+}
+
 /* Extract "<n>" from a trailing " (<n> bytes)" in a subject (the
  * clipboard_write form, mirroring write_file's recorded shape).
  * Returns 1 only when the tail has exactly that shape. */
@@ -373,6 +404,44 @@ void perms_format_prompt(const MtPermEntry *entry, char *out, size_t out_len) {
         else
             PERMS_APPEND("Writing to this machine's clipboard was "
                          "requested.\n");
+    }
+    if (strcmp(tool_class, "mouse_move") == 0)
+        PERMS_APPEND("Moving this machine's mouse pointer was "
+                     "requested, by the '%s' connection. The "
+                     "subject is the tool name only; the target "
+                     "coordinates ride the server's journal "
+                     "summary, not this subject.\n", origin);
+    if (strcmp(tool_class, "mouse_click") == 0)
+        PERMS_APPEND("Clicking a mouse button on this machine was "
+                     "requested, by the '%s' connection. The "
+                     "subject is the tool name only; which button "
+                     "rides the server's journal summary, not "
+                     "this subject.\n", origin);
+    if (strcmp(tool_class, "mouse_scroll") == 0)
+        PERMS_APPEND("Scrolling this machine's mouse wheel was "
+                     "requested, by the '%s' connection. The "
+                     "subject is the tool name only; the scroll "
+                     "amount rides the server's journal summary, "
+                     "not this subject.\n", origin);
+    if (strcmp(tool_class, "key_press") == 0)
+        PERMS_APPEND("Pressing a key chord on this machine was "
+                     "requested; the subject names the chord "
+                     "(named keys only, for example ctrl+alt+tab), "
+                     "never typed text.\n");
+    if (strcmp(tool_class, "type_text") == 0) {
+        char chars[32];
+        if (subject_char_count(entry->command, chars, sizeof chars))
+            PERMS_APPEND("Typing text into the focused window on "
+                         "this machine was requested. Character "
+                         "count recorded in the subject: %s "
+                         "characters. The typed content itself is "
+                         "never recorded: not in this subject, not "
+                         "in the journal, not anywhere in this "
+                         "card.\n", chars);
+        else
+            PERMS_APPEND("Typing text into the focused window on "
+                         "this machine was requested. The typed "
+                         "content itself is never recorded.\n");
     }
     if (strcmp(tool_class, "write_file") == 0) {
         char path[PERMS_CMD_BUF];

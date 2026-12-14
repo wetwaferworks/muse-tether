@@ -295,6 +295,67 @@ static void test_parser_phase2(void) {
           "phase4 prompt: list_windows states what was requested");
 }
 
+/* ---------- Phase 4 F-01: input subjects ---------- */
+
+static void test_parser_input(void) {
+    MtPermEntry e;
+    char prompt[PERMS_PROMPT_BUF];
+    static const struct { const char *subject; const char *cls; } input[] = {
+        { "mouse_move", "mouse_move" },
+        { "mouse_click", "mouse_click" },
+        { "mouse_scroll", "mouse_scroll" },
+        { "key_press ctrl+alt+tab", "key_press" },
+        { "type_text (18 chars)", "type_text" },
+    };
+    for (size_t i = 0; i < sizeof input / sizeof input[0]; i++) {
+        char line[600];
+        snprintf(line, sizeof line,
+                 "2026-12-13T12:00:00Z\tPENDING\tstdio\t%s\n",
+                 input[i].subject);
+        CHECK(perms_parse_line(line, &e) == 1 &&
+              strcmp(e.tool_class, input[i].cls) == 0,
+              "f01: input subject derives its own class");
+        char want[64];
+        snprintf(want, sizeof want, "Tool: %s", input[i].cls);
+        perms_format_prompt(&e, prompt, sizeof prompt);
+        CHECK(strstr(prompt, want) != NULL,
+              "f01 prompt: input class named as the tool");
+    }
+    /* Near-miss prefixes still fall through to shell_exec. */
+    CHECK(perms_parse_line("2026-12-13T12:01:00Z\tPENDING\tstdio\tmouse_mover 1 2\n", &e) == 1 &&
+          strcmp(e.tool_class, "shell_exec") == 0,
+          "f01: mouse_mover is not mouse_move");
+    CHECK(perms_parse_line("2026-12-13T12:02:00Z\tPENDING\tstdio\ttype_textual (3 chars)\n", &e) == 1 &&
+          strcmp(e.tool_class, "shell_exec") == 0,
+          "f01: type_textual is not type_text");
+    CHECK(perms_parse_line("2026-12-13T12:03:00Z\tPENDING\tstdio\tkey_pressed enter\n", &e) == 1 &&
+          strcmp(e.tool_class, "shell_exec") == 0,
+          "f01: key_pressed is not key_press");
+    /* Prompt specifics. */
+    perms_parse_line("2026-12-13T12:04:00Z\tPENDING\ttailnet\ttype_text (18 chars)\n", &e);
+    perms_format_prompt(&e, prompt, sizeof prompt);
+    CHECK(strstr(prompt, "18 characters") != NULL,
+          "f01 prompt: type_text states the recorded character count");
+    CHECK(strstr(prompt, "never recorded") != NULL,
+          "f01 prompt: type_text states the content is never recorded");
+    perms_parse_line("2026-12-13T12:05:00Z\tPENDING\tstdio\tmouse_move\n", &e);
+    perms_format_prompt(&e, prompt, sizeof prompt);
+    CHECK(strstr(prompt, "mouse pointer") != NULL,
+          "f01 prompt: mouse_move states what would happen");
+    perms_parse_line("2026-12-13T12:06:00Z\tPENDING\tstdio\tkey_press ctrl+alt+tab\n", &e);
+    perms_format_prompt(&e, prompt, sizeof prompt);
+    CHECK(strstr(prompt, "key chord") != NULL &&
+          strstr(prompt, "ctrl+alt+tab") != NULL,
+          "f01 prompt: key_press states the chord action");
+    /* A type_text subject without the recorded count shape still
+     * renders its class line, with no invented count. */
+    perms_parse_line("2026-12-13T12:07:00Z\tPENDING\tstdio\ttype_text\n", &e);
+    perms_format_prompt(&e, prompt, sizeof prompt);
+    CHECK(strstr(prompt, "Typing text") != NULL &&
+          strstr(prompt, "Character count recorded") == NULL,
+          "f01 prompt: bare type_text invents no count");
+}
+
 /* ---------- Phase 2: listener-line parse ---------- */
 
 static void test_listener_line(void) {
@@ -645,6 +706,7 @@ int main(void) {
 
     test_parser();
     test_parser_phase2();
+    test_parser_input();
     test_listener_line();
     test_grantable();
     test_poll_and_deny();
