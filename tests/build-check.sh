@@ -218,6 +218,15 @@ else
     fail "permissions model native test (see build/test-perms-latest.log)"
 fi
 
+echo "== server setup model (in-app setup), native unit test =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/test_srvconf \
+        tests/test_srvconf.c app/srvconf.c server/core.c \
+        && ./build/test_srvconf > build/test-srvconf-latest.log 2>&1; then
+    pass "server setup model native test ($(tail -1 build/test-srvconf-latest.log))"
+else
+    fail "server setup model native test (see build/test-srvconf-latest.log)"
+fi
+
 echo "== settings and first-run, native unit test =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/test_settings \
         tests/test_settings.c app/settings.c app/config.c app/palette_file.c app/keys.c app/browser_panel.c app/remote.c server/core.c server/json.c \
