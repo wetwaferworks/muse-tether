@@ -227,6 +227,148 @@ fi
 exec 8>&-
 if [ -n "$SRV2_PID" ]; then kill "$SRV2_PID" 2>/dev/null; fi
 
+# =====================================================================
+# Finding 3: planted staging-sibling symlinks cannot redirect a
+# granted write outside the roots (write_file .tether-tmp,
+# transfer .tether-part). Driven in Python: the transfer_chunk
+# proof swaps the staging file for a link mid-session, between
+# transfer_begin and the chunk, exactly the reviewer's setup.
+# =====================================================================
+cat > "$WORK/drive3.py" <<'PYEOF'
+import base64, hashlib, json, os, subprocess, sys
+
+BIN = os.environ["REG_BIN"]
+WORK = os.environ["REG_WORK"]
+root = os.path.join(WORK, "root3")
+home = os.path.join(WORK, "home3")
+os.makedirs(root)
+os.makedirs(home)
+with open(os.path.join(home, "tether.conf"), "w") as f:
+    f.write("file_root=%s\n" % root)
+env = dict(os.environ, MUSE_TETHER_HOME=home,
+           MUSE_TETHER_PERMISSION_MODE="always-allow")
+proc = subprocess.Popen([BIN], stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, text=True, env=env)
+fails = []
+
+def check(label, cond):
+    print(("PASS: " if cond else "FAIL: ") + label)
+    if not cond:
+        fails.append(label)
+
+def send(obj):
+    proc.stdin.write(json.dumps(obj) + "\n")
+    proc.stdin.flush()
+    return json.loads(proc.stdout.readline())
+
+def call(i, name, args):
+    return send({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                 "params": {"name": name, "arguments": args}})
+
+def text_of(resp):
+    try:
+        return resp["result"]["content"][0]["text"]
+    except Exception:
+        return ""
+
+send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+
+# --- write_file: link planted at target.txt.tether-tmp -----------
+victim_a = os.path.join(WORK, "victim-a.txt")
+with open(victim_a, "w") as f:
+    f.write("VICTIM-A-ORIGINAL")
+target = os.path.join(root, "target.txt")
+os.symlink(victim_a, target + ".tether-tmp")
+r = call(2, "write_file", {"path": target, "content": "PWNED-BY-WRITE"})
+check("write_file through a planted staging link is an error",
+      r.get("result", {}).get("isError") is True)
+check("write_file refusal names the symbolic link",
+      "symbolic link" in text_of(r))
+with open(victim_a) as f:
+    check("write_file victim byte-identical",
+          f.read() == "VICTIM-A-ORIGINAL")
+check("write_file target was not created", not os.path.exists(target))
+
+# --- transfer_begin: link planted at dest.bin.tether-part --------
+victim_b = os.path.join(WORK, "victim-b.bin")
+with open(victim_b, "wb") as f:
+    f.write(b"VICTIM-B-ORIGINAL")
+dest = os.path.join(root, "dest.bin")
+os.symlink(victim_b, dest + ".tether-part")
+data = b"hello"
+sha = hashlib.sha256(data).hexdigest()
+r = call(3, "transfer_begin", {"path": dest, "size": len(data),
+                               "sha256": sha, "chunk_size": 1024})
+check("transfer_begin with a planted staging link is an error",
+      r.get("result", {}).get("isError") is True)
+check("transfer_begin refusal names the symbolic link",
+      "symbolic link" in text_of(r))
+with open(victim_b, "rb") as f:
+    check("transfer_begin victim byte-identical",
+          f.read() == b"VICTIM-B-ORIGINAL")
+check("transfer destination was not created",
+      not os.path.exists(dest))
+
+# --- transfer_chunk: link swapped in mid-transfer -----------------
+victim_c = os.path.join(WORK, "victim-c.bin")
+with open(victim_c, "wb") as f:
+    f.write(b"VICTIM-C-ORIGINAL")
+dest2 = os.path.join(root, "dest2.bin")
+r = call(4, "transfer_begin", {"path": dest2, "size": len(data),
+                               "sha256": sha, "chunk_size": 1024})
+check("clean transfer_begin succeeds", 
+      r.get("result", {}).get("isError") is False)
+part2 = dest2 + ".tether-part"
+os.remove(part2)
+os.symlink(victim_c, part2)
+r = call(5, "transfer_chunk",
+         {"path": dest2, "index": 0, "sha256": sha,
+          "data": base64.b64encode(data).decode()})
+check("transfer_chunk through a swapped-in staging link is an error",
+      r.get("result", {}).get("isError") is True)
+check("transfer_chunk refusal names the symbolic link",
+      "symbolic link" in text_of(r))
+with open(victim_c, "rb") as f:
+    check("transfer_chunk victim byte-identical",
+          f.read() == b"VICTIM-C-ORIGINAL")
+call(6, "transfer_abort", {"path": dest2})
+
+# --- positive control: staging still works unplanted --------------
+r = call(7, "write_file", {"path": os.path.join(root, "plain.txt"),
+                           "content": "plain staging works"})
+check("ordinary write_file still works",
+      r.get("result", {}).get("isError") is False)
+dest3 = os.path.join(root, "dest3.bin")
+call(8, "transfer_begin", {"path": dest3, "size": len(data),
+                           "sha256": sha, "chunk_size": 1024})
+call(9, "transfer_chunk",
+     {"path": dest3, "index": 0, "sha256": sha,
+      "data": base64.b64encode(data).decode()})
+r = call(10, "transfer_finish", {"path": dest3})
+check("ordinary transfer still finishes verified",
+      "verified: yes" in text_of(r))
+with open(dest3, "rb") as f:
+    check("transferred content landed whole", f.read() == data)
+
+proc.stdin.close()
+proc.wait(timeout=10)
+sys.exit(1 if fails else 0)
+PYEOF
+
+if REG_BIN="$BIN" REG_WORK="$WORK" python3 "$WORK/drive3.py"; then
+    pass "Finding 3 driver completed"
+else
+    fail "Finding 3 driver reported failures"
+fi
+
+# The refusals are journaled (the Finding 1 contract: fact lines
+# for the transfer/write families reach the journal).
+if [ -f "$WORK/home3/tether.journal" ]; then
+    JTEXT3="$(cat "$WORK/home3/tether.journal")"
+    check "staging-link refusals reach the journal" "$JTEXT3" \
+        'symbolic link'
+fi
+
 echo "---"
 if [ "$FAILURES" -eq 0 ]; then
     echo "SMOKE-REGRESSIONS: all checks passed"

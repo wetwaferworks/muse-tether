@@ -104,6 +104,23 @@ static long long chunk_len_at(const XferSlot *s, long long index) {
     return s->size - index * (long long)s->chunk_size;
 }
 
+/* Is the staging sibling a link? (lstat on POSIX, the reparse
+ * attribute on Windows.) The destination path is confined, but
+ * the .tether-part staging sibling is opened by name: a planted
+ * link there must never redirect a write outside the roots
+ * (code review 2026-12-13, Finding 3). Used to refuse resuming
+ * through a planted link and to word staging refusals. */
+static int staging_is_link(const char *path) {
+#ifdef _WIN32
+    DWORD attrs = GetFileAttributesA(path);
+    return attrs != INVALID_FILE_ATTRIBUTES &&
+           (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
+#endif
+}
+
 static long long file_size_of(const char *path) {
 #ifdef _WIN32
     WIN32_FILE_ATTRIBUTE_DATA fad;
@@ -137,10 +154,15 @@ static int hash_file(const char *path, char out_hex[65]) {
 }
 
 /* Write bytes at an absolute offset in the part file (created if
- * needed). Returns 1 on success. */
+ * needed). Returns 1 on success. The staging sibling is opened
+ * with symlink refusal (O_NOFOLLOW plus a regular-file check on
+ * POSIX, a reparse-point pre-check on Windows): a planted link
+ * fails the write instead of redirecting it outside the roots
+ * (code review 2026-12-13, Finding 3). */
 static int part_write(const char *part, long long offset,
                       const unsigned char *data, size_t len) {
 #ifdef _WIN32
+    if (staging_is_link(part)) return 0;
     HANDLE h = CreateFileA(part, GENERIC_WRITE, 0, NULL, OPEN_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return 0;
@@ -164,8 +186,14 @@ static int part_write(const char *part, long long offset,
     CloseHandle(h);
     return ok;
 #else
-    int fd = open(part, O_WRONLY | O_CREAT, 0600);
+    int fd = open(part, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK,
+                  0600);
     if (fd < 0) return 0;
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+        close(fd);
+        return 0;
+    }
     size_t off = 0;
     int ok = 1;
     while (off < len) {
@@ -181,15 +209,20 @@ static int part_write(const char *part, long long offset,
 
 static int part_create_empty(const char *part) {
 #ifdef _WIN32
+    if (staging_is_link(part)) return 0;
     HANDLE h = CreateFileA(part, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return 0;
     CloseHandle(h);
     return 1;
 #else
-    int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW |
+                       O_NONBLOCK, 0600);
     if (fd < 0) return 0;
-    return close(fd) == 0;
+    struct stat fst;
+    int ok = fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode);
+    if (close(fd) != 0) ok = 0;
+    return ok;
 #endif
 }
 
@@ -255,6 +288,10 @@ static XferSlot *slot_resume(TetherConfig *cfg, const char *canon,
     if (s) { slot_clear(s); s = NULL; }
     char part[TETHER_PATH_MAX + 32];
     part_path_for(canon, part, sizeof part);
+    /* Never resume through a planted link at the staging path:
+     * its size would be the victim's, and the transfer would be
+     * rebuilt on top of it (Finding 3). */
+    if (staging_is_link(part)) return NULL;
     long long on_disk = file_size_of(part);
     if (on_disk < 0) return NULL;
     s = slot_free();
@@ -347,10 +384,19 @@ static int tool_begin(TetherConfig *cfg, const char *origin,
             return 1;
         }
         if (!part_create_empty(s->part)) {
+            int link = staging_is_link(s->part);
             slot_clear(s);
-            sb_printf(out, "transfer_begin: could not create the partial "
-                           "file beside '%s' (the parent directory must "
-                           "exist and be inside a root).", canon);
+            if (link) {
+                sb_printf(out, "transfer_begin: the partial staging "
+                               "file beside '%s' is a symbolic link; "
+                               "refusing to follow it, since it could "
+                               "point outside the file roots. Remove "
+                               "the link and retry.", canon);
+            } else {
+                sb_printf(out, "transfer_begin: could not create the partial "
+                               "file beside '%s' (the parent directory must "
+                               "exist and be inside a root).", canon);
+            }
             return 1;
         }
     }
@@ -437,8 +483,16 @@ static int tool_chunk(TetherConfig *cfg, const char *origin,
     if (!part_write(s->part, index * (long long)s->chunk_size, raw,
                     (size_t)got)) {
         free(raw);
-        sb_printf(out, "transfer_chunk: could not write chunk %lld to the "
-                       "partial file.", index);
+        if (staging_is_link(s->part)) {
+            sb_printf(out, "transfer_chunk: the partial staging file "
+                           "for '%s' is a symbolic link; refusing to "
+                           "write chunk %lld through it, since it "
+                           "could point outside the file roots. The "
+                           "chunk was not written.", canon, index);
+        } else {
+            sb_printf(out, "transfer_chunk: could not write chunk %lld to the "
+                           "partial file.", index);
+        }
         return 1;
     }
     free(raw);

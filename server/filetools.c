@@ -18,6 +18,7 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -302,6 +303,20 @@ int tether_tool_write_file(TetherConfig *cfg, const char *origin,
     }
     (void)sep;
 #ifdef _WIN32
+    /* A planted reparse point (link) at the staging path must
+     * fail the write, never redirect it outside the roots: the
+     * target path is confined, but CREATE_ALWAYS would follow a
+     * link at the staging sibling (code review 2026-12-13,
+     * Finding 3). */
+    DWORD tmp_attrs = GetFileAttributesA(tmp);
+    if (tmp_attrs != INVALID_FILE_ATTRIBUTES &&
+        (tmp_attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        sb_printf(out, "write_file: the staging file beside '%s' is a "
+                       "link (reparse point); refusing to follow it, "
+                       "since it could point outside the file roots. "
+                       "Remove the link and retry.", canon);
+        return 1;
+    }
     HANDLE h = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) {
@@ -330,11 +345,35 @@ int tether_tool_write_file(TetherConfig *cfg, const char *origin,
         return 1;
     }
 #else
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    /* O_NOFOLLOW: a planted symlink at the staging path fails
+     * the write (ELOOP) instead of redirecting it outside the
+     * roots... confinement checks the target path, and this
+     * sibling open is part of the write path (code review
+     * 2026-12-13, Finding 3). O_NONBLOCK keeps a planted FIFO
+     * from hanging the open, and the fstat check then refuses
+     * anything that is not a regular file. */
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW |
+                       O_NONBLOCK, 0600);
     if (fd < 0) {
-        sb_printf(out, "write_file: could not create a temporary file "
-                       "beside '%s' (the parent directory must exist and "
-                       "be inside a root).", canon);
+        if (errno == ELOOP) {
+            sb_printf(out, "write_file: the staging file beside '%s' is "
+                           "a symbolic link; refusing to follow it, "
+                           "since it could point outside the file "
+                           "roots. Remove the link and retry.", canon);
+        } else {
+            sb_printf(out, "write_file: could not create a temporary file "
+                           "beside '%s' (the parent directory must exist and "
+                           "be inside a root).", canon);
+        }
+        return 1;
+    }
+    struct stat staging_st;
+    if (fstat(fd, &staging_st) != 0 || !S_ISREG(staging_st.st_mode)) {
+        close(fd);
+        unlink(tmp);
+        sb_printf(out, "write_file: the staging path beside '%s' is not "
+                       "a regular file; refusing to write through it.",
+                  canon);
         return 1;
     }
     size_t off = 0;
