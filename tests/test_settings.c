@@ -100,6 +100,15 @@ int main(void) {
     snprintf(s.agent_args, sizeof s.agent_args, "args here");
     snprintf(s.agent_mode, sizeof s.agent_mode, "oneshot");
     snprintf(s.voice_wake, sizeof s.voice_wake, "hey tether");
+    /* Phase 3: a zeroed struct's empty transport/port are invalid
+     * and a save must refuse them, so a well-formed struct sets
+     * the Remote fields (as mt_settings_load's defaults do). */
+    snprintf(s.agent_transport, sizeof s.agent_transport, "remote");
+    snprintf(s.remote_target, sizeof s.remote_target, "bench2");
+    snprintf(s.remote_host, sizeof s.remote_host, "100.64.1.2");
+    snprintf(s.remote_port, sizeof s.remote_port, "9001");
+    snprintf(s.remote_chatd_command, sizeof s.remote_chatd_command,
+             "/opt/chatd/tether-chatd");
     CHECK(mt_settings_save(&s) == 1);
     MtSettings back;
     memset(&back, 0, sizeof back);
@@ -109,6 +118,11 @@ int main(void) {
     CHECK(strcmp(back.agent_args, "args here") == 0);
     CHECK(strcmp(back.agent_mode, "oneshot") == 0);
     CHECK(strcmp(back.voice_wake, "hey tether") == 0);
+    CHECK(strcmp(back.agent_transport, "remote") == 0);
+    CHECK(strcmp(back.remote_target, "bench2") == 0);
+    CHECK(strcmp(back.remote_host, "100.64.1.2") == 0);
+    CHECK(strcmp(back.remote_port, "9001") == 0);
+    CHECK(strcmp(back.remote_chatd_command, "/opt/chatd/tether-chatd") == 0);
 
     /* --- permission mode read from the server's tether.conf --- */
     char data_dir[1024], conf_path[1200];
@@ -143,7 +157,10 @@ int main(void) {
     good.eagle_model_present = 1;
     MtCheckResult results[MT_CHECK_COUNT];
     int n = mt_first_run_run(&good, results, MT_CHECK_COUNT);
-    CHECK(n == MT_CHECK_COUNT);
+    /* Local mode (no agent_transport in the probes): only the
+     * five base checks are reported; the Phase 3 Remote checks
+     * are added only in remote mode (covered below). */
+    CHECK(n == 5);
     for (int i = 0; i < n; i++) CHECK((int)results[i].id == i);
     CHECK(mt_first_run_all_pass(results, n) == 1);
     CHECK(mt_first_run_blocking_pass(results, n) == 1);
@@ -252,6 +269,316 @@ int main(void) {
     float need = mt_settings_paint((MtDraw *)&stub_draw, &view,
                                    0.0f, 0.0f, 600.0f, 400.0f);
     CHECK(need > 0.0f);
+
+    /* ===== Phase 3 Remote section (settings-remote crew) ===== */
+    {
+        char vbuf[1024];
+
+        /* --- transport / port validation --- */
+        CHECK(mt_settings_transport_valid("local") == 1);
+        CHECK(mt_settings_transport_valid("remote") == 1);
+        CHECK(mt_settings_transport_valid("bogus") == 0);
+        CHECK(mt_settings_transport_valid("") == 0);
+        CHECK(mt_settings_transport_valid(NULL) == 0);
+        CHECK(mt_settings_remote_port_valid("8738") == 1);
+        CHECK(mt_settings_remote_port_valid("1") == 1);
+        CHECK(mt_settings_remote_port_valid("65535") == 1);
+        CHECK(mt_settings_remote_port_valid("0") == 0);
+        CHECK(mt_settings_remote_port_valid("65536") == 0);
+        CHECK(mt_settings_remote_port_valid("abc") == 0);
+        CHECK(mt_settings_remote_port_valid("87x8") == 0);
+        CHECK(mt_settings_remote_port_valid("") == 0);
+        CHECK(mt_settings_remote_port_valid(NULL) == 0);
+
+        /* --- typed accessors round-trip --- */
+        CHECK(mt_settings_set_agent_transport("remote") == 1);
+        CHECK(mt_settings_get_agent_transport(vbuf, sizeof vbuf) == 1);
+        CHECK(strcmp(vbuf, "remote") == 0);
+        CHECK(mt_settings_set_agent_transport("bogus") == 0);
+        CHECK(mt_settings_get_agent_transport(vbuf, sizeof vbuf) == 1);
+        CHECK(strcmp(vbuf, "remote") == 0); /* unchanged after refusal */
+        CHECK(mt_settings_set_remote_target("bench") == 1);
+        CHECK(mt_settings_get_remote_target(vbuf, sizeof vbuf) == 1);
+        CHECK(strcmp(vbuf, "bench") == 0);
+        CHECK(mt_settings_set_remote_host("100.64.9.9") == 1);
+        CHECK(mt_settings_get_remote_host(vbuf, sizeof vbuf) == 1);
+        CHECK(strcmp(vbuf, "100.64.9.9") == 0);
+        CHECK(mt_settings_set_remote_port("8738") == 1);
+        CHECK(mt_settings_get_remote_port(vbuf, sizeof vbuf) == 1);
+        CHECK(strcmp(vbuf, "8738") == 0);
+        CHECK(mt_settings_set_remote_port("70000") == 0);
+        CHECK(mt_settings_get_remote_port(vbuf, sizeof vbuf) == 1);
+        CHECK(strcmp(vbuf, "8738") == 0); /* unchanged after refusal */
+        CHECK(mt_settings_set_remote_chatd_command("/x/tether-chatd") == 1);
+        CHECK(mt_settings_get_remote_chatd_command(vbuf, sizeof vbuf) == 1);
+        CHECK(strcmp(vbuf, "/x/tether-chatd") == 0);
+
+        /* --- load defaults when keys are absent --- */
+        mt_config_set("agent_transport", "");
+        mt_config_set("remote_target", "");
+        mt_config_set("remote_port", "");
+        mt_config_set("remote_host", "");
+        mt_config_set("remote_chatd_command", "");
+        MtSettings dfl;
+        CHECK(mt_settings_load(&dfl) == 1);
+        CHECK(strcmp(dfl.agent_transport, "local") == 0);
+        CHECK(strcmp(dfl.remote_target, "bench") == 0);
+        CHECK(strcmp(dfl.remote_port, "8738") == 0);
+        CHECK(dfl.remote_host[0] == '\0');
+        CHECK(dfl.remote_chatd_command[0] == '\0');
+
+        /* --- save refusal: invalid transport or port writes
+         * NOTHING (not even the unrelated fields) --- */
+        MtSettings cur;
+        CHECK(mt_settings_load(&cur) == 1);
+        MtSettings bad = cur;
+        snprintf(bad.repo_dir, sizeof bad.repo_dir, "/tmp/sentinel-repo");
+        snprintf(bad.agent_transport, sizeof bad.agent_transport, "bogus");
+        CHECK(mt_settings_save(&bad) == 0);
+        CHECK(mt_settings_get_repo_dir(vbuf, sizeof vbuf) == 1);
+        CHECK(strcmp(vbuf, cur.repo_dir) == 0);
+        bad = cur;
+        snprintf(bad.repo_dir, sizeof bad.repo_dir, "/tmp/sentinel-repo");
+        snprintf(bad.remote_port, sizeof bad.remote_port, "99999");
+        CHECK(mt_settings_save(&bad) == 0);
+        CHECK(mt_settings_get_repo_dir(vbuf, sizeof vbuf) == 1);
+        CHECK(strcmp(vbuf, cur.repo_dir) == 0);
+
+        /* --- transport switch guard through the view --- */
+        MtSettingsView gv;
+        mt_settings_view_init(&gv);
+        CHECK(strcmp(gv.settings.agent_transport, "local") == 0);
+        snprintf(gv.settings.agent_transport,
+                 sizeof gv.settings.agent_transport, "remote");
+        gv.turn_running = 1;
+        CHECK(mt_settings_key(&gv, MT_SETTINGS_KEY_ENTER)
+              == MT_SETTINGS_CLICK_SAVE_FAILED);
+        CHECK(strcmp(gv.status,
+                     "Stop the running turn before switching transports")
+              == 0);
+        CHECK(mt_settings_get_agent_transport(vbuf, sizeof vbuf) == 0 ||
+              strcmp(vbuf, "remote") != 0); /* nothing was written */
+        gv.turn_running = 0;
+        CHECK(mt_settings_key(&gv, MT_SETTINGS_KEY_ENTER)
+              == MT_SETTINGS_CLICK_SAVED);
+        CHECK(mt_settings_get_agent_transport(vbuf, sizeof vbuf) == 1);
+        CHECK(strcmp(vbuf, "remote") == 0);
+        /* Same-transport save while a turn runs is not guarded. */
+        gv.turn_running = 1;
+        CHECK(mt_settings_key(&gv, MT_SETTINGS_KEY_ENTER)
+              == MT_SETTINGS_CLICK_SAVED);
+        gv.turn_running = 0;
+        /* Restore local for the sections below. */
+        CHECK(mt_settings_set_agent_transport("local") == 1);
+
+        /* --- token presence against the temp data dir --- */
+        char dd[1024], tok_path[1200], conf_file[1200];
+        tether_data_dir(dd, sizeof dd);
+        snprintf(tok_path, sizeof tok_path, "%s/chat-token.txt", dd);
+        snprintf(conf_file, sizeof conf_file, "%s/tether-app.conf", dd);
+        remove(tok_path);
+        CHECK(mt_settings_chat_token_set() == 0);
+        CHECK(mt_settings_chat_token_set_in(dd) == 0);
+        CHECK(mt_settings_chat_token_set_in("/tmp/definitely-not-here-xyz") == 0);
+        FILE *tf = fopen(tok_path, "w");
+        CHECK(tf != NULL);
+        if (tf) { fputs("  \n\t \n", tf); fclose(tf); }
+        CHECK(mt_settings_chat_token_set() == 0); /* whitespace only */
+        tf = fopen(tok_path, "w");
+        CHECK(tf != NULL);
+        if (tf) { fputs("abc\n", tf); fclose(tf); }
+        CHECK(mt_settings_chat_token_set() == 1);
+        remove(tok_path);
+        CHECK(mt_settings_chat_token_set() == 0);
+
+        /* --- mint: 32 hex chars, file written, presence set,
+         * and the value never lands in tether-app.conf --- */
+        char hex[64];
+        CHECK(mt_settings_mint_chat_token(hex, sizeof hex) == 1);
+        CHECK(strlen(hex) == 32);
+        int all_hex = 1;
+        for (int i = 0; i < 32; i++)
+            if (!((hex[i] >= '0' && hex[i] <= '9') ||
+                  (hex[i] >= 'a' && hex[i] <= 'f')))
+                all_hex = 0;
+        CHECK(all_hex == 1);
+        CHECK(mt_settings_chat_token_set() == 1);
+        {
+            char filebuf[4096];
+            FILE *cf = fopen(conf_file, "rb");
+            CHECK(cf != NULL);
+            size_t cn = cf ? fread(filebuf, 1, sizeof filebuf - 1, cf) : 0;
+            if (cf) fclose(cf);
+            filebuf[cn] = '\0';
+            CHECK(strstr(filebuf, hex) == NULL);
+            FILE *kf = fopen(tok_path, "rb");
+            CHECK(kf != NULL);
+            size_t kn = kf ? fread(filebuf, 1, sizeof filebuf - 1, kf) : 0;
+            if (kf) fclose(kf);
+            filebuf[kn] = '\0';
+            CHECK(strstr(filebuf, hex) != NULL);
+        }
+
+        /* --- replace: trims, writes, refuses junk --- */
+        CHECK(mt_settings_replace_chat_token("  bench-token-123 \n") == 1);
+        {
+            char filebuf[256];
+            FILE *kf = fopen(tok_path, "rb");
+            CHECK(kf != NULL);
+            size_t kn = kf ? fread(filebuf, 1, sizeof filebuf - 1, kf) : 0;
+            if (kf) fclose(kf);
+            filebuf[kn] = '\0';
+            CHECK(strcmp(filebuf, "bench-token-123\n") == 0);
+        }
+        CHECK(mt_settings_replace_chat_token("") == 0);
+        CHECK(mt_settings_replace_chat_token("   \n") == 0);
+        CHECK(mt_settings_replace_chat_token("has space inside") == 0);
+        CHECK(mt_settings_chat_token_set() == 1); /* old value kept */
+
+        /* --- view token buttons: Generate shows once, save
+         * clears it; Replace clears the field immediately --- */
+        MtSettingsView tv;
+        mt_settings_view_init(&tv);
+        struct MtDraw stub2;
+        float ph = mt_settings_paint((MtDraw *)&stub2, &tv, 0.0f, 0.0f,
+                                     600.0f, 400.0f);
+        CHECK(ph > 0.0f);
+        CHECK(tv.tokgen_w > 0.0f && tv.tokrep_w > 0.0f);
+        CHECK(tv.remote_status[0] != '\0');
+        CHECK(mt_settings_click(&tv, tv.tokgen_x + 4.0f,
+                                tv.tokgen_y + 4.0f)
+              == MT_SETTINGS_CLICK_TOKEN_GENERATED);
+        CHECK(tv.show_token_once == 1);
+        CHECK(strlen(tv.token_once) == 32);
+        CHECK(mt_settings_key(&tv, MT_SETTINGS_KEY_ENTER)
+              == MT_SETTINGS_CLICK_SAVED);
+        CHECK(tv.show_token_once == 0);
+        CHECK(tv.token_once[0] == '\0');
+        snprintf(tv.token_replace, sizeof tv.token_replace,
+                 "pasted-token-9");
+        mt_settings_paint((MtDraw *)&stub2, &tv, 0.0f, 0.0f,
+                          600.0f, 400.0f);
+        CHECK(mt_settings_click(&tv, tv.tokrep_x + 4.0f,
+                                tv.tokrep_y + 4.0f)
+              == MT_SETTINGS_CLICK_TOKEN_REPLACED);
+        CHECK(tv.token_replace[0] == '\0'); /* cleared immediately */
+        CHECK(mt_settings_chat_token_set() == 1);
+        /* Transport field toggles on click. */
+        mt_settings_paint((MtDraw *)&stub2, &tv, 0.0f, 0.0f,
+                          600.0f, 400.0f);
+        const char *before_t = tv.settings.agent_transport;
+        char was_remote = strcmp(before_t, "remote") == 0;
+        CHECK(mt_settings_click(&tv,
+                                tv.field_x[MT_FIELD_TRANSPORT] + 4.0f,
+                                tv.field_y[MT_FIELD_TRANSPORT] + 4.0f)
+              == MT_SETTINGS_CLICK_FIELD);
+        CHECK(strcmp(tv.settings.agent_transport,
+                     was_remote ? "local" : "remote") == 0);
+        remove(tok_path);
+
+        /* --- first-run Remote checks: remote mode only --- */
+        MtFirstRunProbes rp;
+        memset(&rp, 0, sizeof rp);
+        rp.server_exe_present = 1;
+        rp.agent_command = "claude";
+        rp.repo_dir = "/tmp/some-repo";
+        rp.repo_dir_exists = 1;
+        rp.repo_is_git = 1;
+        rp.tailscale_present = 1;
+        rp.eagle_dll_present = 1;
+        rp.eagle_model_present = 1;
+        rp.agent_transport = "remote";
+        rp.chat_token_set = 1;
+        rp.chatd_exe_present = 1;
+        rp.remote_host = "100.64.1.2";
+        MtCheckResult rr[MT_CHECK_COUNT];
+        int rn = mt_first_run_run(&rp, rr, MT_CHECK_COUNT);
+        CHECK(rn == MT_CHECK_COUNT);
+        for (int i = 0; i < rn; i++) CHECK((int)rr[i].id == i);
+        CHECK(rr[MT_CHECK_REMOTE_TOKEN].ok == 1);
+        CHECK(rr[MT_CHECK_REMOTE_CHATD].ok == 1);
+        CHECK(rr[MT_CHECK_REMOTE_HOST].ok == 1);
+        CHECK(rr[MT_CHECK_REMOTE_TOKEN].blocking == 0);
+        CHECK(rr[MT_CHECK_REMOTE_CHATD].blocking == 0);
+        CHECK(rr[MT_CHECK_REMOTE_HOST].blocking == 0);
+        CHECK(mt_first_run_all_pass(rr, rn) == 1);
+
+        /* Remote checks failing: reported, never blocking. */
+        rp.chat_token_set = 0;
+        rp.chatd_exe_present = 0;
+        rp.remote_host = "192.168.1.10";
+        rn = mt_first_run_run(&rp, rr, MT_CHECK_COUNT);
+        CHECK(rn == MT_CHECK_COUNT);
+        CHECK(rr[MT_CHECK_REMOTE_TOKEN].ok == 0);
+        CHECK(rr[MT_CHECK_REMOTE_TOKEN].remedy[0] != '\0');
+        CHECK(strstr(rr[MT_CHECK_REMOTE_TOKEN].remedy,
+                     "Remote section of Settings") != NULL);
+        CHECK(rr[MT_CHECK_REMOTE_CHATD].ok == 0);
+        CHECK(strstr(rr[MT_CHECK_REMOTE_CHATD].remedy,
+                     "tether-chatd.exe") != NULL);
+        CHECK(rr[MT_CHECK_REMOTE_HOST].ok == 0);
+        CHECK(strstr(rr[MT_CHECK_REMOTE_HOST].name,
+                     "format check only") != NULL);
+        CHECK(strstr(rr[MT_CHECK_REMOTE_HOST].detail,
+                     "format check only") != NULL);
+        CHECK(strstr(rr[MT_CHECK_REMOTE_HOST].remedy,
+                     "Tailscale") != NULL);
+        CHECK(mt_first_run_blocking_pass(rr, rn) == 1);
+        CHECK(mt_first_run_all_pass(rr, rn) == 0);
+
+        /* Host format edges: 100.64.0.0/10 boundaries, a LAN
+         * address, a name, and malformed values. */
+        static const struct { const char *host; int ok; } hosts[] = {
+            { "100.64.0.0", 1 }, { "100.64.1.2", 1 },
+            { "100.127.255.255", 1 }, { "100.100.100.100", 1 },
+            { "100.63.255.255", 0 }, { "100.128.0.0", 0 },
+            { "192.168.1.10", 0 }, { "10.0.0.5", 0 },
+            { "bench", 0 }, { "", 0 }, { "100.64.1", 0 },
+            { "100.64.1.256", 0 }, { "100.64.1.2.3", 0 },
+            { "100.64.1.x", 0 }, { "100.64.01.2", 1 },
+        };
+        for (size_t i = 0; i < sizeof hosts / sizeof hosts[0]; i++) {
+            MtFirstRunProbes hp = rp;
+            hp.remote_host = hosts[i].host;
+            MtCheckResult one_r;
+            mt_check_remote_host(&hp, &one_r);
+            CHECK(one_r.ok == hosts[i].ok);
+        }
+        {
+            MtCheckResult one_r;
+            mt_check_remote_host(NULL, &one_r);
+            CHECK(one_r.ok == 0);
+        }
+
+        /* Probe filler: transport/host point at the settings,
+         * chatd honors remote_chatd_command, token presence is
+         * computed from the data dir. */
+        MtSettings ps;
+        CHECK(mt_settings_load(&ps) == 1);
+        snprintf(ps.agent_transport, sizeof ps.agent_transport, "remote");
+        snprintf(ps.remote_host, sizeof ps.remote_host, "100.64.1.2");
+        snprintf(ps.remote_chatd_command,
+                 sizeof ps.remote_chatd_command, "%s", dd);
+        char rb[1024], ab[512];
+        MtFirstRunProbes fp;
+        mt_first_run_probe(&fp, dd, &ps, NULL, rb, sizeof rb,
+                           ab, sizeof ab);
+        CHECK(fp.agent_transport != NULL);
+        CHECK(fp.agent_transport &&
+              strcmp(fp.agent_transport, "remote") == 0);
+        CHECK(fp.remote_host && strcmp(fp.remote_host, "100.64.1.2") == 0);
+        CHECK(fp.chatd_exe_present == 1); /* dd exists as a path */
+        CHECK(fp.chat_token_set == 0);    /* token removed above */
+
+        /* The live status line's text source is remote.c's
+         * remote_status_text (its platform-neutral core, linked
+         * into this test by the Phase 3 line in
+         * docs/integration-settings-remote.md); the status texts
+         * themselves, including the tools-leg sub-state in the
+         * TOOLS_DOWN text, are covered by tests/test_remote.c.
+         * The native paint above already proved the line renders
+         * (tv.remote_status was non-empty). */
+    }
 
     printf("test_settings: %d checks, %d failures\n",
            g_checks, g_failures);

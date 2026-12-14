@@ -28,6 +28,8 @@
 
 #include "draw.h"
 #include "keys.h"
+#include "remote.h" /* RemoteStatusInfo, remote_status_text, and
+                     * (Win32 only) remote_get_status_info */
 
 /* ---------- settings model ---------- */
 
@@ -48,6 +50,16 @@ typedef struct {
      * persisted through the same config keys palette_file.h uses. */
     char appearance[MT_SETTINGS_MODE_MAX]; /* dark | light | system */
     char palette_file[MT_SETTINGS_PATH_MAX];
+    /* Phase 3 Remote section (docs/CHAT-SPAN.md sections 4.2 and
+     * 4.5; docs/integration-remote.md, settings hooks). The chat
+     * pairing token is NOT a field here and never a config key:
+     * it lives only in <data dir>/chat-token.txt (see the token
+     * surface below). */
+    char agent_transport[16];      /* "local" | "remote" */
+    char remote_target[128];       /* endpoint_id expected */
+    char remote_host[64];          /* this machine's tailnet IPv4 */
+    char remote_port[8];           /* text; validated 1..65535 */
+    char remote_chatd_command[MT_SETTINGS_PATH_MAX];
     /* Display only: read from the server's tether.conf. Empty when
      * the file or key is absent; permission_mode_known is then 0 and
      * the server's documented default (ask-first) applies. */
@@ -58,12 +70,17 @@ typedef struct {
 /* Load every field through app/config.h (and tether.conf for the
  * permission mode). Missing keys load as empty strings, except
  * agent_mode and voice_wake, which load their section 4/6 defaults
- * ("oneshot", "tether"). Always returns 1. */
+ * ("oneshot", "tether"), and the Remote fields, which load their
+ * section 4.2 defaults (agent_transport "local", remote_target
+ * "bench", remote_port "8738"; remote_host and
+ * remote_chatd_command default empty). Always returns 1. */
 int mt_settings_load(MtSettings *out);
 
-/* Save the five editable fields through app/config.h. An invalid
- * agent_mode is refused (nothing is written). Returns 1 when every
- * write succeeded. Saving never touches tether.conf. */
+/* Save the editable fields through app/config.h. An invalid
+ * agent_mode, agent_transport, or remote_port is refused (nothing
+ * is written, mirroring the agent_mode rule). Returns 1 when
+ * every write succeeded. Saving never touches tether.conf, and
+ * never writes the chat pairing token anywhere. */
 int mt_settings_save(const MtSettings *settings);
 
 /* Typed accessors over app/config.h. Getters return 1 when the key
@@ -83,6 +100,57 @@ int mt_settings_set_voice_wake(const char *value);
 /* 1 when value is a valid agent_mode ("oneshot" or "session"). */
 int mt_settings_agent_mode_valid(const char *value);
 
+/* Phase 3 Remote accessors, in the same style. The transport and
+ * port setters validate like mt_settings_set_agent_mode: an
+ * invalid value is refused (0, nothing written). */
+int mt_settings_get_agent_transport(char *out, size_t out_len);
+int mt_settings_set_agent_transport(const char *value);
+int mt_settings_get_remote_target(char *out, size_t out_len);
+int mt_settings_set_remote_target(const char *value);
+int mt_settings_get_remote_host(char *out, size_t out_len);
+int mt_settings_set_remote_host(const char *value);
+int mt_settings_get_remote_port(char *out, size_t out_len);
+int mt_settings_set_remote_port(const char *value);
+int mt_settings_get_remote_chatd_command(char *out, size_t out_len);
+int mt_settings_set_remote_chatd_command(const char *value);
+
+/* 1 when value is a valid agent_transport ("local" or "remote"). */
+int mt_settings_transport_valid(const char *value);
+/* 1 when value is a valid remote_port: digits only, 1..65535. */
+int mt_settings_remote_port_valid(const char *value);
+
+/* ---------- chat pairing token (presence and write paths) ------
+ * The token lives only in <data dir>/chat-token.txt. Presence is
+ * the only read: the file exists and holds at least one
+ * non-whitespace byte (the same computation remote.c makes). The
+ * value is never read into a settings buffer; it crosses this
+ * module only in the two write paths below and in the view's
+ * show-once buffer after a Generate. It is never written to
+ * tether-app.conf, app.journal, or any log. */
+
+/* Presence at an explicit data dir (the testable core) or at the
+ * data dir resolved through tether_data_dir (server/core.h). */
+int mt_settings_chat_token_set_in(const char *data_dir);
+int mt_settings_chat_token_set(void);
+
+/* Generate path: mint 128 bits from the OS CSPRNG through the
+ * platform seam (BCryptGenRandom on Windows, /dev/urandom on the
+ * bench), hex-encode (32 chars), and write the result as the
+ * single line of chat-token.txt (0600 where the OS offers it).
+ * On success the hex is also copied to out_hex (needs 33 bytes)
+ * so the view can show it once; returns 1. On any failure nothing
+ * is written and 0 is returned. */
+int mt_settings_mint_chat_token(char *out_hex, size_t out_len);
+
+/* Replace path: write the given value (surrounding whitespace
+ * trimmed; empty, over-long, or whitespace/control-bearing
+ * values refused) as the single line of chat-token.txt, the
+ * same way as the Generate path. Returns 1 on success. */
+int mt_settings_replace_chat_token(const char *value);
+
+/* The instruction text shown with the show-once token box. */
+extern const char MT_TOKEN_ONCE_TEXT[];
+
 /* Read permission_mode from a tether.conf at an explicit path
  * (the testable core) or from the server's data directory.
  * Returns 1 and fills out ("ask-first" / "always-allow") when the
@@ -100,6 +168,14 @@ typedef enum {
     MT_CHECK_REPO_DIR,
     MT_CHECK_TAILSCALE,
     MT_CHECK_EAGLE_EAR,
+    /* Phase 3 Remote checks (section 4.5): appended, and added
+     * to mt_first_run_run's results ONLY when the probes say
+     * agent_transport is "remote". All three are reported and
+     * never blocking, so local mode is never held back by them
+     * (in local mode they are not in the results at all). */
+    MT_CHECK_REMOTE_TOKEN,
+    MT_CHECK_REMOTE_CHATD,
+    MT_CHECK_REMOTE_HOST,
     MT_CHECK_COUNT
 } MtCheckId;
 
@@ -114,6 +190,17 @@ typedef struct {
     int tailscale_present;     /* CLI answers OR service running */
     int eagle_dll_present;     /* Eagle Ear DLL found */
     int eagle_model_present;   /* Eagle Ear model found */
+    /* Phase 3 Remote probes (section 4.5). agent_transport gates
+     * the three remote checks: they are added to the results
+     * only when it is "remote". remote_host points at the
+     * settings value (the format check reads the string, never
+     * the network). */
+    const char *agent_transport; /* may be NULL (= local) */
+    int chat_token_set;          /* chat-token.txt presence */
+    int chatd_exe_present;       /* tether-chatd.exe beside the app,
+                                    or at remote_chatd_command when
+                                    that setting is non-empty */
+    const char *remote_host;     /* may be NULL */
 } MtFirstRunProbes;
 
 typedef struct {
@@ -132,8 +219,17 @@ void mt_check_agent_configured(const MtFirstRunProbes *p, MtCheckResult *out);
 void mt_check_repo_dir(const MtFirstRunProbes *p, MtCheckResult *out);
 void mt_check_tailscale(const MtFirstRunProbes *p, MtCheckResult *out);
 void mt_check_eagle_ear(const MtFirstRunProbes *p, MtCheckResult *out);
+/* The Phase 3 Remote checks. mt_check_remote_host is a FORMAT
+ * check only (the value parses as an IPv4 address inside
+ * 100.64.0.0/10); its name and detail say so plainly, and it
+ * makes no reachability claim. */
+void mt_check_remote_token(const MtFirstRunProbes *p, MtCheckResult *out);
+void mt_check_remote_chatd(const MtFirstRunProbes *p, MtCheckResult *out);
+void mt_check_remote_host(const MtFirstRunProbes *p, MtCheckResult *out);
 
-/* Run all checks in id order. Returns the count written (<= max). */
+/* Run the checks in id order: the five base checks always, then
+ * the three Remote checks when the probes' agent_transport is
+ * "remote". Returns the count written (<= max). */
 int mt_first_run_run(const MtFirstRunProbes *p, MtCheckResult *out, int max);
 
 /* 1 when every blocking check passes (the Chat checklist may hide);
@@ -146,7 +242,12 @@ int mt_first_run_all_pass(const MtCheckResult *results, int count);
  * stdio/stat parts) plus the platform seam for Tailscale and the
  * Eagle Ear locations. app_dir is the directory beside which
  * tether-server.exe and the Eagle Ear DLL are expected; pass ""
- * for the current directory. eagle_model_dir may be NULL. */
+ * for the current directory. eagle_model_dir may be NULL. The
+ * Remote probes are filled from the settings struct (its
+ * agent_transport and remote_host strings are pointed at, not
+ * copied: the snapshot is used while the caller's settings live,
+ * exactly as repo_dir/agent_command point at the caller's
+ * buffers) and from the chat-token presence computation. */
 void mt_first_run_probe(MtFirstRunProbes *p, const char *app_dir,
                         const MtSettings *settings,
                         const char *eagle_model_dir,
@@ -220,6 +321,20 @@ typedef enum {
     MT_FIELD_AGENT_ARGS,
     MT_FIELD_AGENT_MODE,
     MT_FIELD_VOICE_WAKE,
+    /* Phase 3 Remote section, after MT_FIELD_VOICE_WAKE per
+     * docs/integration-remote.md. MT_FIELD_TRANSPORT is a
+     * two-state toggle (clicking it switches local/remote; it
+     * is also typeable, and Save validates it through the
+     * model). MT_FIELD_REMOTE_TOKEN_REPLACE edits the view's
+     * paste buffer only: it is not a settings field, is never
+     * saved to tether-app.conf, and is cleared the moment a
+     * Replace writes it to chat-token.txt. */
+    MT_FIELD_TRANSPORT,
+    MT_FIELD_REMOTE_TARGET,
+    MT_FIELD_REMOTE_HOST,
+    MT_FIELD_REMOTE_PORT,
+    MT_FIELD_REMOTE_CHATD_COMMAND,
+    MT_FIELD_REMOTE_TOKEN_REPLACE,
     MT_FIELD_PALETTE_FILE,
     MT_FIELD_COUNT
 } MtSettingsField;
@@ -236,8 +351,17 @@ typedef enum {
                                        surface; F never writes it */
     MT_SETTINGS_CLICK_APPEARANCE,   /* appearance or palette changed:
                                        the window re-applies its palette */
-    MT_SETTINGS_CLICK_KEYS          /* bindings changed or capture
+    MT_SETTINGS_CLICK_KEYS,         /* bindings changed or capture
                                        state changed; already saved */
+    MT_SETTINGS_CLICK_TOKEN_GENERATED, /* a new chat pairing token was
+                                       minted and written to
+                                       chat-token.txt; the window
+                                       restarts the remote transport
+                                       (remote_shutdown + remote_connect)
+                                       when it is active */
+    MT_SETTINGS_CLICK_TOKEN_REPLACED   /* the pasted chat pairing token
+                                       was written to chat-token.txt;
+                                       same restart signal as above */
 } MtSettingsClick;
 
 typedef enum {
@@ -274,7 +398,31 @@ typedef struct {
     float keyrow_w, keyrow_h;
     float keyreset_x, keyreset_y, keyreset_w, keyreset_h;
     int hover_palreload, hover_keyreset, hover_appr;
+    /* Phase 3 Remote section. turn_running is the transport
+     * switch guard's plumbing (docs/integration-settings-remote.md):
+     * main.c sets it from its g_agent_running before paint/save;
+     * when it is 1 and a save would change agent_transport from
+     * the stored value, the save writes nothing and the status
+     * line reports "Stop the running turn before switching
+     * transports". */
+    int turn_running;
+    char token_replace[256]; /* paste buffer for Replace; never saved */
+    char token_once[64];     /* the generated token, shown once */
+    int show_token_once;     /* cleared on any save and by
+                                mt_settings_clear_token_once, which
+                                main.c calls on any view switch */
+    char remote_status[512]; /* the live status line, refreshed on
+                                every paint from remote.c's status */
+    float tokgen_x, tokgen_y, tokgen_w, tokgen_h; /* Generate button */
+    float tokrep_x, tokrep_y, tokrep_w, tokrep_h; /* Replace button */
+    int hover_tokgen, hover_tokrep;
 } MtSettingsView;
+
+/* Clear the show-once token (buffer zeroed, flag dropped).
+ * Called by the view itself on every save; main.c calls it on
+ * any view switch, so the minted value never outlives the
+ * Settings visit that generated it. */
+void mt_settings_clear_token_once(MtSettingsView *view);
 
 void mt_settings_view_init(MtSettingsView *view); /* loads settings */
 /* Replace the checklist shown in the view (from mt_first_run_run). */
