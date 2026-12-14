@@ -324,17 +324,28 @@ server collapses it to one line and caps it at 511 characters, so
 it may not be the exact original, and the card says so. Three
 buttons:
 
-- **Allow once** writes a temporary grant, re-issues the command,
-  and removes the grant the moment the call's result arrives (a
-  leftover is swept at the next app start).
+- **Allow once**, for a shell command the app itself sent,
+  writes a temporary grant, re-issues the command, and removes
+  the grant the moment the call's result arrives (a leftover
+  is swept at the next app start). For any other call, above
+  all one that arrived over the tailnet, the app cannot
+  re-issue it: the button writes the temporary grant and the
+  card (and a Tether message) say so plainly. Nothing is
+  re-run; the grant covers the caller's next try of the same
+  call, and that try will be allowed. The one-time grant is
+  cleared when the app restarts, so a retry after a restart
+  asks again with a new card. Nothing anywhere re-runs a
+  refused call on its own: a grant only ever takes effect on
+  the next try.
 - **Allow forever** writes the grant to `grants.txt`
   permanently, in the act of clicking, for the command exactly
   as the card shows it. For a shell command the app itself
   sent, the call is then re-issued at once under the new
   grant, like Allow once (or the card says why it was not, and
   that running it again is covered); for the other tool
-  classes and tailnet calls the caller retries under the
-  grant. A wider pattern (end it with `*` for a prefix) is
+  classes and tailnet calls nothing is re-run, and the card
+  (and a Tether message) say the caller's next try of the
+  same call will be allowed under the grant. A wider pattern (end it with `*` for a prefix) is
   still possible: edit the pattern line in `grants.txt` and
   the gate reads it the same way.
 - **Deny** writes nothing.
