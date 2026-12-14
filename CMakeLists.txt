@@ -11,6 +11,7 @@ add_executable(tether-server
     server/tools.c
     server/filetools.c
     server/screen.c
+    server/systools.c
     server/json.c
     server/dispatch.c
     server/listener.c)
