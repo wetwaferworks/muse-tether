@@ -272,6 +272,115 @@ void remote_core_destroy(RemoteCore *core) {
     core->accum_len = core->accum_cap = 0;
 }
 
+void remote_core_set_image_inbox(RemoteCore *core, const char *dir) {
+    copy_str(core->image_inbox, sizeof core->image_inbox,
+             dir ? dir : "");
+}
+
+/* ---------- tool-result image saving (section 3.6) ----------
+ * Coordinator addition at integration: the App crew's core
+ * announced a tool result's image and discarded the bytes
+ * (its note, deviation 5). The core now decodes the base64
+ * data and writes it to a temp file in the image inbox; the
+ * sink's image callback hands the window a RemoteImage so it
+ * can move the file beside the session. A failed save is
+ * reported as an activity line, never silently dropped. */
+
+static void sink_activity(const RemoteSink *sink, unsigned gen,
+                          const char *text); /* defined below */
+
+static int b64_val(int c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static unsigned char *b64_decode(const char *in, size_t *out_len) {
+    size_t n = strlen(in);
+    unsigned char *out =
+        (unsigned char *)malloc((n / 4 + 1) * 3 + 1);
+    if (!out) return NULL;
+    size_t o = 0;
+    unsigned acc = 0;
+    int acc_bits = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (in[i] == '=') break;
+        int v = b64_val((unsigned char)in[i]);
+        if (v < 0) continue; /* whitespace and stray characters */
+        acc = (acc << 6) | (unsigned)v;
+        acc_bits += 6;
+        if (acc_bits >= 8) {
+            acc_bits -= 8;
+            out[o++] = (unsigned char)((acc >> acc_bits) & 0xff);
+        }
+    }
+    *out_len = o;
+    return out;
+}
+
+static void sanitize_image_name(char *name) {
+    for (char *p = name; *p; p++) {
+        char c = *p;
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+                 c == '_';
+        if (!ok) *p = '_';
+    }
+    if (name[0] == '\0' || strcmp(name, ".") == 0 ||
+        strcmp(name, "..") == 0)
+        copy_str(name, 128, "image.bin");
+}
+
+static void core_save_tool_image(RemoteCore *core,
+                                 const RemoteSink *sink, unsigned gen,
+                                 const Json *image) {
+    const char *name = json_get_string(image, "name", "image");
+    const char *data = json_get_string(image, "data", NULL);
+    if (!data || !*data || !core->image_inbox[0] || !sink ||
+        !sink->image)
+        return;
+    size_t len = 0;
+    unsigned char *bytes = b64_decode(data, &len);
+    if (!bytes) return;
+    char safe[128];
+    copy_str(safe, sizeof safe, name);
+    sanitize_image_name(safe);
+    char path[1024];
+    snprintf(path, sizeof path, "%s/mt-remote-%s-%s",
+             core->image_inbox,
+             core->turn_id[0] ? core->turn_id : "turn", safe);
+    FILE *f = fopen(path, "wb");
+    int saved = 0;
+    if (f) {
+        saved = fwrite(bytes, 1, len, f) == len;
+        if (fclose(f) != 0) saved = 0;
+    }
+    free(bytes);
+    if (!saved) {
+        char buf[256];
+        snprintf(buf, sizeof buf,
+                 "tool result image could not be saved on this "
+                 "machine: %s",
+                 safe);
+        sink_activity(sink, gen, buf);
+        return;
+    }
+    RemoteImage *ri = (RemoteImage *)malloc(sizeof *ri);
+    if (!ri) return;
+    ri->name = dup_str(safe);
+    ri->temp_path = dup_str(path);
+    if (!ri->name || !ri->temp_path) {
+        free(ri->name);
+        free(ri->temp_path);
+        free(ri);
+        return;
+    }
+    sink->image(sink->ctx, ri, gen);
+}
+
 void remote_core_set_target(RemoteCore *core, const char *target) {
     copy_str(core->info.target, sizeof core->info.target, target);
 }
@@ -631,6 +740,18 @@ int remote_core_handle_frame(RemoteCore *core, const char *line,
         const Json *dc = json_get(root, "driver_configured");
         if (dc && dc->type == JSON_BOOL)
             core->info.driver_configured = dc->boolean;
+        /* Coordinator integration (Phase 3): chatd now relays
+         * the hello's driver mode/class and tool count inside
+         * chat/status, so the READY text can name them in the
+         * real span too, not only in the harness. */
+        const char *dm = json_get_string(root, "driver_mode", NULL);
+        if (dm) copy_str(core->info.driver_mode,
+                         sizeof core->info.driver_mode, dm);
+        const char *dcl = json_get_string(root, "driver_class", NULL);
+        if (dcl) copy_str(core->info.driver_class,
+                          sizeof core->info.driver_class, dcl);
+        double tc = json_get_number(root, "tools_count", -1);
+        if (tc >= 0) core->info.tools_count = (int)tc;
         const char *tl = json_get_string(root, "tools_leg", NULL);
         if (tl) copy_str(core->info.tools_leg,
                          sizeof core->info.tools_leg, tl);
@@ -728,6 +849,7 @@ int remote_core_handle_frame(RemoteCore *core, const char *line,
             snprintf(buf, sizeof buf, "tool result image: %s",
                      name);
             sink_activity(sink, gen, buf);
+            core_save_tool_image(core, sink, gen, image);
         }
     } else if (strcmp(type, "chat/done") == 0) {
         if (core->running) {
@@ -879,6 +1001,25 @@ static void win_sink_gone(void *ctx, int exit_code, unsigned gen) {
                      (LPARAM)gen);
 }
 
+static void win_sink_image(void *ctx, RemoteImage *image,
+                           unsigned gen) {
+    (void)ctx;
+    (void)gen; /* images are turn-scoped by their temp name; the
+                * window applies its own staleness rules */
+    if (g.notify && !g.shutting_down) {
+        if (!PostMessageW(g.notify, WM_AGENT_IMAGE, 0,
+                          (LPARAM)image)) {
+            free(image->name);
+            free(image->temp_path);
+            free(image);
+        }
+    } else {
+        free(image->name);
+        free(image->temp_path);
+        free(image);
+    }
+}
+
 static RemoteSink window_sink(void) {
     RemoteSink s;
     s.ctx = NULL;
@@ -886,6 +1027,7 @@ static RemoteSink window_sink(void) {
     s.activity = win_sink_activity;
     s.done = win_sink_done;
     s.gone = win_sink_gone;
+    s.image = win_sink_image;
     return s;
 }
 
@@ -938,6 +1080,11 @@ static void ensure_core(void) {
     }
     if (!g.core_ready) {
         remote_core_init(&g.core);
+        /* Tool-result images land in the data directory as temp
+         * files; the window moves them beside the session. */
+        char dir[TETHER_PATH_MAX];
+        tether_data_dir(dir, sizeof dir);
+        remote_core_set_image_inbox(&g.core, dir);
         g.core_ready = 1;
     }
     refresh_configured();
@@ -1511,6 +1658,9 @@ void remote_shutdown(void) {
     EnterCriticalSection(&g.cs);
     remote_core_destroy(&g.core);
     remote_core_init(&g.core);
+    char dir[TETHER_PATH_MAX];
+    tether_data_dir(dir, sizeof dir);
+    remote_core_set_image_inbox(&g.core, dir);
     LeaveCriticalSection(&g.cs);
 }
 

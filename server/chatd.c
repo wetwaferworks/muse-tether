@@ -102,6 +102,7 @@ void chatd_init(Chatd *d, const char *data_dir) {
     join_path(d->token_path, sizeof d->token_path, d->cfg.data_dir,
               "chat-token.txt");
     d->chat_port = CHATD_DEFAULT_PORT;
+    d->tools_count = -1;
     copy_str(d->bridge, sizeof d->bridge, CHATD_BRIDGE_WAITING);
     copy_str(d->tools_leg, sizeof d->tools_leg, "down");
     set_detail(d, "waiting for the bench endpoint");
@@ -172,6 +173,22 @@ void chatd_build_status(const Chatd *d, char *out, size_t out_len) {
     sb_put_json_string(&sb, d->endpoint_id);
     sb_printf(&sb, ",\"driver_configured\":%s",
               d->driver_configured ? "true" : "false");
+    /* Coordinator integration (Phase 3): the hello's driver
+     * mode/class and tool count ride the status frame so the
+     * app's READY text can name them (CHAT-SPAN 4.4 state 8),
+     * which the App crew's note showed was otherwise
+     * unimplementable. Fields are present only when the bridge
+     * has said them; consumers ignore what they do not know. */
+    if (d->driver_mode[0]) {
+        sb_puts(&sb, ",\"driver_mode\":");
+        sb_put_json_string(&sb, d->driver_mode);
+    }
+    if (d->driver_class[0]) {
+        sb_puts(&sb, ",\"driver_class\":");
+        sb_put_json_string(&sb, d->driver_class);
+    }
+    if (d->tools_count >= 0)
+        sb_printf(&sb, ",\"tools_count\":%ld", d->tools_count);
     sb_puts(&sb, ",\"tools_leg\":");
     sb_put_json_string(&sb, d->tools_leg);
     sb_puts(&sb, ",\"detail\":");
@@ -433,11 +450,17 @@ int chatd_handle_bridge_line(Chatd *d, const char *line,
             const Json *conf = json_get(driver, "configured");
             if (conf && conf->type == JSON_BOOL)
                 d->driver_configured = conf->boolean;
+            const char *mode = json_get_string(driver, "mode", NULL);
+            if (mode) copy_str(d->driver_mode, sizeof d->driver_mode, mode);
+            const char *cls = json_get_string(driver, "class", NULL);
+            if (cls) copy_str(d->driver_class, sizeof d->driver_class, cls);
         }
         const Json *tools = json_get(frame, "tools");
         if (tools && tools->type == JSON_OBJECT) {
             const char *leg = json_get_string(tools, "leg", NULL);
             if (leg) copy_str(d->tools_leg, sizeof d->tools_leg, leg);
+            double count = json_get_number(tools, "count", -1);
+            if (count >= 0) d->tools_count = (long)count;
         }
         copy_str(d->bridge, sizeof d->bridge, CHATD_BRIDGE_CONNECTED);
         set_detail(d, d->driver_configured
@@ -478,6 +501,9 @@ void chatd_bridge_disconnected(Chatd *d, ChatdEmit emit_app,
     copy_str(d->bridge, sizeof d->bridge, CHATD_BRIDGE_GONE);
     d->endpoint_id[0] = '\0';
     d->driver_configured = 0;
+    d->driver_mode[0] = '\0';
+    d->driver_class[0] = '\0';
+    d->tools_count = -1;
     copy_str(d->tools_leg, sizeof d->tools_leg, "down");
     set_detail(d, "bridge: gone");
     journal(d, "disconnect", "bridge: gone");

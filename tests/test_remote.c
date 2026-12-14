@@ -34,6 +34,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __unix__
+#include <unistd.h> /* unlink/rmdir for the image-save check */
+#endif
 
 #include "../app/remote.h"
 #include "../server/json.h"
@@ -489,12 +492,64 @@ static void test_legb_drop_and_chatd_death(void) {
     remote_core_destroy(&core);
 }
 
+/* Coordinator-added check: a tool result's image (section 3.6)
+ * is decoded and saved into the core's image inbox, and the
+ * sink's image callback receives the name and temp path. */
+static char img_name[128];
+static char img_path[1024];
+static int img_calls;
+static void sink_image(void *ctx, RemoteImage *image, unsigned gen) {
+    (void)ctx;
+    (void)gen;
+    img_calls++;
+    snprintf(img_name, sizeof img_name, "%s", image->name);
+    snprintf(img_path, sizeof img_path, "%s", image->temp_path);
+    free(image->name);
+    free(image->temp_path);
+    free(image);
+}
+
+static void test_tool_image_save(void) {
+    RemoteCore core;
+    remote_core_init(&core);
+    remote_core_set_target(&core, "bench");
+    core.configured = 1;
+    char dir[] = "/tmp/test-remote-img-XXXXXX";
+    check(mkdtemp(dir) != NULL, "image: temp inbox created");
+    remote_core_set_image_inbox(&core, dir);
+    RemoteSink s = test_sink();
+    s.image = sink_image;
+    img_calls = 0;
+    img_name[0] = img_path[0] = '\0';
+    remote_core_handle_frame(
+        &core,
+        "{\"v\":1,\"type\":\"chat/tool_result\",\"turn_id\":\"t1\","
+        "\"call_id\":\"t1\",\"tool\":\"capture_screen\","
+        "\"is_error\":false,\"summary\":\"capture_screen\","
+        "\"image\":{\"name\":\"capture_screen.png\","
+        "\"mime\":\"image/png\",\"data\":\"aGVsbG8=\"}}",
+        core.generation, &s, 0);
+    check(img_calls == 1, "image: sink image callback fired once");
+    check(strcmp(img_name, "capture_screen.png") == 0,
+          "image: the frame's name is carried");
+    FILE *f = fopen(img_path, "rb");
+    char bytes[16] = {0};
+    size_t got = f ? fread(bytes, 1, sizeof bytes - 1, f) : 0;
+    if (f) fclose(f);
+    check(got == 5 && strcmp(bytes, "hello") == 0,
+          "image: saved bytes are the decoded payload");
+    if (img_path[0]) unlink(img_path);
+    rmdir(dir);
+    remote_core_destroy(&core);
+}
+
 static int run_unit(void) {
     test_done_mapping();
     test_status_transitions();
     test_chunk_splitting();
     test_generation_drop();
     test_legb_drop_and_chatd_death();
+    test_tool_image_save();
     printf("---\n%s: %d checks, %d failure(s)\n",
            failures ? "TEST_REMOTE FAILED" : "TEST_REMOTE PASSED",
            checks, failures);

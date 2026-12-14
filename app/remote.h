@@ -48,6 +48,11 @@
 
 #ifdef _WIN32
 #include "agent.h" /* WM_AGENT_*, MtAgentDone, AGENT_* */
+/* Coordinator addition (Phase 3 integration): a tool result's
+ * image (CHAT-SPAN 3.6) is delivered as its own payload, since
+ * the section 4.1 contract's four messages have no room for
+ * image bytes. lParam = RemoteImage* (heap; see below). */
+#define WM_AGENT_IMAGE (WM_APP + 24)
 #else
 /* Native bench build: the same contract, without windows.h.
  * The values and the struct layout match agent.h exactly. */
@@ -55,6 +60,7 @@
 #define WM_AGENT_ACTIVITY 0x8015 /* WM_APP + 21 */
 #define WM_AGENT_DONE 0x8016     /* WM_APP + 22 */
 #define WM_AGENT_GONE 0x8017     /* WM_APP + 23 */
+#define WM_AGENT_IMAGE 0x8018    /* WM_APP + 24 */
 #define AGENT_OK 0
 #define AGENT_BUSY (-1)
 #define AGENT_NOT_CONFIGURED (-2)
@@ -103,9 +109,9 @@ typedef struct {
     char endpoint_id[128];  /* from chat/status or chat/hello */
     char target[128];       /* the configured remote_target */
     int driver_configured;
-    char driver_mode[32];   /* from a relayed chat/hello when seen;
-                             * chatd's chat/status does not carry it,
-                             * so this is often empty (see the note) */
+    char driver_mode[32];   /* from the bridge's chat/hello, relayed
+                             * by chatd inside chat/status (coordinator
+                             * integration completed that relay) */
     char driver_class[32];  /* same provenance as driver_mode */
     char tools_leg[16];     /* up|down|auth|"" */
     int tools_count;        /* from chat/hello when seen, else -1 */
@@ -134,12 +140,24 @@ void remote_status_text(RemoteStatus status,
  * struct). gone carries no payload. gen is the generation the
  * payload belongs to; the core never calls the sink for a stale
  * generation. Any callback may be NULL. */
+/* A tool result's image, saved by the core to a temp file in
+ * the image inbox (below) and handed over for the window to
+ * move beside the session. Heap: free name and temp_path with
+ * free(), then the struct. */
+typedef struct {
+    char *name;      /* the frame's image name, e.g. capture_screen.png */
+    char *temp_path; /* the saved temp file (full path) */
+} RemoteImage;
+
 typedef struct {
     void *ctx;
     void (*line)(void *ctx, char *heap_line, unsigned gen);
     void (*activity)(void *ctx, char *heap_line, unsigned gen);
     void (*done)(void *ctx, MtAgentDone *heap_done, unsigned gen);
     void (*gone)(void *ctx, int exit_code, unsigned gen);
+    /* May be NULL: then tool-result images are announced as an
+     * activity line only and their bytes are not saved. */
+    void (*image)(void *ctx, RemoteImage *heap_image, unsigned gen);
 } RemoteSink;
 
 /* Chunk line splitter (section 4.1): a chat/chunk's text is split
@@ -166,6 +184,8 @@ typedef struct {
     uint64_t transport_started_ms;
     uint64_t waiting_since_ms; /* last entry into waiting/gone */
     RemoteStatusInfo info;  /* bridge-side facts (status is derived) */
+    char image_inbox[512];  /* directory the core saves tool-result
+                             * images into ("" = do not save) */
     RemoteSplitter splitter;
     char *accum;            /* this turn's streamed reply lines */
     size_t accum_len, accum_cap;
@@ -176,6 +196,9 @@ typedef struct {
 
 void remote_core_init(RemoteCore *core);
 void remote_core_destroy(RemoteCore *core);
+/* Set the directory tool-result images are saved into (the
+ * transport sets the data directory; "" disables saving). */
+void remote_core_set_image_inbox(RemoteCore *core, const char *dir);
 /* Set the expected endpoint_id (remote_target). */
 void remote_core_set_target(RemoteCore *core, const char *target);
 /* Record that the transport (chatd) started at now_ms; resets the

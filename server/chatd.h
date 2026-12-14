@@ -50,6 +50,9 @@ typedef struct {
     char bridge[24]; /* waiting|connected|auth_refused|gone */
     char endpoint_id[128];
     int driver_configured;
+    char driver_mode[16];  /* from the bridge's chat/hello */
+    char driver_class[16]; /* from the bridge's chat/hello */
+    long tools_count;      /* from the bridge's chat/hello; -1 = not said */
     char tools_leg[16]; /* up|down|auth */
     char detail[256];
 
