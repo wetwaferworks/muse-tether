@@ -137,7 +137,12 @@ typedef struct {
                                     * from the subject: one of
                                     * list_dir, read_file, write_file,
                                     * run_build, capture_screen,
-                                    * shell_exec. Legacy lines are
+                                    * shell_exec, or (Phase 4, F-09 /
+                                    * F-10) list_windows,
+                                    * list_processes, process_start,
+                                    * process_focus, process_stop,
+                                    * clipboard_read, clipboard_write.
+                                    * Legacy lines are
                                     * shell_exec; a four-field subject
                                     * whose first token is none of the
                                     * known tools is shell_exec (a
@@ -171,7 +176,13 @@ int perms_parse_line(const char *line, MtPermEntry *out);
  * stated as such; for capture_screen the text states a screenshot
  * was requested and by which connection (the entry's origin); for
  * a tailnet-origin entry of any class it states the call arrived
- * over the tailnet. The text also states plainly that the subject
+ * over the tailnet. The Phase 4 classes get their own lines the
+ * same way: the windows/process list requests name the requesting
+ * connection, the process actions say what would happen and that
+ * the subject names the path or process id, clipboard_read says a
+ * clipboard read was requested, and clipboard_write states the
+ * byte count recorded in its subject when it has the recorded
+ * " (<n> bytes)" shape. The text also states plainly that the subject
  * is shown as recorded (collapsed to one line, capped at 511
  * characters) and, when the entry is at the cap, that it was
  * probably truncated. */

@@ -42,6 +42,10 @@
 #include "perms.h"
 #include "settings.h"
 #include "voice.h"
+#include "palette_file.h" /* Phase 4 F-38/U-16 */
+#include "keys.h"         /* Phase 4 F-43 */
+#include "account.h"      /* Phase 4 U-15 */
+#include "tray.h"         /* Phase 4 U-13 */
 
 /* ---------- palette ----------
  * Adopted from app/palette.h (Area F, integration-f adoption
@@ -50,18 +54,57 @@
  * by F's design: the rail is MT_PAL_RAIL (19,25,34), refined from
  * Phase 1's (21,28,38). */
 #include "palette.h"
-static const MtColor COL_CANVAS = MT_PAL_CANVAS;
-static const MtColor COL_RAIL = MT_PAL_RAIL;
-static const MtColor COL_CARD = MT_PAL_SURFACE;
-static const MtColor COL_CARD_USER = MT_PAL_SURFACE_USER;
-static const MtColor COL_BORDER = MT_PAL_BORDER;
-static const MtColor COL_TEXT = MT_PAL_TEXT;
-static const MtColor COL_DIM = MT_PAL_TEXT_DIM;
-static const MtColor COL_ACCENT = MT_PAL_ACCENT;
-static const MtColor COL_ACCENT_HOVER = MT_PAL_ACCENT_HOVER;
-static const MtColor COL_BTN_HOVER = MT_PAL_HOVER;
-static const MtColor COL_CLOSE_HOVER = MT_PAL_CLOSE_HOVER;
-static const MtColor COL_WHITE = MT_PAL_WHITE;
+/* Phase 4 (F-38/U-16): the COL_* aliases are now mutable and are
+ * filled from the active MtPalette by apply_palette() below: the
+ * built-in dark/light palette for the saved appearance, partially
+ * overridden by the palette file when one is set. Before the first
+ * apply they hold the dark palette, exactly as before. */
+static MtColor COL_CANVAS = MT_PAL_CANVAS;
+static MtColor COL_RAIL = MT_PAL_RAIL;
+static MtColor COL_CARD = MT_PAL_SURFACE;
+static MtColor COL_CARD_USER = MT_PAL_SURFACE_USER;
+static MtColor COL_BORDER = MT_PAL_BORDER;
+static MtColor COL_TEXT = MT_PAL_TEXT;
+static MtColor COL_DIM = MT_PAL_TEXT_DIM;
+static MtColor COL_ACCENT = MT_PAL_ACCENT;
+static MtColor COL_ACCENT_HOVER = MT_PAL_ACCENT_HOVER;
+static MtColor COL_BTN_HOVER = MT_PAL_HOVER;
+static MtColor COL_CLOSE_HOVER = MT_PAL_CLOSE_HOVER;
+static MtColor COL_WHITE = MT_PAL_WHITE;
+
+static MtPalette g_palette;
+static MtPaletteWatch g_palette_watch;
+static int g_palette_file_active = 0;
+static void apply_palette(void) {
+    COL_CANVAS = g_palette.canvas;
+    COL_RAIL = g_palette.rail;
+    COL_CARD = g_palette.surface;
+    COL_CARD_USER = g_palette.surface_user;
+    COL_BORDER = g_palette.border;
+    COL_TEXT = g_palette.text;
+    COL_DIM = g_palette.text_dim;
+    COL_ACCENT = g_palette.accent;
+    COL_ACCENT_HOVER = g_palette.accent_hover;
+    COL_BTN_HOVER = g_palette.hover;
+    COL_CLOSE_HOVER = g_palette.close_hover;
+    COL_WHITE = g_palette.white;
+}
+/* The OS light/dark choice for the "system" appearance: the
+ * per-user AppsUseLightTheme value; dark when unreadable. */
+static int system_is_dark(void) {
+    DWORD val = 0, sz = sizeof val;
+    if (RegGetValueW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &val, &sz) == ERROR_SUCCESS)
+        return val == 0;
+    return 1;
+}
+/* Recompute the active palette from config (appearance + palette
+ * file). When note is set, the outcome lands in the Settings
+ * view's palette line in plain words. Returns 1 when a palette
+ * file was loaded, 0 for built-in, -1 when a file was refused
+ * (previous palette kept). */
+static int palette_reload(int note); /* defined with settings wiring */
 
 /* ---------- layout ---------- */
 #define RAIL_W 220.0f
@@ -292,6 +335,14 @@ static int g_shell_armed = 0; /* next Enter in the box is a shell command */
 static int g_updating = 0;
 static int g_update_behind = 0; /* a check found an update; next
                                  * update click applies it */
+static int g_update_state = MT_UPDATE_STATE_UNKNOWN; /* U-15 tracker */
+/* Phase 4 (F-43): the live bindings the window dispatches from;
+ * loaded at startup and after every Settings rebind/reset. */
+static MtKeyBindings g_keys;
+/* Phase 4 (U-15): the tether status popover. */
+static MtAccountPopover g_account;
+static int g_account_open = 0;
+static RECT g_account_btn_rect = {0};
 
 static void set_status(const char *text) {
     snprintf(g_status, sizeof g_status, "%s", text ? text : "");
@@ -603,12 +654,26 @@ static void edit_send(void) {
 
 /* Ctrl+Alt+Space toggles dictation. With Alt held the press can
  * arrive as WM_SYSKEYDOWN rather than WM_KEYDOWN. */
+static int chord_action(UINT msg, WPARAM wp) {
+    if (msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN) return -1;
+    return mt_keys_find(&g_keys,
+                        (GetKeyState(VK_CONTROL) & 0x8000) != 0,
+                        (GetKeyState(VK_MENU) & 0x8000) != 0,
+                        (GetKeyState(VK_SHIFT) & 0x8000) != 0,
+                        (int)wp);
+}
+
 static int voice_hotkey(UINT msg, WPARAM wp) {
-    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp == VK_SPACE &&
-        (GetKeyState(VK_CONTROL) & 0x8000) &&
-        (GetKeyState(VK_MENU) & 0x8000))
-        return 1;
-    return 0;
+    return chord_action(msg, wp) == MT_KEYACT_TALK;
+}
+
+/* Phase 4 (F-43): a rebound Stop chord (anything but the shipped
+ * Esc, whose existing handlers below keep their richer cancel
+ * chain). Returns 1 when the chord is the Stop binding and it is
+ * not plain Esc. */
+static int stop_hotkey(UINT msg, WPARAM wp) {
+    if (wp == VK_ESCAPE) return 0;
+    return chord_action(msg, wp) == MT_KEYACT_STOP;
 }
 
 /* Chat scroll keys, shared by the window and the edit control
@@ -629,6 +694,20 @@ static int chat_scroll_key(WPARAM wp) {
 }
 
 static LRESULT CALLBACK edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KEYDOWN && chord_action(msg, wp) == MT_KEYACT_SEND) {
+        edit_send();
+        return 0;
+    }
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && stop_hotkey(msg, wp)) {
+        if (g_shell_armed) {
+            g_shell_armed = 0;
+            add_message(KIND_TETHER, "Tether", "Shell command cancelled.");
+            refresh();
+        } else if (g_agent_running) {
+            agent_stop();
+        }
+        return 0;
+    }
     if (view_hotkey(msg, wp)) return 0;
     if (msg == WM_KEYDOWN && chat_scroll_key(wp)) return 0;
     if (msg == WM_MOUSEWHEEL) {
@@ -796,14 +875,11 @@ static void handle_panels_action(const PanelsAction *act) {
  * Settings displays and the list the window obeys cannot drift. */
 static int view_hotkey(UINT msg, WPARAM wp) {
     if (msg != WM_KEYDOWN) return 0;
-    if (!(GetKeyState(VK_CONTROL) & 0x8000)) return 0;
-    if (wp >= '1' && wp <= '9') {
-        const MtShortcut *sc =
-            mt_shortcut_for_view_key((int)(wp - '0'));
-        if (sc && sc->action == MT_ACTION_SWITCH_VIEW) {
-            set_view(sc->view);
-            return 1;
-        }
+    int action = chord_action(msg, wp);
+    int view = mt_keyact_view(action);
+    if (view >= 0) {
+        set_view(view);
+        return 1;
     }
     return 0;
 }
@@ -1049,6 +1125,63 @@ static void run_first_run_checks(void) {
         !mt_first_run_blocking_pass(g_checks, g_check_count);
 }
 
+/* Phase 4 (F-38/U-16): palette reload. The Settings refresh
+ * action and the palette timer both land here. */
+static int palette_reload(int note) {
+    int appearance = mt_palette_load_appearance();
+    mt_palette_for_appearance(&g_palette, appearance, system_is_dark());
+    char path[1024];
+    int rc = 0;
+    if (mt_palette_get_file(path, sizeof path) && path[0]) {
+        char err[256];
+        rc = mt_palette_watch_load(&g_palette_watch, path, &g_palette,
+                                   err, sizeof err);
+        if (rc == 1) {
+            g_palette_file_active = 1;
+            if (note) mt_settings_note_palette_result(
+                &g_settings_view, "Palette file loaded; its colors "
+                "now override the built-in palette where it names them.");
+        } else if (rc == -1) {
+            g_palette_file_active = 0;
+            if (note) mt_settings_note_palette_result(&g_settings_view, err);
+        } else {
+            g_palette_file_active = 0;
+            if (note) mt_settings_note_palette_result(
+                &g_settings_view, "That palette file was not found; "
+                "the built-in palette is in use.");
+        }
+    } else {
+        g_palette_file_active = 0;
+        if (note) mt_settings_note_palette_result(
+            &g_settings_view, "No palette file is set; the built-in "
+            "palette for the chosen appearance is in use.");
+    }
+    apply_palette();
+    refresh();
+    return rc;
+}
+
+/* Phase 4 (U-15): sync the popover + tray from live state. The
+ * popover shows only what the app actually knows. */
+static void account_sync(void) {
+    memset(&g_account, 0, sizeof g_account);
+    g_account.tstate = g_tstate;
+    if (g_tstate == 2) {
+        snprintf(g_account.server_name, sizeof g_account.server_name,
+                 "%s", g_info.server_name);
+        snprintf(g_account.server_version, sizeof g_account.server_version,
+                 "%s", g_info.server_version);
+    }
+    MtSettings s;
+    mt_settings_load(&s);
+    snprintf(g_account.agent_command, sizeof g_account.agent_command,
+             "%s", s.agent_command);
+    snprintf(g_account.permission_mode, sizeof g_account.permission_mode,
+             "%s", g_perm_mode);
+    g_account.update_state = g_update_state;
+    mt_tray_set_state(g_tstate);
+}
+
 static void handle_settings_click(MtSettingsClick c) {
     if (c == MT_SETTINGS_CLICK_PERMISSIONS) {
         /* Area E's surface is the Chat prompt cards plus the
@@ -1056,6 +1189,11 @@ static void handle_settings_click(MtSettingsClick c) {
         set_view(0);
     } else if (c == MT_SETTINGS_CLICK_SAVED) {
         run_first_run_checks();
+        palette_reload(1); /* appearance / palette_file may have changed */
+    } else if (c == MT_SETTINGS_CLICK_APPEARANCE) {
+        palette_reload(1);
+    } else if (c == MT_SETTINGS_CLICK_KEYS) {
+        mt_keys_load(&g_keys); /* dispatch follows the saved bindings */
     }
     refresh();
 }
@@ -1282,6 +1420,7 @@ static void on_update_click(void) {
     if (g_update_behind) {
         if (update_apply_start(g_hwnd) == 0) {
             g_updating = 1;
+            g_update_state = MT_UPDATE_STATE_APPLYING;
         } else {
             add_message(KIND_TETHER, "Update",
                         "An update check or apply is already running.");
@@ -1289,6 +1428,7 @@ static void on_update_click(void) {
     } else {
         if (update_check_start(g_hwnd) == 0) {
             g_updating = 1;
+            g_update_state = MT_UPDATE_STATE_CHECKING;
         } else {
             add_message(KIND_TETHER, "Update",
                         "An update check or apply is already running.");
@@ -1391,6 +1531,12 @@ static void paint(void) {
     mt_draw_fill_rect(g_draw, 0, TITLE_H, RAIL_W, H - TITLE_H, COL_RAIL);
     mt_draw_fill_rect(g_draw, RAIL_W - 1.0f, TITLE_H, 1.0f, H - TITLE_H, COL_BORDER);
     float ry = TITLE_H + 20.0f;
+    /* Phase 4 (U-15): the MUSE header is the popover's home;
+     * clicking it toggles the tether status popover. */
+    g_account_btn_rect.left = (LONG)PAD;
+    g_account_btn_rect.top = (LONG)ry;
+    g_account_btn_rect.right = (LONG)(RAIL_W - PAD);
+    g_account_btn_rect.bottom = (LONG)(ry + 24.0f);
     mt_draw_text(g_draw, "MUSE", PAD, ry, RAIL_W - PAD * 2, 20.0f, 15.0f, COL_ACCENT, 1);
     ry += 24.0f;
     mt_draw_text(g_draw, "One Muse, on the other end of the tether.",
@@ -1857,6 +2003,14 @@ static void paint(void) {
         mt_draw_clip_end(g_draw);
     }
 
+    /* Phase 4 (U-15): the status popover overlays the content
+     * area's top-left when open. */
+    if (g_account_open) {
+        account_sync();
+        mt_account_paint(g_draw, &g_account, RAIL_W + PAD, TITLE_H + 8.0f,
+                         360.0f);
+    }
+
     mt_draw_end(g_draw);
 }
 
@@ -1933,6 +2087,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             perms_get_mode(g_perm_mode, sizeof g_perm_mode);
             mt_settings_view_init(&g_settings_view);
             run_first_run_checks();
+            /* Phase 4 surfaces: live bindings, palette, tray. */
+            mt_keys_load(&g_keys);
+            palette_reload(0);
+            mt_tray_add(hwnd);
+            account_sync();
+            SetTimer(hwnd, 2 /* IDT_PALETTE_POLL */, 2000, NULL);
             voice_init(hwnd);
             SetFocus(g_edit);
             /* Resolve the active session and replay its turns as
@@ -2109,6 +2269,26 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_LBUTTONDOWN: {
             POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            if (g_account_open) {
+                account_sync();
+                int ac = mt_account_click(&g_account, (float)pt.x,
+                                          (float)pt.y);
+                g_account_open = 0;
+                if (ac != MT_ACCOUNT_CLICK_NONE) {
+                    /* Both buttons run the window's existing
+                     * two-step update path (check, or apply when
+                     * a check already found an update). */
+                    on_update_click();
+                }
+                refresh();
+                return 0;
+            }
+            if (PtInRect(&g_account_btn_rect, pt)) {
+                g_account_open = 1;
+                account_sync();
+                refresh();
+                return 0;
+            }
             if (g_images) {
                 int n = mt_images_count(g_images);
                 for (int i = 0; i < n; i++) {
@@ -2241,6 +2421,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (info->ok) {
                         g_tstate = 2;
                         g_info = *info;
+                        account_sync();
                         char st[256];
                         snprintf(st, sizeof st, "connected\nserver: %s %s",
                                  info->server_name, info->server_version);
@@ -2312,6 +2493,30 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_TIMER:
+            if (wp == 2 /* IDT_PALETTE_POLL */) {
+                /* F-38 live reload: mtime poll, no watcher. A
+                 * refused edit keeps the current palette and is
+                 * noted in Settings, never spammed into Chat. */
+                if (g_palette_file_active || g_palette_watch.path[0]) {
+                    char err[256];
+                    MtPalette next = g_palette;
+                    int rc = mt_palette_maybe_reload(
+                        &g_palette_watch, &next, err, sizeof err);
+                    if (rc == 1) {
+                        g_palette = next;
+                        apply_palette();
+                        mt_settings_note_palette_result(
+                            &g_settings_view,
+                            "Palette file changed on disk; the new "
+                            "colors are in use.");
+                        refresh();
+                    } else if (rc == -1) {
+                        mt_settings_note_palette_result(
+                            &g_settings_view, err);
+                    }
+                }
+                return 0;
+            }
             if (wp == IDT_PERMS_POLL) {
                 if (perms_poll() > 0) {
                     sync_perm_cards();
@@ -2336,6 +2541,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             "in the rail to start it again.");
                 InvalidateRect(hwnd, NULL, FALSE);
             }
+            account_sync(); /* tray + popover follow the loss */
             return 0;
         case WM_TETHER_UPDATE_STEP: {
             char *text = (char *)lp;
@@ -2372,6 +2578,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_TETHER_UPDATE_DONE:
             g_updating = 0;
+            if (wp == UPDATE_BEHIND) g_update_state = MT_UPDATE_STATE_BEHIND;
+            else if (wp == UPDATE_UP_TO_DATE) g_update_state = MT_UPDATE_STATE_UP_TO_DATE;
+            else if (wp == UPDATE_FAILED) g_update_state = MT_UPDATE_STATE_FAILED;
+            else if (wp == UPDATE_RELAUNCHING) g_update_state = MT_UPDATE_STATE_APPLYING;
+            account_sync();
             if (wp == UPDATE_BEHIND) {
                 /* Nothing was changed or disconnected. The next
                  * update click is the apply click. */
@@ -2480,6 +2691,19 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (msg == WM_KEYDOWN && view_hotkey(msg, wp)) return 0;
             if (msg == WM_KEYDOWN && chat_scroll_key(wp)) return 0;
+            if (msg == WM_KEYDOWN && g_view == 5 &&
+                g_settings_view.key_capture >= 0) {
+                /* Phase 4 (F-43): a keyboard row is armed; this
+                 * press is the new binding, not a Settings key. */
+                handle_settings_click(mt_settings_capture_key(
+                    &g_settings_view,
+                    (GetKeyState(VK_CONTROL) & 0x8000) != 0,
+                    (GetKeyState(VK_MENU) & 0x8000) != 0,
+                    (GetKeyState(VK_SHIFT) & 0x8000) != 0,
+                    (int)wp));
+                refresh();
+                return 0;
+            }
             if (msg == WM_KEYDOWN && g_view == 5) {
                 /* Settings field keys (Area F). */
                 if (wp == VK_TAB) {
@@ -2537,6 +2761,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_CHAR:
+            if (g_view == 5 && g_settings_view.key_capture >= 0)
+                return 0; /* capture in progress: no field typing */
             if (g_view == 5 && wp >= 32 && wp != 127) {
                 if (mt_settings_char(&g_settings_view, (int)wp))
                     refresh();
@@ -2615,9 +2841,38 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case MT_TRAY_MESSAGE: {
+            /* Phase 4 (U-13): tray icon callbacks. */
+            if (lp == WM_LBUTTONUP) {
+                if (IsWindowVisible(hwnd)) {
+                    ShowWindow(hwnd, SW_HIDE);
+                } else {
+                    ShowWindow(hwnd, SW_SHOW);
+                    SetForegroundWindow(hwnd);
+                }
+                return 0;
+            }
+            if (lp == WM_RBUTTONUP) {
+                mt_tray_show_menu(hwnd, IsWindowVisible(hwnd) != 0);
+                return 0;
+            }
+            return 0;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wp) == MT_TRAY_CMD_TOGGLE_WINDOW) {
+                if (IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_HIDE);
+                else { ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd); }
+                return 0;
+            }
+            if (LOWORD(wp) == MT_TRAY_CMD_QUIT) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_DESTROY:
             /* Voice first: its worker posts to this window, so it
              * must be stopped before the window goes away. */
+            mt_tray_remove();
             voice_shutdown();
             agent_shutdown();
             tether_disconnect();
