@@ -26,6 +26,8 @@ typedef enum {
 
 /* Phase 2 config limits (docs/PHASE2.md section 2.3). */
 #define TETHER_MAX_ROOTS 8
+#define TETHER_MAX_PROFILES 8
+#define TETHER_PROFILE_NAME_MAX 64
 #define TETHER_MAX_BUILDS 16
 #define TETHER_BUILD_NAME_MAX 64
 #define TETHER_BUILD_CMD_MAX 512
@@ -36,6 +38,14 @@ typedef struct {
     char name[TETHER_BUILD_NAME_MAX];
     char command[TETHER_BUILD_CMD_MAX];
 } TetherBuildCmd;
+
+/* Phase 4 F-12: one named browser profile: a name and the
+ * browser user-data directory that isolates its cookies and
+ * site storage from every other profile's. */
+typedef struct {
+    char name[TETHER_PROFILE_NAME_MAX];
+    char user_data_dir[TETHER_PATH_MAX];
+} TetherBrowserProfile;
 
 typedef struct {
     char data_dir[TETHER_PATH_MAX];
@@ -49,6 +59,16 @@ typedef struct {
      * run_build command table, and the tailnet listener settings. */
     char file_roots[TETHER_MAX_ROOTS][TETHER_PATH_MAX];
     int file_root_count;
+    /* Phase 4 F-13/F-12/F-11 (server/browser.c): the browser
+     * downloads directory (canonicalized at load and appended to
+     * file_roots when a slot remains, so the F-05 tools reach it
+     * with no new path machinery), the optional browser program,
+     * and the named browser profiles. */
+    char browser_downloads_root[TETHER_PATH_MAX];
+    int browser_downloads_is_root; /* 1 when it joined file_roots */
+    char browser_exe[TETHER_PATH_MAX];
+    TetherBrowserProfile browser_profiles[TETHER_MAX_PROFILES];
+    int browser_profile_count;
     TetherBuildCmd builds[TETHER_MAX_BUILDS];
     int build_count;
     int listen_enabled;

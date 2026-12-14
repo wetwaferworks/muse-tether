@@ -16,6 +16,7 @@ add_executable(tether-server
     server/dispatch.c
     server/listener.c
     server/transfer.c
+    server/browser.c
     server/sha256.c)
 if(WIN32)
     # Winsock + adapter enumeration for the tailnet listener;
@@ -56,6 +57,7 @@ if(WIN32)
         app/keys.c
         app/account.c
         app/tray.c
+        app/browser_panel.c
         app/draw_d2d.c
         server/json.c
         server/core.c)
