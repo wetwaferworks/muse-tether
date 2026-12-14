@@ -842,6 +842,15 @@ int perms_allow_forever(const MtPermEntry *entry, const char *pattern) {
     return 1;
 }
 
+int perms_allow_forever_default(const MtPermEntry *entry) {
+    if (!entry) return 0;
+    /* The one-click grant: the entry's own recorded subject is
+     * the pattern, exactly what the retired arm-and-Enter flow
+     * prefilled. All validation and journaling are
+     * perms_allow_forever's. */
+    return perms_allow_forever(entry, entry->command);
+}
+
 MtPermsForeverPlan perms_forever_plan(const MtPermEntry *entry) {
     if (entry && strcmp(entry->origin, "stdio") == 0 &&
         strcmp(entry->tool_class, "shell_exec") == 0)

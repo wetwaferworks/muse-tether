@@ -686,6 +686,65 @@ static void test_allow_forever_flow(void) {
           "forever flow: a different command is still refused");
 }
 
+/* ---------- allow forever, one click (face pass) ---------- */
+
+static void test_allow_forever_default(void) {
+    /* The one-click completion the Allow forever button now
+     * performs: the grant written in a single act, with the
+     * entry's own recorded subject as the pattern. This is the
+     * act JD's live report found missing on 2026-12-14: the old
+     * button's click wrote nothing at all (it only armed an
+     * Enter step in the chat input box), so from his seat the
+     * button was dead. The lifecycle below runs against the
+     * server's REAL gate, on a tailnet entry of the shape his
+     * first-connection call took. */
+    TetherConfig cfg;
+    tether_config_load(&cfg);
+    /* The gate the listener actually uses (the origin-carrying
+     * form): its refusal is what records the four-field PENDING
+     * line the app polls. (The legacy check would record a
+     * stdio-shaped line for the same subject; the listener's
+     * path is the one this lifecycle is about.) */
+    CHECK(tether_permission_check_from(&cfg, "tailnet",
+                                       "list_dir R:\\repos") == 0,
+          "forever default: the real gate refuses before any grant");
+    perms_init();
+    perms_poll();
+    const MtPermEntry *found = NULL;
+    for (int i = 0; i < perms_pending_count(); i++) {
+        const MtPermEntry *cand = perms_pending_at(i);
+        if (cand && strcmp(cand->command, "list_dir R:\\repos") == 0)
+            found = cand;
+    }
+    CHECK(found != NULL, "forever default: the refusal is pending");
+    if (!found) return;
+    MtPermEntry entry = *found;
+    CHECK(strcmp(entry.origin, "tailnet") == 0,
+          "forever default: the entry is the tailnet one");
+    CHECK(perms_forever_plan(&entry) == PERMS_FOREVER_CALLER_RETRY,
+          "forever default: a tailnet call stays the caller's retry");
+    int before_count = perms_pending_count();
+    CHECK(perms_allow_forever_default(&entry) == 1,
+          "forever default: one act writes the grant");
+    CHECK(perms_pending_count() == before_count - 1,
+          "forever default: entry resolved by the same act");
+    const char *grants = read_text("grants.txt");
+    CHECK(grants && strstr(grants, "list_dir R:\\repos\n") != NULL,
+          "forever default: the exact subject is in grants.txt");
+    CHECK(tether_permission_check_from(&cfg, "tailnet",
+                                       "list_dir R:\\repos") == 1,
+          "forever default: the real gate grants the caller's retry");
+    perms_init(); /* permanent: the startup sweep must not touch it */
+    CHECK(tether_permission_check_from(&cfg, "tailnet",
+                                       "list_dir R:\\repos") == 1,
+          "forever default: still granted after a restart sweep");
+    CHECK(tether_permission_check_from(&cfg, "tailnet",
+                                       "list_dir R:\\other") == 0,
+          "forever default: a different subject is still refused");
+    CHECK(perms_allow_forever_default(NULL) == 0,
+          "forever default: no entry, no grant");
+}
+
 /* ---------- mode writer ---------- */
 
 static void test_mode_writer(void) {
@@ -779,6 +838,7 @@ int main(void) {
     test_allow_forever();
     test_allow_once_grant();
     test_allow_forever_flow();
+    test_allow_forever_default();
     test_mode_writer();
     test_mode_missing_file();
     test_kill_switch();

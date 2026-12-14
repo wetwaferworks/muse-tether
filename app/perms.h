@@ -307,11 +307,24 @@ int perms_allow_once_in_flight(void);
 int perms_allow_once_grant(const MtPermEntry *entry);
 
 /* Allow forever: append the user-confirmed pattern (validated by
- * perms_pattern_valid; main.c defaults the editable field to the
- * exact recorded command) to grants.txt, journal it, and mark the
+ * perms_pattern_valid) to grants.txt, journal it, and mark the
  * entry resolved. Permanent: nothing here ever removes it.
  * Returns 1 on success. */
 int perms_allow_forever(const MtPermEntry *entry, const char *pattern);
+
+/* Allow forever, one click (face pass, 2026-12-14): the grant
+ * written with the entry's own recorded subject as the pattern,
+ * in a single act. This is exactly the pattern the old
+ * arm-and-Enter flow prefilled and wrote when the owner edited
+ * nothing; the two-step version read as a dead button from the
+ * owner's seat (the click itself wrote nothing and only filled
+ * the chat input box, awaiting an Enter the owner had no reason
+ * to know about: JD's live report, 2026-12-14). Broader
+ * patterns (a trailing * prefix) remain available by editing
+ * grants.txt directly; the gate reads the same file either
+ * way. Same validation, journaling, and resolved marking as
+ * perms_allow_forever. Returns 1 on success. */
+int perms_allow_forever_default(const MtPermEntry *entry);
 
 /* What completing an allow-forever grant means for the pending
  * call (workstation-readiness Defect 2: the button's flow must
