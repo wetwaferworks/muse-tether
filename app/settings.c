@@ -795,6 +795,191 @@ void mt_settings_clear_token_once(MtSettingsView *view) {
     view->show_token_once = 0;
 }
 
+/* ---------- setup wizard model (face pass) ----------
+ * Pure: the five step lines and the verdict, computed from
+ * the applied snapshot, the permission mode, and the app's
+ * live connection state. The view paints exactly what is
+ * computed here, so the bench tests below the line cover
+ * every word the owner reads at the top of Settings. */
+
+static void setup_step_fill(MtSetupStep *s, MtSetupStepId id,
+                            int ok, const char *title,
+                            const char *line) {
+    s->id = id;
+    s->ok = ok;
+    copy_str(s->title, sizeof s->title, title);
+    copy_str(s->line, sizeof s->line, line);
+}
+
+void mt_setup_steps(const MtSrvConf *srv, const char *perm_mode,
+                    int perm_mode_known, int server_connected,
+                    const char *server_version,
+                    const char *listen_host,
+                    MtSetupStep out[MT_STEP_COUNT],
+                    MtSetupVerdict *verdict) {
+    MtSrvConf blank;
+    if (!srv) {
+        memset(&blank, 0, sizeof blank);
+        blank.listen_port = 8737;
+        srv = &blank;
+    }
+    char line[512];
+    const char *mode = (perm_mode_known && perm_mode && perm_mode[0])
+                           ? perm_mode : "ask-first";
+    int always_allow = strcmp(mode, "always-allow") == 0;
+
+    /* Step 1: the server itself. */
+    if (server_connected) {
+        if (server_version && server_version[0])
+            snprintf(line, sizeof line,
+                     "Running: the Tether server (version %s) is "
+                     "connected to this app.", server_version);
+        else
+            snprintf(line, sizeof line,
+                     "Running: the Tether server is connected to "
+                     "this app.");
+        setup_step_fill(&out[MT_STEP_SERVER], MT_STEP_SERVER, 1,
+                        "Step 1: Server", line);
+    } else {
+        setup_step_fill(&out[MT_STEP_SERVER], MT_STEP_SERVER, 0,
+                        "Step 1: Server",
+                        "Not connected yet. Press Connect in the "
+                        "left rail; the server starts with the "
+                        "settings on this page.");
+    }
+
+    /* Step 2: the pairing token (presence only, always). */
+    if (srv->token_set)
+        setup_step_fill(&out[MT_STEP_TOKEN], MT_STEP_TOKEN, 1,
+                        "Step 2: Pairing token",
+                        "Set. A caller must present this token "
+                        "before the server answers it. The value "
+                        "is never shown here.");
+    else
+        setup_step_fill(&out[MT_STEP_TOKEN], MT_STEP_TOKEN, 0,
+                        "Step 2: Pairing token",
+                        "Not set yet. Generate one below: without "
+                        "a token the listener will not start, and "
+                        "no caller can prove it belongs here.");
+
+    /* Step 3: the file folder(s). */
+    if (srv->file_root_count > 0) {
+        snprintf(line, sizeof line,
+                 "%d folder(s) chosen. The server's file tools "
+                 "may touch only what is inside them.",
+                 srv->file_root_count);
+        setup_step_fill(&out[MT_STEP_FILE_ROOT], MT_STEP_FILE_ROOT,
+                        1, "Step 3: File folder", line);
+    } else {
+        setup_step_fill(&out[MT_STEP_FILE_ROOT], MT_STEP_FILE_ROOT,
+                        0, "Step 3: File folder",
+                        "None chosen yet. Add a folder below: "
+                        "with none, the file tools refuse every "
+                        "call.");
+    }
+
+    /* Step 4: the listener. */
+    if (srv->listen_enabled) {
+        const char *host = (listen_host && listen_host[0])
+                               ? listen_host
+                               : "this machine's Tailscale address";
+        snprintf(line, sizeof line,
+                 "On: the bench can reach this machine at %s:%d "
+                 "over Tailscale, and only with the pairing "
+                 "token.", host, srv->listen_port);
+        setup_step_fill(&out[MT_STEP_LISTENER], MT_STEP_LISTENER,
+                        1, "Step 4: Listener", line);
+    } else {
+        setup_step_fill(&out[MT_STEP_LISTENER], MT_STEP_LISTENER,
+                        0, "Step 4: Listener",
+                        "Off: nothing outside this machine can "
+                        "connect. Turn it on below, then press "
+                        "Apply server setup.");
+    }
+
+    /* Step 5: the permission mode, explained in one sentence.
+     * The mode is changed in the left rail, not here; the step
+     * is informational, so it is never the thing standing
+     * between the owner and "ready". */
+    if (always_allow)
+        setup_step_fill(&out[MT_STEP_PERMISSION_MODE],
+                        MT_STEP_PERMISSION_MODE, 1,
+                        "Step 5: Permission mode",
+                        "Always-allow: tool calls run without "
+                        "asking. That is this machine's current "
+                        "mode; switch back to ask-first in the "
+                        "left rail unless you mean it.");
+    else
+        setup_step_fill(&out[MT_STEP_PERMISSION_MODE],
+                        MT_STEP_PERMISSION_MODE, 1,
+                        "Step 5: Permission mode",
+                        "Ask-first: every tool call asks you "
+                        "before it runs, unless you have allowed "
+                        "that exact call forever. Change the mode "
+                        "in the left rail.");
+
+    /* The verdict. */
+    if (verdict) {
+        verdict->config_ready = srv->token_set &&
+                                srv->listen_enabled &&
+                                srv->file_root_count > 0;
+        verdict->ready = verdict->config_ready &&
+                         server_connected;
+        if (verdict->ready) {
+            snprintf(verdict->line, sizeof verdict->line,
+                     always_allow
+                         ? "You are ready: the bench can connect "
+                           "to this machine, and calls will run "
+                           "without asking (the permission mode "
+                           "is always-allow)."
+                         : "You are ready: the bench can connect "
+                           "to this machine, and every call will "
+                           "ask you first.");
+        } else if (verdict->config_ready) {
+            snprintf(verdict->line, sizeof verdict->line,
+                     "Setup is complete. Press Connect in the "
+                     "left rail to start the server with these "
+                     "settings.");
+        } else {
+            char missing[256] = "";
+            if (!srv->token_set)
+                snprintf(missing + strlen(missing),
+                         sizeof missing - strlen(missing),
+                         "%sgenerate a pairing token",
+                         missing[0] ? ", " : "");
+            if (srv->file_root_count == 0)
+                snprintf(missing + strlen(missing),
+                         sizeof missing - strlen(missing),
+                         "%schoose a file folder",
+                         missing[0] ? ", " : "");
+            if (!srv->listen_enabled)
+                snprintf(missing + strlen(missing),
+                         sizeof missing - strlen(missing),
+                         "%sturn the listener on and press Apply "
+                         "server setup",
+                         missing[0] ? ", " : "");
+            snprintf(verdict->line, sizeof verdict->line,
+                     "Still to do: %s.", missing);
+        }
+    }
+}
+
+void mt_settings_remote_status_line(const MtSettings *settings,
+                                    const char *live_text,
+                                    char *out, size_t out_len) {
+    if (!out || out_len == 0) return;
+    if (!settings ||
+        strcmp(settings->agent_transport, "remote") != 0) {
+        copy_str(out, out_len,
+                 "The local agent is selected, so remote chat "
+                 "is not in use. These Remote settings apply "
+                 "only when the transport is switched to "
+                 "remote.");
+        return;
+    }
+    copy_str(out, out_len, live_text ? live_text : "");
+}
+
 /* ---------- Server setup section (in-app setup) ----------
  * The view-side state over app/srvconf.c. The applied
  * snapshot is re-read from tether.conf, never remembered
@@ -883,15 +1068,26 @@ int mt_settings_view_srv_add_root(MtSettingsView *view,
  * which has no remote transport running, says so plainly
  * instead of inventing a state. */
 static void settings_remote_status_line(MtSettingsView *view) {
+    /* Face pass: the line is the pure function's verdict on the
+     * SELECTED transport (mt_settings_remote_status_line). With
+     * the local agent selected it says so, and remote.c's state
+     * is only ever shown when remote is actually selected: the
+     * old unconditional line contradicted the transport field
+     * above it whenever the chat token was unset. */
 #ifdef _WIN32
     RemoteStatusInfo info;
     remote_get_status_info(&info);
-    remote_status_text(info.status, &info, view->remote_status,
-                       sizeof view->remote_status);
+    char live[512];
+    remote_status_text(info.status, &info, live, sizeof live);
+    mt_settings_remote_status_line(&view->settings, live,
+                                   view->remote_status,
+                                   sizeof view->remote_status);
 #else
-    copy_str(view->remote_status, sizeof view->remote_status,
-             "Live remote status appears in the Windows app; no "
-             "remote transport is running in this build.");
+    mt_settings_remote_status_line(
+        &view->settings,
+        "Live remote status appears in the Windows app; no "
+        "remote transport is running in this build.",
+        view->remote_status, sizeof view->remote_status);
 #endif
 }
 
@@ -1338,6 +1534,254 @@ float mt_settings_paint_checklist_card(MtDraw *d, const MtCheckResult *results,
     return total;
 }
 
+/* ---------- the setup wizard (face pass) ----------
+ * The top of the Settings view: the five steps of
+ * mt_setup_steps, with the srvconf surface's existing
+ * controls under the step they belong to. Nothing here has
+ * its own behavior: the buttons and fields are the same ones,
+ * writing through the same paths (token buttons at once,
+ * Apply for listen/port/roots), with the same hit rects the
+ * click handler reads. Only the presentation changed: plain
+ * steps and honest status lines where a config dump used to
+ * be (JD's verdict on the old page, 2026-12-14: "really hard
+ * to use"). */
+
+static float wizard_step_line(MtDraw *d, const MtSetupStep *s,
+                              float x, float cy, float w) {
+    mt_draw_text(d, s->title, x, cy, w, ROW_LABEL_H, 12.0f,
+                 MT_PAL_TEXT_DIM, 1);
+    cy += ROW_LABEL_H;
+    float lh = mt_measure_text(d, s->line, w, 12.0f, 0);
+    if (lh < 15.0f) lh = 15.0f;
+    mt_draw_text(d, s->line, x, cy, w, lh + 2.0f, 12.0f,
+                 MT_PAL_TEXT, 0);
+    cy += lh + 6.0f;
+    return cy;
+}
+
+static float paint_setup_wizard(MtDraw *d, MtSettingsView *view,
+                                float x, float cy, float w) {
+    /* The applied snapshot is re-read here, at paint, like
+     * the chat token's presence in the field loop below: a
+     * hand edit to tether.conf shows up truthfully. */
+    srvconf_read(&view->srv_applied);
+    MtSetupStep steps[MT_STEP_COUNT];
+    MtSetupVerdict verdict;
+    mt_setup_steps(&view->srv_applied,
+                   view->settings.permission_mode,
+                   view->settings.permission_mode_known,
+                   view->server_connected, view->server_version,
+                   view->settings.remote_host, steps, &verdict);
+
+    mt_draw_text(d, "SET UP MUSE TETHER", x, cy, w, 16.0f,
+                 11.0f, MT_PAL_TEXT_DIM, 1);
+    cy += 20.0f;
+
+    /* Step 1: the server (a status line; Connect is the rail's). */
+    cy = wizard_step_line(d, &steps[MT_STEP_SERVER], x, cy, w);
+
+    /* Step 2: the pairing token. Generate (with the
+     * regeneration arm), the show-once box, Replace. */
+    cy = wizard_step_line(d, &steps[MT_STEP_TOKEN], x, cy, w);
+    {
+        const char *label = !view->srv_applied.token_set
+                                ? "Generate token"
+                            : view->srv_token_armed
+                                ? "Confirm regenerate"
+                                : "Regenerate token";
+        view->srv_tokgen_x = x; view->srv_tokgen_y = cy;
+        view->srv_tokgen_w = 220.0f; view->srv_tokgen_h = 30.0f;
+        mt_draw_fill_round_rect(d, x, cy, 220.0f, 30.0f, 8.0f,
+                                view->hover_srv_tokgen ? MT_PAL_HOVER
+                                                       : MT_PAL_SURFACE);
+        mt_draw_stroke_round_rect(d, x, cy, 220.0f, 30.0f, 8.0f,
+                                  MT_PAL_BORDER, 1.0f);
+        mt_draw_text(d, label, x + 16.0f, cy + 7.0f, 200.0f,
+                     16.0f, 12.5f, MT_PAL_TEXT, 0);
+        cy += 38.0f;
+    }
+    if (view->srv_token_armed) {
+        const char *warn =
+            "A token is already set. A new one replaces it in "
+            "tether.conf and invalidates the old token for "
+            "every client that uses it.";
+        float wh = mt_measure_text(d, warn, w, 12.0f, 0);
+        if (wh < 15.0f) wh = 15.0f;
+        mt_draw_text(d, warn, x, cy, w, wh + 2.0f, 12.0f,
+                     MT_PAL_WARN, 0);
+        cy += wh + 6.0f;
+    }
+    if (view->srv_show_token_once) {
+        float ih = mt_measure_text(d, MT_SRV_TOKEN_ONCE_TEXT, w,
+                                   12.0f, 0);
+        if (ih < 15.0f) ih = 15.0f;
+        mt_draw_fill_round_rect(d, x, cy, w, 30.0f + ih + 10.0f,
+                                8.0f, MT_PAL_FIELD);
+        mt_draw_stroke_round_rect(d, x, cy, w,
+                                  30.0f + ih + 10.0f, 8.0f,
+                                  MT_PAL_BORDER, 1.0f);
+        mt_draw_text(d, view->srv_token_once, x + 10.0f, cy + 7.0f,
+                     w - 20.0f, 18.0f, 13.0f, MT_PAL_TEXT, 1);
+        mt_draw_text(d, MT_SRV_TOKEN_ONCE_TEXT, x + 10.0f,
+                     cy + 32.0f, w - 20.0f, ih + 2.0f, 12.0f,
+                     MT_PAL_TEXT_DIM, 0);
+        cy += 30.0f + ih + 10.0f + ROW_GAP;
+    }
+    mt_draw_text(d, k_field_labels[MT_FIELD_SRV_TOKEN_REPLACE],
+                 x, cy, w, ROW_LABEL_H, 12.0f, MT_PAL_TEXT_DIM, 1);
+    cy += ROW_LABEL_H;
+    view->field_x[MT_FIELD_SRV_TOKEN_REPLACE] = x;
+    view->field_y[MT_FIELD_SRV_TOKEN_REPLACE] = cy;
+    view->field_w[MT_FIELD_SRV_TOKEN_REPLACE] = w;
+    view->field_h[MT_FIELD_SRV_TOKEN_REPLACE] = ROW_FIELD_H;
+    mt_draw_fill_round_rect(d, x, cy, w, ROW_FIELD_H, 8.0f, MT_PAL_FIELD);
+    mt_draw_stroke_round_rect(d, x, cy, w, ROW_FIELD_H, 8.0f,
+                              view->focus == MT_FIELD_SRV_TOKEN_REPLACE
+                                  ? MT_PAL_BORDER_FOCUS : MT_PAL_BORDER,
+                              1.0f);
+    {
+        char shown[260];
+        copy_str(shown, sizeof shown, view->srv_token_replace);
+        if (view->focus == MT_FIELD_SRV_TOKEN_REPLACE) {
+            size_t n = strlen(shown);
+            if (n + 1 < sizeof shown) {
+                shown[n] = '|';
+                shown[n + 1] = '\0';
+            }
+        }
+        mt_draw_text(d, shown, x + 10.0f, cy + 7.0f, w - 20.0f,
+                     18.0f, 13.0f, MT_PAL_TEXT, 0);
+    }
+    cy += ROW_FIELD_H + ROW_GAP;
+    view->srv_tokrep_x = x; view->srv_tokrep_y = cy;
+    view->srv_tokrep_w = 170.0f; view->srv_tokrep_h = 30.0f;
+    mt_draw_fill_round_rect(d, x, cy, 170.0f, 30.0f, 8.0f,
+                            view->hover_srv_tokrep ? MT_PAL_HOVER
+                                                   : MT_PAL_SURFACE);
+    mt_draw_stroke_round_rect(d, x, cy, 170.0f, 30.0f, 8.0f,
+                              MT_PAL_BORDER, 1.0f);
+    mt_draw_text(d, "Replace token", x + 18.0f, cy + 7.0f,
+                 150.0f, 16.0f, 12.5f, MT_PAL_TEXT, 0);
+    cy += 38.0f;
+
+    /* Step 3: the file folder(s): the pending list, click to
+     * select, Add folder (the window's picker), Remove. */
+    cy = wizard_step_line(d, &steps[MT_STEP_FILE_ROOT], x, cy, w);
+    view->srv_root_w = w;
+    view->srv_root_h = 26.0f;
+    if (view->srv_root_count == 0) {
+        mt_draw_text(d, "No file roots in the list.",
+                     x, cy, w, 16.0f, 12.0f, MT_PAL_TEXT_DIM, 0);
+        cy += 20.0f;
+    }
+    for (int i = 0; i < view->srv_root_count; i++) {
+        view->srv_root_x[i] = x;
+        view->srv_root_y[i] = cy;
+        mt_draw_fill_round_rect(d, x, cy, w, 26.0f, 6.0f,
+                                i == view->srv_root_selected
+                                    ? MT_PAL_FIELD : MT_PAL_SURFACE);
+        mt_draw_stroke_round_rect(d, x, cy, w, 26.0f, 6.0f,
+                                  i == view->srv_root_selected
+                                      ? MT_PAL_BORDER_FOCUS
+                                      : MT_PAL_BORDER,
+                                  1.0f);
+        mt_draw_text(d, view->srv_roots[i], x + 10.0f, cy + 5.0f,
+                     w - 20.0f, 16.0f, 12.0f, MT_PAL_TEXT, 0);
+        cy += 30.0f;
+    }
+    view->srv_addroot_x = x; view->srv_addroot_y = cy;
+    view->srv_addroot_w = 170.0f; view->srv_addroot_h = 30.0f;
+    mt_draw_fill_round_rect(d, x, cy, 170.0f, 30.0f, 8.0f,
+                            view->hover_srv_addroot ? MT_PAL_HOVER
+                                                    : MT_PAL_SURFACE);
+    mt_draw_stroke_round_rect(d, x, cy, 170.0f, 30.0f, 8.0f,
+                              MT_PAL_BORDER, 1.0f);
+    mt_draw_text(d, "Add folder...", x + 18.0f, cy + 7.0f,
+                 150.0f, 16.0f, 12.5f, MT_PAL_TEXT, 0);
+    view->srv_delroot_x = x + 182.0f; view->srv_delroot_y = cy;
+    view->srv_delroot_w = 190.0f; view->srv_delroot_h = 30.0f;
+    mt_draw_fill_round_rect(d, x + 182.0f, cy, 190.0f, 30.0f, 8.0f,
+                            view->hover_srv_delroot ? MT_PAL_HOVER
+                                                    : MT_PAL_SURFACE);
+    mt_draw_stroke_round_rect(d, x + 182.0f, cy, 190.0f, 30.0f, 8.0f,
+                              MT_PAL_BORDER, 1.0f);
+    mt_draw_text(d, "Remove selected", x + 182.0f + 16.0f,
+                 cy + 7.0f, 170.0f, 16.0f, 12.5f, MT_PAL_TEXT, 0);
+    cy += 38.0f;
+
+    /* Step 4: the listener: toggle, port, and the Apply that
+     * writes listen/port/roots to tether.conf. */
+    cy = wizard_step_line(d, &steps[MT_STEP_LISTENER], x, cy, w);
+    view->srv_listen_x = x; view->srv_listen_y = cy;
+    view->srv_listen_w = 220.0f; view->srv_listen_h = 30.0f;
+    mt_draw_fill_round_rect(d, x, cy, 220.0f, 30.0f, 8.0f,
+                            view->hover_srv_listen ? MT_PAL_HOVER
+                                                   : MT_PAL_SURFACE);
+    mt_draw_stroke_round_rect(d, x, cy, 220.0f, 30.0f, 8.0f,
+                              MT_PAL_BORDER, 1.0f);
+    mt_draw_text(d, view->srv_listen_on ? "Listener: on"
+                                        : "Listener: off",
+                 x + 16.0f, cy + 7.0f, 200.0f, 16.0f, 12.5f,
+                 MT_PAL_TEXT, 0);
+    cy += 38.0f;
+    mt_draw_text(d, k_field_labels[MT_FIELD_SRV_PORT],
+                 x, cy, w, ROW_LABEL_H, 12.0f, MT_PAL_TEXT_DIM, 1);
+    cy += ROW_LABEL_H;
+    view->field_x[MT_FIELD_SRV_PORT] = x;
+    view->field_y[MT_FIELD_SRV_PORT] = cy;
+    view->field_w[MT_FIELD_SRV_PORT] = 220.0f;
+    view->field_h[MT_FIELD_SRV_PORT] = ROW_FIELD_H;
+    mt_draw_fill_round_rect(d, x, cy, 220.0f, ROW_FIELD_H, 8.0f,
+                            MT_PAL_FIELD);
+    mt_draw_stroke_round_rect(d, x, cy, 220.0f, ROW_FIELD_H, 8.0f,
+                              view->focus == MT_FIELD_SRV_PORT
+                                  ? MT_PAL_BORDER_FOCUS : MT_PAL_BORDER,
+                              1.0f);
+    {
+        char shown[16];
+        copy_str(shown, sizeof shown, view->srv_port);
+        if (view->focus == MT_FIELD_SRV_PORT) {
+            size_t n = strlen(shown);
+            if (n + 1 < sizeof shown) {
+                shown[n] = '|';
+                shown[n + 1] = '\0';
+            }
+        }
+        mt_draw_text(d, shown, x + 10.0f, cy + 7.0f, 200.0f,
+                     18.0f, 13.0f, MT_PAL_TEXT, 0);
+    }
+    cy += ROW_FIELD_H + ROW_GAP;
+    view->srv_apply_x = x; view->srv_apply_y = cy;
+    view->srv_apply_w = 210.0f; view->srv_apply_h = 34.0f;
+    mt_draw_fill_round_rect(d, x, cy, 210.0f, 34.0f, 8.0f,
+                            view->hover_srv_apply ? MT_PAL_ACCENT_HOVER
+                                                  : MT_PAL_ACCENT);
+    mt_draw_text(d, "Apply server setup", x + 22.0f, cy + 9.0f,
+                 180.0f, 18.0f, 13.0f, MT_PAL_ON_ACCENT, 1);
+    cy += 42.0f;
+    {
+        float sh2 = mt_measure_text(d, view->srv_status, w,
+                                    12.0f, 0);
+        if (sh2 < 15.0f) sh2 = 15.0f;
+        mt_draw_text(d, view->srv_status, x, cy, w, sh2 + 2.0f,
+                     12.0f, MT_PAL_ACCENT, 0);
+        cy += sh2 + 6.0f;
+    }
+
+    /* Step 5: the permission mode (informational; the rail
+     * owns the switch), then the verdict. */
+    cy = wizard_step_line(d, &steps[MT_STEP_PERMISSION_MODE],
+                          x, cy, w);
+    {
+        float vh = mt_measure_text(d, verdict.line, w, 12.5f, 0);
+        if (vh < 15.0f) vh = 15.0f;
+        mt_draw_text(d, verdict.line, x, cy, w, vh + 2.0f,
+                     12.5f, MT_PAL_ACCENT, 1);
+        cy += vh + SECTION_GAP;
+    }
+    return cy;
+}
+
 float mt_settings_paint(MtDraw *d, MtSettingsView *view,
                         float x, float y, float w, float h) {
     (void)h; /* the coordinator scrolls using the returned height */
@@ -1346,9 +1790,26 @@ float mt_settings_paint(MtDraw *d, MtSettingsView *view,
 
     mt_draw_text(d, "Settings", x, cy, w, 24.0f, 17.0f, MT_PAL_TEXT, 1);
     cy += 28.0f;
-    mt_draw_text(d, "Saved through the app config to tether-app.conf. "
-                    "The permission mode below is the server's and is "
-                    "shown read-only here.",
+    mt_draw_text(d, "Set up the tether in the five steps at the "
+                    "top of this page, then press Connect in the "
+                    "left rail. Everything below the steps, under "
+                    "Advanced, is the raw settings as stored.",
+                 x, cy, w, 32.0f, 12.0f, MT_PAL_TEXT_DIM, 0);
+    cy += 36.0f;
+
+    /* The setup wizard (face pass): the srvconf surface as
+     * five plain steps. It writes tether.conf through the same
+     * paths it always did; main.c reconnects a live local
+     * tether so the running server reads the new configuration. */
+    cy = paint_setup_wizard(d, view, x, cy, w);
+
+    mt_draw_text(d, "ADVANCED", x, cy, w, 16.0f, 11.0f,
+                 MT_PAL_TEXT_DIM, 1);
+    cy += 20.0f;
+    mt_draw_text(d, "The raw settings, saved through the app "
+                    "config to tether-app.conf. The permission "
+                    "mode below is the server's and is shown "
+                    "read-only here.",
                  x, cy, w, 32.0f, 12.0f, MT_PAL_TEXT_DIM, 0);
     cy += 36.0f;
 
@@ -1478,235 +1939,6 @@ float mt_settings_paint(MtDraw *d, MtSettingsView *view,
                      12.5f, MT_PAL_TEXT, 0);
     }
     cy += ROW_FIELD_H + SECTION_GAP;
-
-    /* Server setup (in-app setup): the surface over
-     * app/srvconf.c. Its actions write tether.conf at once
-     * (not through Save, which is tether-app.conf's), and
-     * main.c reconnects a live local tether so the running
-     * server reads the new configuration. The applied
-     * snapshot is re-read here, at paint, like the chat
-     * token's presence above: a hand edit to tether.conf
-     * shows up truthfully. */
-    srvconf_read(&view->srv_applied);
-    mt_draw_text(d, "SERVER SETUP", x, cy, w, 16.0f, 11.0f,
-                 MT_PAL_TEXT_DIM, 1);
-    cy += 20.0f;
-    {
-        char line[512];
-        snprintf(line, sizeof line,
-                 "Now: pairing token %s, listener %s, port %d, "
-                 "%d file root(s). Set everything here, then "
-                 "press Apply server setup (the token buttons "
-                 "act at once).",
-                 view->srv_applied.token_set ? "set" : "not set",
-                 view->srv_applied.listen_enabled ? "on" : "off",
-                 view->srv_applied.listen_port,
-                 view->srv_applied.file_root_count);
-        float ih = mt_measure_text(d, line, w, 12.0f, 0);
-        if (ih < 15.0f) ih = 15.0f;
-        mt_draw_text(d, line, x, cy, w, ih + 2.0f, 12.0f,
-                     MT_PAL_TEXT_DIM, 0);
-        cy += ih + 6.0f;
-    }
-    /* Pairing token: masked state, Generate (with the
-     * regeneration arm), the show-once box, Replace. */
-    mt_draw_text(d, "Server pairing token (tether.conf)",
-                 x, cy, w, ROW_LABEL_H, 12.0f, MT_PAL_TEXT_DIM, 1);
-    cy += ROW_LABEL_H;
-    mt_draw_text(d, view->srv_applied.token_set
-                     ? "Pairing token: set (the value is never "
-                       "shown from the file)"
-                     : "Pairing token: not set (the listener "
-                       "will not start without one)",
-                 x, cy, w, ROW_LABEL_H, 12.0f, MT_PAL_TEXT_DIM, 0);
-    cy += ROW_LABEL_H + 2.0f;
-    {
-        const char *label = !view->srv_applied.token_set
-                                ? "Generate token"
-                            : view->srv_token_armed
-                                ? "Confirm regenerate"
-                                : "Regenerate token";
-        view->srv_tokgen_x = x; view->srv_tokgen_y = cy;
-        view->srv_tokgen_w = 220.0f; view->srv_tokgen_h = 30.0f;
-        mt_draw_fill_round_rect(d, x, cy, 220.0f, 30.0f, 8.0f,
-                                view->hover_srv_tokgen ? MT_PAL_HOVER
-                                                       : MT_PAL_SURFACE);
-        mt_draw_stroke_round_rect(d, x, cy, 220.0f, 30.0f, 8.0f,
-                                  MT_PAL_BORDER, 1.0f);
-        mt_draw_text(d, label, x + 16.0f, cy + 7.0f, 200.0f,
-                     16.0f, 12.5f, MT_PAL_TEXT, 0);
-        cy += 38.0f;
-    }
-    if (view->srv_token_armed) {
-        const char *warn =
-            "A token is already set. A new one replaces it in "
-            "tether.conf and invalidates the old token for "
-            "every client that uses it.";
-        float wh = mt_measure_text(d, warn, w, 12.0f, 0);
-        if (wh < 15.0f) wh = 15.0f;
-        mt_draw_text(d, warn, x, cy, w, wh + 2.0f, 12.0f,
-                     MT_PAL_WARN, 0);
-        cy += wh + 6.0f;
-    }
-    if (view->srv_show_token_once) {
-        float ih = mt_measure_text(d, MT_SRV_TOKEN_ONCE_TEXT, w,
-                                   12.0f, 0);
-        if (ih < 15.0f) ih = 15.0f;
-        mt_draw_fill_round_rect(d, x, cy, w, 30.0f + ih + 10.0f,
-                                8.0f, MT_PAL_FIELD);
-        mt_draw_stroke_round_rect(d, x, cy, w, 30.0f + ih + 10.0f,
-                                  8.0f, MT_PAL_BORDER, 1.0f);
-        mt_draw_text(d, view->srv_token_once, x + 10.0f, cy + 7.0f,
-                     w - 20.0f, 18.0f, 13.0f, MT_PAL_TEXT, 1);
-        mt_draw_text(d, MT_SRV_TOKEN_ONCE_TEXT, x + 10.0f,
-                     cy + 32.0f, w - 20.0f, ih + 2.0f, 12.0f,
-                     MT_PAL_TEXT_DIM, 0);
-        cy += 30.0f + ih + 10.0f + ROW_GAP;
-    }
-    mt_draw_text(d, k_field_labels[MT_FIELD_SRV_TOKEN_REPLACE],
-                 x, cy, w, ROW_LABEL_H, 12.0f, MT_PAL_TEXT_DIM, 1);
-    cy += ROW_LABEL_H;
-    view->field_x[MT_FIELD_SRV_TOKEN_REPLACE] = x;
-    view->field_y[MT_FIELD_SRV_TOKEN_REPLACE] = cy;
-    view->field_w[MT_FIELD_SRV_TOKEN_REPLACE] = w;
-    view->field_h[MT_FIELD_SRV_TOKEN_REPLACE] = ROW_FIELD_H;
-    mt_draw_fill_round_rect(d, x, cy, w, ROW_FIELD_H, 8.0f, MT_PAL_FIELD);
-    mt_draw_stroke_round_rect(d, x, cy, w, ROW_FIELD_H, 8.0f,
-                              view->focus == MT_FIELD_SRV_TOKEN_REPLACE
-                                  ? MT_PAL_BORDER_FOCUS : MT_PAL_BORDER,
-                              1.0f);
-    {
-        char shown[260];
-        copy_str(shown, sizeof shown, view->srv_token_replace);
-        if (view->focus == MT_FIELD_SRV_TOKEN_REPLACE) {
-            size_t n = strlen(shown);
-            if (n + 1 < sizeof shown) {
-                shown[n] = '|';
-                shown[n + 1] = '\0';
-            }
-        }
-        mt_draw_text(d, shown, x + 10.0f, cy + 7.0f, w - 20.0f,
-                     18.0f, 13.0f, MT_PAL_TEXT, 0);
-    }
-    cy += ROW_FIELD_H + ROW_GAP;
-    view->srv_tokrep_x = x; view->srv_tokrep_y = cy;
-    view->srv_tokrep_w = 170.0f; view->srv_tokrep_h = 30.0f;
-    mt_draw_fill_round_rect(d, x, cy, 170.0f, 30.0f, 8.0f,
-                            view->hover_srv_tokrep ? MT_PAL_HOVER
-                                                   : MT_PAL_SURFACE);
-    mt_draw_stroke_round_rect(d, x, cy, 170.0f, 30.0f, 8.0f,
-                              MT_PAL_BORDER, 1.0f);
-    mt_draw_text(d, "Replace token", x + 18.0f, cy + 7.0f,
-                 150.0f, 16.0f, 12.5f, MT_PAL_TEXT, 0);
-    cy += 38.0f;
-    /* Listener toggle and port. */
-    mt_draw_text(d, "Tailnet listener (binds this machine's "
-                    "Tailscale address only)",
-                 x, cy, w, ROW_LABEL_H, 12.0f, MT_PAL_TEXT_DIM, 1);
-    cy += ROW_LABEL_H;
-    view->srv_listen_x = x; view->srv_listen_y = cy;
-    view->srv_listen_w = 220.0f; view->srv_listen_h = 30.0f;
-    mt_draw_fill_round_rect(d, x, cy, 220.0f, 30.0f, 8.0f,
-                            view->hover_srv_listen ? MT_PAL_HOVER
-                                                   : MT_PAL_SURFACE);
-    mt_draw_stroke_round_rect(d, x, cy, 220.0f, 30.0f, 8.0f,
-                              MT_PAL_BORDER, 1.0f);
-    mt_draw_text(d, view->srv_listen_on ? "Listener: on"
-                                        : "Listener: off",
-                 x + 16.0f, cy + 7.0f, 200.0f, 16.0f, 12.5f,
-                 MT_PAL_TEXT, 0);
-    cy += 38.0f;
-    mt_draw_text(d, k_field_labels[MT_FIELD_SRV_PORT],
-                 x, cy, w, ROW_LABEL_H, 12.0f, MT_PAL_TEXT_DIM, 1);
-    cy += ROW_LABEL_H;
-    view->field_x[MT_FIELD_SRV_PORT] = x;
-    view->field_y[MT_FIELD_SRV_PORT] = cy;
-    view->field_w[MT_FIELD_SRV_PORT] = 220.0f;
-    view->field_h[MT_FIELD_SRV_PORT] = ROW_FIELD_H;
-    mt_draw_fill_round_rect(d, x, cy, 220.0f, ROW_FIELD_H, 8.0f,
-                            MT_PAL_FIELD);
-    mt_draw_stroke_round_rect(d, x, cy, 220.0f, ROW_FIELD_H, 8.0f,
-                              view->focus == MT_FIELD_SRV_PORT
-                                  ? MT_PAL_BORDER_FOCUS : MT_PAL_BORDER,
-                              1.0f);
-    {
-        char shown[16];
-        copy_str(shown, sizeof shown, view->srv_port);
-        if (view->focus == MT_FIELD_SRV_PORT) {
-            size_t n = strlen(shown);
-            if (n + 1 < sizeof shown) {
-                shown[n] = '|';
-                shown[n + 1] = '\0';
-            }
-        }
-        mt_draw_text(d, shown, x + 10.0f, cy + 7.0f, 200.0f,
-                     18.0f, 13.0f, MT_PAL_TEXT, 0);
-    }
-    cy += ROW_FIELD_H + ROW_GAP;
-    /* File roots: the pending list, click to select. */
-    mt_draw_text(d, "File roots (folders the server's file "
-                    "tools may touch; none = the file tools "
-                    "refuse every call)",
-                 x, cy, w, ROW_LABEL_H, 12.0f, MT_PAL_TEXT_DIM, 1);
-    cy += ROW_LABEL_H;
-    view->srv_root_w = w;
-    view->srv_root_h = 26.0f;
-    if (view->srv_root_count == 0) {
-        mt_draw_text(d, "No file roots in the list.",
-                     x, cy, w, 16.0f, 12.0f, MT_PAL_TEXT_DIM, 0);
-        cy += 20.0f;
-    }
-    for (int i = 0; i < view->srv_root_count; i++) {
-        view->srv_root_x[i] = x;
-        view->srv_root_y[i] = cy;
-        mt_draw_fill_round_rect(d, x, cy, w, 26.0f, 6.0f,
-                                i == view->srv_root_selected
-                                    ? MT_PAL_FIELD : MT_PAL_SURFACE);
-        mt_draw_stroke_round_rect(d, x, cy, w, 26.0f, 6.0f,
-                                  i == view->srv_root_selected
-                                      ? MT_PAL_BORDER_FOCUS
-                                      : MT_PAL_BORDER,
-                                  1.0f);
-        mt_draw_text(d, view->srv_roots[i], x + 10.0f, cy + 5.0f,
-                     w - 20.0f, 16.0f, 12.0f, MT_PAL_TEXT, 0);
-        cy += 30.0f;
-    }
-    view->srv_addroot_x = x; view->srv_addroot_y = cy;
-    view->srv_addroot_w = 170.0f; view->srv_addroot_h = 30.0f;
-    mt_draw_fill_round_rect(d, x, cy, 170.0f, 30.0f, 8.0f,
-                            view->hover_srv_addroot ? MT_PAL_HOVER
-                                                    : MT_PAL_SURFACE);
-    mt_draw_stroke_round_rect(d, x, cy, 170.0f, 30.0f, 8.0f,
-                              MT_PAL_BORDER, 1.0f);
-    mt_draw_text(d, "Add folder...", x + 18.0f, cy + 7.0f,
-                 150.0f, 16.0f, 12.5f, MT_PAL_TEXT, 0);
-    view->srv_delroot_x = x + 182.0f; view->srv_delroot_y = cy;
-    view->srv_delroot_w = 190.0f; view->srv_delroot_h = 30.0f;
-    mt_draw_fill_round_rect(d, x + 182.0f, cy, 190.0f, 30.0f, 8.0f,
-                            view->hover_srv_delroot ? MT_PAL_HOVER
-                                                    : MT_PAL_SURFACE);
-    mt_draw_stroke_round_rect(d, x + 182.0f, cy, 190.0f, 30.0f, 8.0f,
-                              MT_PAL_BORDER, 1.0f);
-    mt_draw_text(d, "Remove selected", x + 182.0f + 16.0f,
-                 cy + 7.0f, 170.0f, 16.0f, 12.5f, MT_PAL_TEXT, 0);
-    cy += 38.0f;
-    /* Apply, then the section's status line. */
-    view->srv_apply_x = x; view->srv_apply_y = cy;
-    view->srv_apply_w = 210.0f; view->srv_apply_h = 34.0f;
-    mt_draw_fill_round_rect(d, x, cy, 210.0f, 34.0f, 8.0f,
-                            view->hover_srv_apply ? MT_PAL_ACCENT_HOVER
-                                                  : MT_PAL_ACCENT);
-    mt_draw_text(d, "Apply server setup", x + 22.0f, cy + 9.0f,
-                 180.0f, 18.0f, 13.0f, MT_PAL_ON_ACCENT, 1);
-    cy += 42.0f;
-    {
-        float sh2 = mt_measure_text(d, view->srv_status, w,
-                                    12.0f, 0);
-        if (sh2 < 15.0f) sh2 = 15.0f;
-        mt_draw_text(d, view->srv_status, x, cy, w, sh2 + 2.0f,
-                     12.0f, MT_PAL_ACCENT, 0);
-        cy += sh2 + SECTION_GAP;
-    }
 
     /* Save + Sign in buttons. */
     view->save_x = x; view->save_y = cy; view->save_w = 150.0f; view->save_h = 34.0f;

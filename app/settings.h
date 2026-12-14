@@ -162,6 +162,66 @@ int mt_settings_replace_chat_token(const char *value);
 /* The instruction text shown with the show-once token box. */
 extern const char MT_TOKEN_ONCE_TEXT[];
 
+/* ---------- setup wizard (face pass) ----------
+ * The Settings view's top section presents setup as five plain
+ * steps with honest status lines (JD's setup doctrine,
+ * 2026-12-14: everything is set up inside the app, then
+ * Connect). The model below is pure: it reads the applied
+ * server-setup snapshot (srvconf), the permission mode, and the
+ * app's live connection state, and produces the exact lines the
+ * view paints. It decides nothing and writes nothing; the
+ * controls under the step headings are the existing srvconf
+ * surface, unchanged. */
+
+typedef enum {
+    MT_STEP_SERVER = 0,
+    MT_STEP_TOKEN,
+    MT_STEP_FILE_ROOT,
+    MT_STEP_LISTENER,
+    MT_STEP_PERMISSION_MODE,
+    MT_STEP_COUNT
+} MtSetupStepId;
+
+typedef struct {
+    MtSetupStepId id;
+    int ok;           /* 1 when this step needs nothing more */
+    char title[48];   /* "Step 2: Pairing token" */
+    char line[384];   /* the status line, plain words */
+} MtSetupStep;
+
+typedef struct {
+    int config_ready; /* token set, listener on, a root chosen */
+    int ready;        /* config_ready and the server connected */
+    char line[512];   /* the verdict line the wizard ends with */
+} MtSetupVerdict;
+
+/* Fill the five step lines and the verdict. perm_mode may be
+ * NULL or unknown (perm_mode_known 0), in which case the
+ * server's default, ask-first, is what the line reports.
+ * server_version may be "" (not connected, or unknown).
+ * listen_host is this machine's tailnet address when the owner
+ * has one recorded (the remote_host setting); "" names it in
+ * words instead. */
+void mt_setup_steps(const MtSrvConf *srv, const char *perm_mode,
+                    int perm_mode_known, int server_connected,
+                    const char *server_version,
+                    const char *listen_host,
+                    MtSetupStep out[MT_STEP_COUNT],
+                    MtSetupVerdict *verdict);
+
+/* The Remote section's status line as a pure function of the
+ * selected transport and the live status text (face pass). The
+ * old line took remote.c's state unconditionally, so with the
+ * local agent selected it still announced "Remote chat is
+ * selected, but no endpoint is configured": a contradiction
+ * with the transport field directly above it, in JD's
+ * 2026-12-14 screenshot. Now: local selected says local is
+ * selected and remote is not in use; remote selected shows the
+ * live text unchanged. */
+void mt_settings_remote_status_line(const MtSettings *settings,
+                                    const char *live_text,
+                                    char *out, size_t out_len);
+
 /* Read permission_mode from a tether.conf at an explicit path
  * (the testable core) or from the server's data directory.
  * Returns 1 and fills out ("ask-first" / "always-allow") when the
@@ -454,6 +514,12 @@ typedef struct {
      * line reports "Stop the running turn before switching
      * transports". */
     int turn_running;
+    /* Setup wizard: the app's live connection state, kept
+     * current by main.c at every paint exactly like
+     * turn_running (face pass). server_version is the connected
+     * server's version string; empty when not connected. */
+    int server_connected;
+    char server_version[64];
     char token_replace[256]; /* paste buffer for Replace; never saved */
     char token_once[64];     /* the generated token, shown once */
     int show_token_once;     /* cleared on any save and by

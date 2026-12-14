@@ -731,6 +731,117 @@ int main(void) {
         CHECK(c == MT_SETTINGS_CLICK_SRV_PICK_ROOT);
     }
 
+    /* --- Setup wizard model (face pass) --- */
+    {
+        MtSrvConf srv;
+        MtSetupStep steps[MT_STEP_COUNT];
+        MtSetupVerdict verdict;
+
+        /* A fresh machine: nothing set, not connected, mode
+         * unknown (the server default is what the line must
+         * report). Steps 1-4 all need something; the verdict
+         * names every missing piece and nothing else. */
+        memset(&srv, 0, sizeof srv);
+        srv.listen_port = 8737;
+        mt_setup_steps(&srv, "", 0, 0, "", "", steps, &verdict);
+        CHECK(steps[MT_STEP_SERVER].ok == 0);
+        CHECK(strstr(steps[MT_STEP_SERVER].line,
+                     "Not connected yet") != NULL);
+        CHECK(steps[MT_STEP_TOKEN].ok == 0);
+        CHECK(steps[MT_STEP_FILE_ROOT].ok == 0);
+        CHECK(steps[MT_STEP_LISTENER].ok == 0);
+        CHECK(steps[MT_STEP_PERMISSION_MODE].ok == 1);
+        CHECK(strstr(steps[MT_STEP_PERMISSION_MODE].line,
+                     "Ask-first") != NULL);
+        CHECK(verdict.config_ready == 0);
+        CHECK(verdict.ready == 0);
+        CHECK(strstr(verdict.line, "Still to do:") != NULL);
+        CHECK(strstr(verdict.line, "pairing token") != NULL);
+        CHECK(strstr(verdict.line, "file folder") != NULL);
+        CHECK(strstr(verdict.line, "listener") != NULL);
+
+        /* Complete configuration, connected: ready, and the
+         * lines carry the facts (version, address and port). */
+        srv.token_set = 1;
+        srv.listen_enabled = 1;
+        srv.file_root_count = 1;
+        mt_setup_steps(&srv, "ask-first", 1, 1, "0.2.0",
+                       "100.78.168.24", steps, &verdict);
+        CHECK(steps[MT_STEP_SERVER].ok == 1);
+        CHECK(strstr(steps[MT_STEP_SERVER].line, "0.2.0") != NULL);
+        CHECK(steps[MT_STEP_TOKEN].ok == 1);
+        CHECK(strstr(steps[MT_STEP_TOKEN].line, "never shown")
+              != NULL);
+        CHECK(steps[MT_STEP_FILE_ROOT].ok == 1);
+        CHECK(steps[MT_STEP_LISTENER].ok == 1);
+        CHECK(strstr(steps[MT_STEP_LISTENER].line,
+                     "100.78.168.24:8737") != NULL);
+        CHECK(verdict.config_ready == 1);
+        CHECK(verdict.ready == 1);
+        CHECK(strstr(verdict.line, "You are ready") != NULL);
+        CHECK(strstr(verdict.line, "ask you first") != NULL);
+
+        /* Complete but not connected: the verdict is the one
+         * remaining act, in plain words. */
+        mt_setup_steps(&srv, "ask-first", 1, 0, "", "", steps,
+                       &verdict);
+        CHECK(verdict.config_ready == 1);
+        CHECK(verdict.ready == 0);
+        CHECK(strstr(verdict.line, "Setup is complete") != NULL);
+        CHECK(strstr(verdict.line, "Connect") != NULL);
+        /* No recorded tailnet address: the line names it in
+         * words instead of printing a blank. */
+        CHECK(strstr(steps[MT_STEP_LISTENER].line,
+                     "Tailscale address") != NULL);
+
+        /* Token only: the verdict names just what is missing. */
+        memset(&srv, 0, sizeof srv);
+        srv.listen_port = 8737;
+        srv.token_set = 1;
+        mt_setup_steps(&srv, "ask-first", 1, 0, "", "", steps,
+                       &verdict);
+        CHECK(strstr(verdict.line, "pairing token") == NULL);
+        CHECK(strstr(verdict.line, "file folder") != NULL);
+        CHECK(strstr(verdict.line, "listener") != NULL);
+
+        /* Always-allow is reported as itself, never dressed as
+         * ask-first, in both the step and the verdict. */
+        srv.listen_enabled = 1;
+        srv.file_root_count = 1;
+        mt_setup_steps(&srv, "always-allow", 1, 1, "0.2.0", "",
+                       steps, &verdict);
+        CHECK(strstr(steps[MT_STEP_PERMISSION_MODE].line,
+                     "Always-allow") != NULL);
+        CHECK(verdict.ready == 1);
+        CHECK(strstr(verdict.line, "without asking") != NULL);
+    }
+
+    /* --- Remote status line: consistent with the transport
+     * (face pass; JD's 2026-12-14 screenshot showed the field
+     * reading "local" while the line claimed remote chat was
+     * selected) --- */
+    {
+        MtSettings s;
+        char out[512];
+        const char *live =
+            "Remote chat is selected, but no endpoint is "
+            "configured. Set the target and a chat pairing "
+            "token in Settings, or switch back to the local "
+            "agent.";
+        memset(&s, 0, sizeof s);
+        snprintf(s.agent_transport, sizeof s.agent_transport,
+                 "local");
+        mt_settings_remote_status_line(&s, live, out, sizeof out);
+        CHECK(strstr(out, "local agent is selected") != NULL);
+        CHECK(strstr(out, "Remote chat is selected") == NULL);
+        snprintf(s.agent_transport, sizeof s.agent_transport,
+                 "remote");
+        mt_settings_remote_status_line(&s, live, out, sizeof out);
+        CHECK(strcmp(out, live) == 0);
+        mt_settings_remote_status_line(NULL, live, out, sizeof out);
+        CHECK(strstr(out, "local agent is selected") != NULL);
+    }
+
     printf("test_settings: %d checks, %d failures\n",
            g_checks, g_failures);
     return g_failures ? 1 : 0;
