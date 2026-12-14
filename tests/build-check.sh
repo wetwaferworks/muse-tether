@@ -102,6 +102,11 @@ else
 fi
 
 echo "== panels logic, native unit test =="
+# test_panels writes fixtures into /tmp/panels-test and assumes the
+# directory exists (a pre-existing harness fragility: its write_file
+# helper does not check fopen, so a missing directory segfaults the
+# test rather than failing it; noted in the Phase 3 report).
+mkdir -p /tmp/panels-test
 if gcc -std=c17 -Wall -Wextra -O2 -Iapp -o build/test_panels \
         tests/test_panels.c app/panels.c \
         && ./build/test_panels > build/test-panels-latest.log 2>&1; then
