@@ -330,6 +330,28 @@ static char g_status[1024] = "not connected";
  * when the server sent no listener line: shown as nothing, never
  * guessed (docs/integration-g.md section 4). */
 static char g_listener_status[128] = "";
+/* Phase 4 (F-01): the server's remote-input announcement state,
+ * parsed from input_status result text by tray.c's pure parser.
+ * Zeroed is MT_INPUT_UNKNOWN: the indicator claims nothing until
+ * the server itself reports a state. g_input_poll_inflight marks
+ * a poll-issued input_status call, whose result updates the
+ * indicator and tray without landing as a chat card. */
+static MtInputStatus g_input_status;
+static int g_input_poll_inflight = 0;
+
+static void input_status_set_unknown(void) {
+    mt_input_parse_status("", &g_input_status);
+    mt_tray_set_input_status(&g_input_status);
+}
+
+static void input_status_refresh_from(const char *text, int is_error) {
+    if (is_error) {
+        input_status_set_unknown();
+        return;
+    }
+    mt_input_parse_status(text ? text : "", &g_input_status);
+    mt_tray_set_input_status(&g_input_status);
+}
 static int g_busy = 0;        /* a tool call is in flight */
 static int g_shell_armed = 0; /* next Enter in the box is a shell command */
 static int g_updating = 0;
@@ -1066,6 +1088,11 @@ static void perm_mode_confirm(void) {
 
 static void perm_kill_switch(void) {
     if (perms_engage_kill_switch()) {
+        /* F-01: the tray and indicator follow the stop at once,
+         * without waiting for a poll the stopped server may
+         * never answer. */
+        g_input_status.kill_engaged = 1;
+        mt_tray_set_input_status(&g_input_status);
         char path[1200], note[1500];
         perms_data_path(path, sizeof path, "tether.stop");
         snprintf(note, sizeof note,
@@ -1387,6 +1414,8 @@ static void on_connect_click(void) {
         g_busy = 0;
         g_shell_armed = 0;
         g_listener_status[0] = '\0';
+        g_input_poll_inflight = 0;
+        input_status_set_unknown(); /* unreachable: unknown, not idle */
         set_status("not connected");
         add_message(KIND_TETHER, "Tether",
                     "Disconnected. The tether server was stopped; "
@@ -2011,6 +2040,39 @@ static void paint(void) {
                          360.0f);
     }
 
+    /* Phase 4 (F-01): the persistent remote-input banner, drawn
+     * last so nothing can cover it: a full-width strip directly
+     * under the title bar whenever the view-model says visible
+     * (live, yielded, stopped, or unknown). Idle is absent, per
+     * the map's persistent-while-acting wording. Input control
+     * is never silent and never invisible while it acts. */
+    {
+        MtInputIndicator ind;
+        mt_input_indicator_model(&g_input_status, &ind);
+        /* The quiet unknown strip shows while connected (the
+         * server is reachable but has not reported, or its answer
+         * could not be read). While disconnected the STATUS line
+         * already says so, and the tray label names the unknown
+         * input state; a banner then would only cover the rail. */
+        if (ind.visible && (ind.level != 1 || g_tstate == 2)) {
+            MtColor fill = COL_CARD;
+            MtColor fg = COL_DIM;
+            if (ind.level == 2 || ind.level == 4) {
+                fill = COL_CLOSE_HOVER;
+                fg = COL_WHITE;
+            } else if (ind.level == 3) {
+                fill = COL_ACCENT;
+                fg = COL_WHITE;
+            }
+            mt_draw_fill_rect(g_draw, 0, TITLE_H, W, 30.0f, fill);
+            mt_draw_text(g_draw, ind.text, PAD, TITLE_H + 3.0f,
+                         W - PAD * 2, 15.0f, 13.0f, fg, 1);
+            if (ind.detail[0])
+                mt_draw_text(g_draw, ind.detail, PAD, TITLE_H + 17.0f,
+                             W - PAD * 2, 12.0f, 10.5f, fg, 0);
+        }
+    }
+
     mt_draw_end(g_draw);
 }
 
@@ -2426,6 +2488,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         snprintf(st, sizeof st, "connected\nserver: %s %s",
                                  info->server_name, info->server_version);
                         set_status(st);
+                        g_input_poll_inflight = 0; /* a new
+                            connection supersedes any poll a stale
+                            result could still be carrying */
                         g_listener_status[0] = '\0'; /* fills from
                             the first machine_status result */
                         char card[512];
@@ -2466,8 +2531,21 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     perms_allow_once_finish(&g_once_entry);
                 if (res->generation == g_gen && g_tstate == 2) {
                     g_busy = 0;
-                    add_message(KIND_TOOL, res->tool,
-                                res->text ? res->text : "");
+                    /* Phase 4 (F-01): every input_status result
+                     * refreshes the announcement indicator and the
+                     * tray. A poll-issued result does so silently
+                     * (no card); a result the user asked for by
+                     * clicking the tool keeps its card. */
+                    int input_poll = 0;
+                    if (strcmp(res->tool, "input_status") == 0) {
+                        input_poll = g_input_poll_inflight;
+                        g_input_poll_inflight = 0;
+                        input_status_refresh_from(res->text,
+                                                  res->is_error);
+                    }
+                    if (!input_poll)
+                        add_message(KIND_TOOL, res->tool,
+                                    res->text ? res->text : "");
                     /* A shell_exec refusal writes a fresh log
                      * entry; poll now so its prompt card lands
                      * at once, not up to 2 s later. */
@@ -2522,6 +2600,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     sync_perm_cards();
                     refresh();
                 }
+                /* Phase 4 (F-01): poll input_status on the same
+                 * 2 s cadence, through the same connection, only
+                 * when no call is in flight (the wire is one call
+                 * at a time; a busy window simply skips a beat,
+                 * and the indicator keeps its last honest state). */
+                if (g_tstate == 2 && !g_busy &&
+                    !g_input_poll_inflight &&
+                    tether_call("input_status", "{}") == 0) {
+                    g_busy = 1;
+                    g_input_poll_inflight = 1;
+                }
                 return 0;
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -2534,6 +2623,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_busy = 0;
                 g_shell_armed = 0;
                 g_listener_status[0] = '\0';
+                g_input_poll_inflight = 0;
+                input_status_set_unknown();
                 set_status("the tether server stopped\n"
                            "Press Connect to start it again.");
                 add_message(KIND_TETHER, "Tether",
@@ -2862,6 +2953,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (LOWORD(wp) == MT_TRAY_CMD_TOGGLE_WINDOW) {
                 if (IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_HIDE);
                 else { ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd); }
+                return 0;
+            }
+            if (LOWORD(wp) == MT_TRAY_CMD_PANIC_STOP) {
+                /* Phase 4 F-01 (U-13): the tray panic stop. It is
+                 * the rail kill switch's own action (writes
+                 * tether.stop, journals, and says so in a card):
+                 * one home, one mechanism, no second stop path. */
+                perm_kill_switch();
                 return 0;
             }
             if (LOWORD(wp) == MT_TRAY_CMD_QUIT) {
