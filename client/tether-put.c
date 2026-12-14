@@ -15,10 +15,10 @@
  * answers transfer_finish with "verified: yes".
  *
  * Pure C17, libc + POSIX sockets only. It reuses the server's
- * in-house JSON and SHA-256 (../server/json.c, ../server/sha256.c)
- * and the base64 helpers in ../server/transfer.c is NOT linked:
- * the small encoder is duplicated here so the client stays a
- * standalone bench tool with no server state.
+ * in-house JSON and SHA-256 (../server/json.c, ../server/sha256.c).
+ * server/transfer.c is NOT linked (it carries server-side state);
+ * the small base64 encoder is duplicated here so the client stays
+ * a standalone bench tool.
  *
  * Usage:
  *   tether-put --host <addr> --port <n> --token <pairing token>
