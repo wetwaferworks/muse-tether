@@ -8,6 +8,14 @@
 
 #include "core.h"
 
+/* Maximum length of one JSON-RPC request line, in bytes, on any
+ * transport. A longer line is consumed to its newline, answered
+ * with a clean JSON-RPC error, and never parsed or dispatched
+ * (code review 2026-12-13, Finding 2). The pattern is chatd's
+ * CHATD_LINE_MAX (server/chatd.h), applied to the MCP readers in
+ * main.c and listener.c, which previously grew without bound. */
+#define TETHER_LINE_MAX (1024 * 1024) /* 1 MiB */
+
 /* Response sink: called once per response line (no trailing
  * newline in `line`; the sink adds its transport's framing). */
 typedef void (*TetherEmitFn)(void *ctx, const char *line);

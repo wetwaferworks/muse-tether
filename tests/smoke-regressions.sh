@@ -100,6 +100,133 @@ else
     fail "journal file exists (Finding 1)"
 fi
 
+# =====================================================================
+# Finding 2: deep nesting and overlong lines are clean errors,
+# never a crash, on stdio and on the listener (pre-auth)
+# =====================================================================
+# The reviewer's exact attack: a 200,000-deep nested-array line.
+# On stdio it is followed by initialize and ping on the SAME
+# stream: both must still answer.
+python3 -c 'import sys; sys.stdout.write("[" * 200000 + "\n")' \
+    > "$WORK/attack2.txt"
+printf '%s\n%s\n' "$INIT" \
+    '{"jsonrpc":"2.0","id":9,"method":"ping"}' >> "$WORK/attack2.txt"
+OUT2="$("$BIN" < "$WORK/attack2.txt" 2>/dev/null)"
+check "deep nesting answered with a parse error" "$OUT2" '"code":-32700'
+check "parse error names the depth cap" "$OUT2" 'nested too deeply'
+check "server still serves initialize after the attack" "$OUT2" \
+    '"name":"muse-tether"'
+check "server still answers ping after the attack" "$OUT2" '"id":9'
+
+# An overlong line (> 1 MiB) on stdio: clean error, still serving.
+python3 -c 'import sys; sys.stdout.write("x" * 1100000 + "\n")' \
+    > "$WORK/attack2b.txt"
+printf '%s\n' '{"jsonrpc":"2.0","id":10,"method":"ping"}' \
+    >> "$WORK/attack2b.txt"
+OUT2B="$("$BIN" < "$WORK/attack2b.txt" 2>/dev/null)"
+check "overlong stdio line answered with an error" "$OUT2B" \
+    '"code":-32600'
+check "overlong error names the limit" "$OUT2B" \
+    'exceeds the 1 MiB limit'
+check "server still answers ping after the overlong line" "$OUT2B" \
+    '"id":10'
+
+# The same two attacks as the unauthenticated first line on the
+# listener, then a proper authenticated session on a third
+# connection: the span must still be alive and serving.
+HOME2="$WORK/home2"
+mkdir -p "$HOME2"
+TOKEN2="regressions-pairing-token"
+PORT2="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+printf 'listen=on\nlisten_port=%s\npairing_token=%s\n' "$PORT2" \
+    "$TOKEN2" > "$HOME2/tether.conf"
+FIFO2="$WORK/stdio2.fifo"
+mkfifo "$FIFO2"
+SRV2_PID=""
+MUSE_TETHER_HOME="$HOME2" MUSE_TETHER_LISTEN_ADDR=127.0.0.1 \
+MUSE_TETHER_PERMISSION_MODE=ask-first \
+    "$BIN" < "$FIFO2" > "$WORK/server2-stdout.log" 2>&1 &
+SRV2_PID=$!
+exec 8>"$FIFO2"
+i=0
+LISTENING2=""
+while [ $i -lt 50 ]; do
+    if [ -f "$HOME2/tether.journal" ]; then
+        LISTENING2="$(cat "$HOME2/tether.journal")"
+        case "$LISTENING2" in *listening*) break ;; esac
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+check "listener up for the Finding 2 attacks" "$LISTENING2" 'listening'
+
+cat > "$WORK/drive2.py" <<'PYEOF'
+import os, socket
+
+port = int(os.environ["REG_PORT"])
+token = os.environ["REG_TOKEN"]
+
+def connect():
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    s.settimeout(10)
+    return s, s.makefile("rb")
+
+def read(f):
+    try:
+        data = f.readline()
+    except (socket.timeout, TimeoutError):
+        return "<timeout>"
+    if not data:
+        return "<eof>"
+    return data.decode("utf-8", "replace").strip()
+
+# 1. Deep nesting as the first line, before authentication.
+s, f = connect()
+s.sendall(b"[" * 200000 + b"\n")
+print("DEEP_REPLY " + read(f))
+print("DEEP_AFTER " + read(f))
+s.close()
+
+# 2. Overlong first line, before authentication.
+s, f = connect()
+s.sendall(b"x" * 1100000 + b"\n")
+print("LONG_REPLY " + read(f))
+print("LONG_AFTER " + read(f))
+s.close()
+
+# 3. A proper session: the server survived both attacks.
+s, f = connect()
+s.sendall(('{"jsonrpc":"2.0","id":1,"method":"tether/auth",'
+           '"params":{"token":"%s"}}\n' % token).encode())
+print("AUTH_REPLY " + read(f))
+s.sendall(b'{"jsonrpc":"2.0","id":2,"method":"tools/call",'
+          b'"params":{"name":"machine_status","arguments":{}}}\n')
+print("MACHINE_REPLY " + read(f))
+s.close()
+PYEOF
+
+OUT2W="$(REG_PORT="$PORT2" REG_TOKEN="$TOKEN2" \
+    python3 "$WORK/drive2.py" 2>&1)"
+echo "$OUT2W"
+check "listener deep-nesting first line gets an error reply" \
+    "$OUT2W" 'DEEP_REPLY {"jsonrpc":"2.0","id":null,"error"'
+check "listener drops the deep-nesting connection" "$OUT2W" \
+    'DEEP_AFTER <eof>'
+check "listener overlong first line gets an error reply" \
+    "$OUT2W" 'LONG_REPLY {"jsonrpc":"2.0","id":null,"error":{"code":-32600'
+check "listener drops the overlong connection" "$OUT2W" \
+    'LONG_AFTER <eof>'
+check "listener still authenticates after both attacks" \
+    "$OUT2W" 'AUTH_REPLY {"jsonrpc":"2.0","id":1,"result":{"authenticated":true}}'
+check "listener still serves after both attacks" "$OUT2W" \
+    'MACHINE_REPLY {"jsonrpc":"2.0","id":2,"result"'
+if [ -f "$HOME2/tether.journal" ]; then
+    check "overlong listener line journaled" \
+        "$(cat "$HOME2/tether.journal")" 'line too long'
+fi
+exec 8>&-
+if [ -n "$SRV2_PID" ]; then kill "$SRV2_PID" 2>/dev/null; fi
+
 echo "---"
 if [ "$FAILURES" -eq 0 ]; then
     echo "SMOKE-REGRESSIONS: all checks passed"

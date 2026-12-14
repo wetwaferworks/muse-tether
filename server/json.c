@@ -266,9 +266,19 @@ static char *parse_string_raw(Parser *ps) {
     return sb.buf; /* caller owns */
 }
 
-static Json *parse_value(Parser *ps);
+/* Maximum nesting depth the parser accepts. JSON-RPC messages
+ * nest a handful of levels; the cap exists because this parser is
+ * recursive and reads untrusted lines (on the listener, before
+ * authentication). Past the cap the parse fails with an error:
+ * it must never take the process down (code review 2026-12-13,
+ * Finding 2: a 200,000-deep nested array segfaulted the server
+ * on both transports). The cap also bounds json_free's
+ * recursion, since trees only come from this parser. */
+#define JSON_MAX_DEPTH 64
 
-static Json *parse_object(Parser *ps) {
+static Json *parse_value(Parser *ps, int depth);
+
+static Json *parse_object(Parser *ps, int depth) {
     Json *obj = json_new(JSON_OBJECT);
     if (!obj) return NULL;
     ps->p++; /* { */
@@ -282,7 +292,7 @@ static Json *parse_object(Parser *ps) {
         skip_ws(ps);
         if (*ps->p != ':') { parse_fail(ps, "expected ':'"); free(key); json_free(obj); return NULL; }
         ps->p++;
-        Json *child = parse_value(ps);
+        Json *child = parse_value(ps, depth + 1);
         if (!child) { free(key); json_free(obj); return NULL; }
         if (!json_push(obj, key, child)) { free(key); json_free(child); json_free(obj); return NULL; }
         skip_ws(ps);
@@ -294,14 +304,14 @@ static Json *parse_object(Parser *ps) {
     }
 }
 
-static Json *parse_array(Parser *ps) {
+static Json *parse_array(Parser *ps, int depth) {
     Json *arr = json_new(JSON_ARRAY);
     if (!arr) return NULL;
     ps->p++; /* [ */
     skip_ws(ps);
     if (*ps->p == ']') { ps->p++; return arr; }
     for (;;) {
-        Json *child = parse_value(ps);
+        Json *child = parse_value(ps, depth + 1);
         if (!child) { json_free(arr); return NULL; }
         if (!json_push(arr, NULL, child)) { json_free(child); json_free(arr); return NULL; }
         skip_ws(ps);
@@ -313,11 +323,16 @@ static Json *parse_array(Parser *ps) {
     }
 }
 
-static Json *parse_value(Parser *ps) {
+static Json *parse_value(Parser *ps, int depth) {
     skip_ws(ps);
     char c = *ps->p;
-    if (c == '{') return parse_object(ps);
-    if (c == '[') return parse_array(ps);
+    if (c == '{' || c == '[') {
+        if (depth >= JSON_MAX_DEPTH) {
+            parse_fail(ps, "JSON nested too deeply");
+            return NULL;
+        }
+        return c == '{' ? parse_object(ps, depth) : parse_array(ps, depth);
+    }
     if (c == '"') {
         Json *v = json_new(JSON_STRING);
         if (!v) return NULL;
@@ -355,7 +370,7 @@ Json *json_parse(const char *text, char *errbuf, size_t errbuf_len) {
     if (errbuf && errbuf_len) errbuf[0] = '\0';
     if (!text) return NULL;
     Parser ps = { text, errbuf, errbuf_len };
-    Json *v = parse_value(&ps);
+    Json *v = parse_value(&ps, 0);
     if (!v) return NULL;
     skip_ws(&ps);
     if (*ps.p != '\0') {

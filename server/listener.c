@@ -210,17 +210,25 @@ static void emit_socket(void *ctx, const char *line) {
 
 /* Buffered line reader over a socket. Returns a malloc'd line
  * without its terminator (a trailing '\r' is stripped), or NULL
- * at end of stream with nothing pending. */
+ * at end of stream with nothing pending. A line over
+ * TETHER_LINE_MAX is consumed to its newline and returned as a
+ * capped prefix with r->too_long set; the caller answers with a
+ * clean JSON-RPC error and never dispatches it (the chatd
+ * pattern, server/chatd.c; code review 2026-12-13, Finding 2:
+ * this reader previously grew without bound). */
 typedef struct {
     SockFd sock;
     char buf[4096];
     size_t pos;
     size_t len;
     int eof;
+    int too_long;
 } SockReader;
 
 static char *reader_line(SockReader *r) {
     size_t cap = 4096, len = 0;
+    int overflow = 0;
+    r->too_long = 0;
     char *out = (char *)malloc(cap);
     if (!out) return NULL;
     for (;;) {
@@ -243,7 +251,12 @@ static char *reader_line(SockReader *r) {
             if (c == '\n') {
                 if (len && out[len - 1] == '\r') len--;
                 out[len] = '\0';
+                r->too_long = overflow;
                 return out;
+            }
+            if (len >= TETHER_LINE_MAX) {
+                overflow = 1;
+                continue; /* consume to the newline, keep nothing more */
             }
             if (len + 2 > cap) {
                 cap *= 2;
@@ -257,12 +270,13 @@ static char *reader_line(SockReader *r) {
             out[len++] = c;
         }
     }
-    if (len == 0) {
+    if (len == 0 && !overflow) {
         free(out);
         return NULL;
     }
-    if (out[len - 1] == '\r') len--;
+    if (len && out[len - 1] == '\r') len--;
     out[len] = '\0';
+    r->too_long = overflow;
     return out;
 }
 
@@ -365,14 +379,29 @@ static void serve_client(TetherConfig *cfg, SockFd client, const char *peer) {
 
     char *first = reader_line(&reader);
     if (first) {
-        if (authenticate(cfg, client, first)) {
+        if (reader.too_long) {
+            /* An overlong first line is answered and dropped
+             * without ever reaching authentication (Finding 2). */
+            send_error_line(client, NULL, -32600,
+                            "request line exceeds the 1 MiB limit; "
+                            "the line was discarded");
+            tether_journal(cfg, "listener", "line too long",
+                           "connection dropped");
+        } else if (authenticate(cfg, client, first)) {
             tether_journal(cfg, "listener", "auth ok", peer);
             char *line;
             int done = 0;
             while (!done && (line = reader_line(&reader)) != NULL) {
-                if (line[0] != '\0')
+                if (reader.too_long) {
+                    send_error_line(client, NULL, -32600,
+                                    "request line exceeds the 1 MiB "
+                                    "limit; the line was discarded");
+                    tether_journal(cfg, "listener", "line too long",
+                                   "line discarded, still serving");
+                } else if (line[0] != '\0') {
                     done = tether_dispatch_line(cfg, "tailnet", line,
                                                 emit_socket, &client);
+                }
                 free(line);
             }
         } else {

@@ -32,7 +32,11 @@ struct Json {
 };
 
 /* Parse a NUL-terminated JSON document. Returns NULL on error and, when
- * errbuf is given, writes a short human-readable reason there. */
+ * errbuf is given, writes a short human-readable reason there.
+ * Nesting deeper than JSON_MAX_DEPTH (json.c) is an error, never a
+ * crash: the parser is recursive, and it faces untrusted input on
+ * the tailnet listener before authentication (code review
+ * 2026-12-13, Finding 2). */
 Json *json_parse(const char *text, char *errbuf, size_t errbuf_len);
 void json_free(Json *value);
 

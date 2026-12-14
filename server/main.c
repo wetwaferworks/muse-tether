@@ -21,9 +21,16 @@
 
 static TetherConfig g_cfg;
 
-/* Portable line reader (getline is not in MSVC's CRT). */
-static char *read_line(FILE *in) {
+/* Portable line reader (getline is not in MSVC's CRT). A line
+ * over TETHER_LINE_MAX is consumed to its newline, reported via
+ * *too_long, and returned as a capped prefix the caller drops
+ * without dispatching (the chatd pattern, server/chatd.c; code
+ * review 2026-12-13, Finding 2: this reader previously grew
+ * without bound). */
+static char *read_line(FILE *in, int *too_long) {
+    *too_long = 0;
     size_t cap = 4096, len = 0;
+    int overflow = 0;
     char *buf = (char *)malloc(cap);
     if (!buf) return NULL;
     int c;
@@ -31,6 +38,10 @@ static char *read_line(FILE *in) {
     while ((c = fgetc(in)) != EOF) {
         any = 1;
         if (c == '\n') break;
+        if (len >= TETHER_LINE_MAX) {
+            overflow = 1;
+            continue; /* consume to the newline, keep nothing more */
+        }
         if (len + 2 > cap) {
             cap *= 2;
             char *next = (char *)realloc(buf, cap);
@@ -45,6 +56,7 @@ static char *read_line(FILE *in) {
     }
     if (len && buf[len - 1] == '\r') len--;
     buf[len] = '\0';
+    *too_long = overflow;
     return buf;
 }
 
@@ -64,11 +76,24 @@ int main(void) {
      * the listener itself and never stops the stdio transport. */
     tether_listener_start(&g_cfg);
     char *line;
-    while ((line = read_line(stdin)) != NULL) {
+    int too_long = 0;
+    while ((line = read_line(stdin, &too_long)) != NULL) {
         int done = 0;
-        if (line[0] != '\0')
+        if (too_long) {
+            /* Overlong line: already consumed to its newline by
+             * the reader. Answer with a clean JSON-RPC error and
+             * keep serving (Finding 2). */
+            emit_stdout(NULL,
+                        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":"
+                        "{\"code\":-32600,\"message\":\"request line "
+                        "exceeds the 1 MiB limit; the line was "
+                        "discarded\"}}");
+            tether_journal(&g_cfg, "server", "line too long",
+                           "stdio line discarded, still serving");
+        } else if (line[0] != '\0') {
             done = tether_dispatch_line(&g_cfg, "stdio", line,
                                         emit_stdout, NULL);
+        }
         free(line);
         if (done) break;
     }
