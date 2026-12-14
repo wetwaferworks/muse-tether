@@ -31,7 +31,7 @@ mkdir -p build
 
 echo "== server, native =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/tether-server \
-        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/json.c server/dispatch.c server/listener.c; then
+        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/json.c server/dispatch.c server/listener.c; then
     pass "server builds natively, warning-clean"
 else
     fail "server native build"
@@ -49,6 +49,12 @@ else
     fail "tool suite smoke test (see build/smoke-tools-latest.log)"
 fi
 
+if ./tests/smoke-hands.sh ./build/tether-server > build/smoke-hands-latest.log 2>&1; then
+    pass "server-hands smoke test ($(grep -c '^PASS' build/smoke-hands-latest.log) checks)"
+else
+    fail "server-hands smoke test (see build/smoke-hands-latest.log)"
+fi
+
 if ./tests/smoke-listener.sh ./build/tether-server > build/smoke-listener-latest.log 2>&1; then
     pass "listener smoke test ($(grep -c '^PASS' build/smoke-listener-latest.log) checks)"
 else
@@ -57,7 +63,7 @@ fi
 
 echo "== server, Windows cross-compile =="
 if "$MG" -std=c17 -Wall -Wextra -O2 -o build/tether-server.exe \
-        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/json.c server/dispatch.c server/listener.c -lws2_32 -liphlpapi -lgdi32 -luser32; then
+        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/json.c server/dispatch.c server/listener.c -lws2_32 -liphlpapi -lgdi32 -luser32; then
     pass "server cross-compiles for Windows, warning-clean"
 else
     fail "server Windows cross-compile"
