@@ -125,6 +125,10 @@ int tether_config_load(TetherConfig *cfg) {
     cfg->pairing_token[0] = '\0';
     cfg->file_root_count = 0;
     cfg->build_count = 0;
+    cfg->browser_downloads_root[0] = '\0';
+    cfg->browser_downloads_is_root = 0;
+    cfg->browser_exe[0] = '\0';
+    cfg->browser_profile_count = 0;
 
     /* tether.conf: key=value lines (docs/PHASE2.md section 2.3). */
     FILE *f = fopen(cfg->conf_path, "r");
@@ -146,6 +150,26 @@ int tether_config_load(TetherConfig *cfg) {
                     copy_str(cfg->file_roots[cfg->file_root_count],
                              TETHER_PATH_MAX, val);
                     cfg->file_root_count++;
+                }
+            } else if (strcmp(key, "browser_downloads_root") == 0) {
+                /* F-13: kept raw here; canonicalized below, with
+                 * the file roots, and appended to them there. */
+                if (*val)
+                    copy_str(cfg->browser_downloads_root,
+                             TETHER_PATH_MAX, val);
+            } else if (strcmp(key, "browser_exe") == 0) {
+                if (*val)
+                    copy_str(cfg->browser_exe, TETHER_PATH_MAX, val);
+            } else if (strncmp(key, "browser_profile.", 16) == 0 && key[16]) {
+                /* F-12: browser_profile.<name>=<user-data dir>.
+                 * Name validity is browser.c's check, applied at
+                 * lookup time; an empty dir is not a profile. */
+                if (*val && cfg->browser_profile_count < TETHER_MAX_PROFILES) {
+                    TetherBrowserProfile *p =
+                        &cfg->browser_profiles[cfg->browser_profile_count];
+                    copy_str(p->name, sizeof p->name, key + 16);
+                    copy_str(p->user_data_dir, TETHER_PATH_MAX, val);
+                    cfg->browser_profile_count++;
                 }
             } else if (strncmp(key, "build.", 6) == 0 && key[6]) {
                 if (*val && cfg->build_count < TETHER_MAX_BUILDS) {
@@ -181,6 +205,13 @@ int tether_config_load(TetherConfig *cfg) {
                   "# means the file tools refuse every call.\n"
                   "# build.<name>=<command line>: a named build the\n"
                   "# run_build tool may run, e.g. build.app=build.bat\n"
+                  "# browser_downloads_root=<dir>: where the browser\n"
+                  "# downloads files (F-13). It joins the file roots\n"
+                  "# above, so list_dir/read_file reach downloads.\n"
+                  "# browser_exe=<path>: the browser program the\n"
+                  "# browser_open tool launches (F-11).\n"
+                  "# browser_profile.<name>=<user-data dir>: a named\n"
+                  "# browser profile (F-12), isolated per name.\n"
                   "# listen=off (default) or on: the tailnet listener.\n"
                   "# It binds the machine's Tailscale address only and\n"
                   "# requires pairing_token below (no spaces in it).\n"
@@ -203,6 +234,32 @@ int tether_config_load(TetherConfig *cfg) {
             }
         }
         cfg->file_root_count = kept;
+    }
+
+    /* F-13: canonicalize the downloads root and append it to the
+     * file roots when a slot remains and it is not already a root.
+     * A root that cannot be resolved confers no access (fail
+     * closed), and a full root table is reported by browser_status
+     * through browser_downloads_is_root, never silently widened. */
+    if (cfg->browser_downloads_root[0]) {
+        char canon[TETHER_PATH_MAX];
+        if (tether_canonicalize(cfg->browser_downloads_root, canon,
+                                sizeof canon)) {
+            copy_str(cfg->browser_downloads_root, TETHER_PATH_MAX, canon);
+            int already = 0;
+            for (int i = 0; i < cfg->file_root_count; i++)
+                if (strcmp(cfg->file_roots[i], canon) == 0) already = 1;
+            if (already) {
+                cfg->browser_downloads_is_root = 1;
+            } else if (cfg->file_root_count < TETHER_MAX_ROOTS) {
+                copy_str(cfg->file_roots[cfg->file_root_count],
+                         TETHER_PATH_MAX, canon);
+                cfg->file_root_count++;
+                cfg->browser_downloads_is_root = 1;
+            }
+        } else {
+            cfg->browser_downloads_root[0] = '\0';
+        }
     }
 
     /* Environment override wins (used by tests and one-off runs). */

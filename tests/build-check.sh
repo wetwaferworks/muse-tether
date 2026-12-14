@@ -31,7 +31,7 @@ mkdir -p build
 
 echo "== server, native =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/tether-server \
-        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/sha256.c server/input.c server/json.c server/dispatch.c server/listener.c; then
+        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/browser.c server/sha256.c server/input.c server/json.c server/dispatch.c server/listener.c; then
     pass "server builds natively, warning-clean"
 else
     fail "server native build"
@@ -119,7 +119,7 @@ fi
 
 echo "== server, Windows cross-compile =="
 if "$MG" -std=c17 -Wall -Wextra -O2 -o build/tether-server.exe \
-        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/sha256.c server/input.c server/json.c server/dispatch.c server/listener.c -lws2_32 -liphlpapi -lgdi32 -luser32; then
+        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/browser.c server/sha256.c server/input.c server/json.c server/dispatch.c server/listener.c -lws2_32 -liphlpapi -lgdi32 -luser32; then
     pass "server cross-compiles for Windows, warning-clean"
 else
     fail "server Windows cross-compile"
@@ -206,6 +206,16 @@ else
     fail "Phase 4 app surfaces native test (see build/test-surfaces-latest.log)"
 fi
 
+echo "== browser tools + U-07 panel, native unit test =="
+if gcc -std=c17 -Wall -Wextra -O2 -Iapp -o build/test_browser \
+        tests/test_browser.c server/browser.c app/browser_panel.c \
+        app/config.c server/core.c server/json.c \
+        && ./build/test_browser > build/test-browser-latest.log 2>&1; then
+    pass "browser tools native test ($(grep -c '^PASS' build/test-browser-latest.log) checks)"
+else
+    fail "browser tools native test (see build/test-browser-latest.log)"
+fi
+
 echo "== voice matcher, native unit test =="
 if gcc -std=c17 -Wall -Wextra -O2 -I app -o build/test_voice \
         tests/test_voice.c app/voice_match.c \
@@ -221,7 +231,7 @@ if "$MG" -std=c17 -Wall -Wextra -O2 -mwindows -municode \
         app/main.c app/tether.c app/update.c app/config.c app/agent.c \
         app/session.c app/image.c app/panels.c app/perms.c \
         app/voice.c app/voice_match.c app/settings.c app/draw_d2d.c \
-        app/palette_file.c app/keys.c app/account.c app/tray.c \
+        app/palette_file.c app/keys.c app/account.c app/tray.c app/browser_panel.c \
         server/json.c server/core.c \
         -ld2d1 -ldwrite -ldwmapi -lole32 -luser32 -lgdi32 -lwindowscodecs -lcomdlg32 -lshell32 -ladvapi32; then
     pass "app cross-compiles for Windows, warning-clean"
