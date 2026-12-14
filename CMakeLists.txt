@@ -13,7 +13,9 @@ add_executable(tether-server
     server/screen.c
     server/json.c
     server/dispatch.c
-    server/listener.c)
+    server/listener.c
+    server/transfer.c
+    server/sha256.c)
 if(WIN32)
     # Winsock + adapter enumeration for the tailnet listener;
     # GDI + user for the capture_screen desktop capture.

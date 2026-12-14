@@ -6,7 +6,7 @@ setlocal
 
 echo Building tether-server.exe ...
 cl /nologo /std:c17 /W4 /O2 /Fe:tether-server.exe ^
-    server\main.c server\core.c server\tools.c server\filetools.c server\screen.c server\json.c server\dispatch.c server\listener.c ws2_32.lib iphlpapi.lib gdi32.lib user32.lib
+    server\main.c server\core.c server\tools.c server\filetools.c server\screen.c server\json.c server\dispatch.c server\listener.c server\transfer.c server\sha256.c ws2_32.lib iphlpapi.lib gdi32.lib user32.lib
 if errorlevel 1 goto :fail
 
 echo Building muse-tether-app.exe ...
