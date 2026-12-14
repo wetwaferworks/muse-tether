@@ -1,0 +1,53 @@
+# bridge.conf.example - Muse Tether bridge configuration
+# (docs/CHAT-SPAN.md section 5.3). Copy to bridge.conf in the
+# bridge data directory ($MUSE_TETHER_BRIDGE_HOME, else
+# $HOME/.muse-tether-bridge) and fill it in there. bridge.conf
+# holds both pairing tokens: it lives in protected storage on the
+# bench and NEVER enters this repository. Secret values are blank
+# in this example on purpose.
+
+# This endpoint's name on the wire.
+endpoint_id=bench
+
+# Leg C: the workstation tether server (MCP). server_host is the
+# workstation's one fixed tailnet IPv4 address; name forms are
+# refused by config validation.
+server_host=
+server_port=8737
+server_token=
+
+# Leg B: the workstation chat rendezvous (chatd).
+chat_host=
+chat_port=8738
+chat_token=
+
+# How the bridge dials out: env3130 (read $HTTPS_PROXY, change
+# only its port to 3130), an explicit host:port, or off (direct;
+# bench-local tests only, journaled at every start).
+proxy=env3130
+
+# Leg D: the agent driver program. Empty = the seat is empty and
+# the endpoint says so. driver_args tokens {prompt} and {images}
+# carry app/agent.h's meanings; {mcp_config} names the generated
+# MCP config file for class mcp.
+driver_command=
+driver_args=
+driver_mode=oneshot
+driver_class=plain
+driver_turn_marker=<<tether-turn-end>>
+driver_idle_ms=1500
+driver_session_idle_min=30
+
+# Repeatable, up to 8: files whose contents seed every new
+# session's context (paths and sizes are journaled, contents never).
+#seed_file=
+
+# Journals (defaults shown commented out).
+#journal_path=
+#chat_journal_dir=
+
+# The tether-mcp-shim executable for driver class mcp. The
+# built-in default is <data dir>/tether-mcp-shim; set this to
+# the built shim's real path (bridge/build.sh writes it beside
+# the bridge binary, in build/).
+#mcp_shim_path=
