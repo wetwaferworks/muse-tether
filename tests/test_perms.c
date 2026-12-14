@@ -745,6 +745,97 @@ static void test_allow_forever_default(void) {
           "forever default: no entry, no grant");
 }
 
+/* ---------- allow once for a remote caller, against the gate ---------- */
+
+static void test_allow_once_grant_gate(void) {
+    /* The Dec 14 live shape, end to end against the server's
+     * REAL gate: a tailnet list_dir is refused and recorded;
+     * Allow once (grant only, no re-issue) writes the transient
+     * grant; the caller's retry of the same call passes; a
+     * different call still refuses; and after an app restart
+     * (perms_init, whose sweep is the grant's only removal
+     * path) the same retry refuses again. That last step is
+     * the lifetime limit the card's outcome line must state:
+     * a one-time remote grant lasts until the app restarts,
+     * no longer, and nothing tells the caller. */
+    TetherConfig cfg;
+    tether_config_load(&cfg);
+    CHECK(tether_permission_check_from(&cfg, "tailnet",
+                                       "list_dir R:\\facepass-once") == 0,
+          "once gate: the real gate refuses before any grant");
+    perms_init();
+    perms_poll();
+    const MtPermEntry *found = NULL;
+    for (int i = 0; i < perms_pending_count(); i++) {
+        const MtPermEntry *cand = perms_pending_at(i);
+        if (cand && strcmp(cand->command,
+                           "list_dir R:\\facepass-once") == 0)
+            found = cand;
+    }
+    CHECK(found != NULL, "once gate: the refusal is pending");
+    if (!found) return;
+    MtPermEntry entry = *found;
+    CHECK(perms_allow_once_grant(&entry) == 1,
+          "once gate: the grant-only act succeeds");
+    CHECK(tether_permission_check_from(&cfg, "tailnet",
+                                       "list_dir R:\\facepass-once") == 1,
+          "once gate: the caller's retry passes under the grant");
+    CHECK(tether_permission_check_from(&cfg, "tailnet",
+                                       "list_dir R:\\elsewhere") == 0,
+          "once gate: a different call is still refused");
+    perms_init(); /* app restart: the startup sweep runs */
+    CHECK(tether_permission_check_from(&cfg, "tailnet",
+                                       "list_dir R:\\facepass-once") == 0,
+          "once gate: after a restart the grant is gone and the "
+          "same retry refuses again");
+}
+
+/* ---------- the outcome line for a grant nothing re-runs ---------- */
+
+static void test_grant_outcome(void) {
+    /* The feedback half of the Dec 14 finding: for a call the
+     * app cannot re-drive, the click's only trace used to be
+     * the grant itself, which is invisible from the owner's
+     * seat until the caller happens to retry. The outcome line
+     * is the visible confirmation, and it is held to the
+     * mechanism: nothing re-run, why, the next try of this same
+     * call covered, and the one-time grant's restart limit. */
+    char out[768];
+    MtPermEntry e;
+    CHECK(perms_parse_line("2026-12-14T16:14:00Z\tPENDING\ttailnet\tlist_dir R:\\repos\n", &e) == 1,
+          "outcome: tailnet entry parses");
+    perms_grant_outcome(&e, 1, out, sizeof out);
+    CHECK(strstr(out, "allowed forever") != NULL,
+          "outcome: forever names the act");
+    CHECK(strstr(out, "Nothing was re-run") != NULL,
+          "outcome: forever states nothing was re-run");
+    CHECK(strstr(out, "arrived over the tailnet") != NULL,
+          "outcome: forever gives the tailnet reason");
+    CHECK(strstr(out, "next try of this same call") != NULL &&
+          strstr(out, "will be allowed") != NULL,
+          "outcome: forever states what happens next");
+    CHECK(strstr(out, "permanent grant in grants.txt") != NULL &&
+          strstr(out, "`list_dir R:\\repos`") != NULL,
+          "outcome: forever names the permanent grant");
+    perms_grant_outcome(&e, 0, out, sizeof out);
+    CHECK(strstr(out, "granted once") != NULL,
+          "outcome: once names the act");
+    CHECK(strstr(out, "Nothing was re-run") != NULL,
+          "outcome: once states nothing was re-run");
+    CHECK(strstr(out, "cleared when the app restarts") != NULL &&
+          strstr(out, "will ask again") != NULL,
+          "outcome: once states the restart limit");
+    CHECK(perms_parse_line("2026-12-14T16:15:00Z\tPENDING\tstdio\tcapture_screen\n", &e) == 1,
+          "outcome: stdio entry parses");
+    perms_grant_outcome(&e, 1, out, sizeof out);
+    CHECK(strstr(out, "did not send this call") != NULL &&
+          strstr(out, "tailnet") == NULL,
+          "outcome: a local non-shell call gets its own reason");
+    perms_grant_outcome(NULL, 0, out, sizeof out);
+    CHECK(out[0] != '\0',
+          "outcome: no entry still composes a line");
+}
+
 /* ---------- mode writer ---------- */
 
 static void test_mode_writer(void) {
@@ -839,6 +930,8 @@ int main(void) {
     test_allow_once_grant();
     test_allow_forever_flow();
     test_allow_forever_default();
+    test_allow_once_grant_gate();
+    test_grant_outcome();
     test_mode_writer();
     test_mode_missing_file();
     test_kill_switch();

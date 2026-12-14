@@ -858,6 +858,40 @@ MtPermsForeverPlan perms_forever_plan(const MtPermEntry *entry) {
     return PERMS_FOREVER_CALLER_RETRY;
 }
 
+void perms_grant_outcome(const MtPermEntry *entry, int forever,
+                         char *out, size_t out_len) {
+    if (!out || out_len == 0) return;
+    /* Why nothing was re-run, stated for the call's actual
+     * origin: a tailnet caller is remote; a local non-shell
+     * call is one the app never sent (and for classes like
+     * write_file it never holds the arguments). */
+    const char *why_not_rerun =
+        (entry && strcmp(entry->origin, "tailnet") == 0)
+            ? "the app cannot re-send a call that arrived over "
+              "the tailnet"
+            : "the app did not send this call and cannot "
+              "re-send it";
+    const char *subject = entry ? entry->command : "";
+    if (forever) {
+        snprintf(out, out_len,
+                 "allowed forever. Nothing was re-run from here: "
+                 "%s, so the grant covers the caller's next try "
+                 "of this same call, and that try will be "
+                 "allowed. The permanent grant in grants.txt "
+                 "is: `%s`",
+                 why_not_rerun, subject);
+    } else {
+        snprintf(out, out_len,
+                 "granted once. Nothing was re-run from here: "
+                 "%s, so the grant covers the caller's next try "
+                 "of this same call, and that try will be "
+                 "allowed. This one-time grant is cleared when "
+                 "the app restarts; a retry after that will ask "
+                 "again. The grant is: `%s`",
+                 why_not_rerun, subject);
+    }
+}
+
 int perms_deny(const MtPermEntry *entry) {
     if (!g_ready) perms_init();
     if (!entry) return 0;

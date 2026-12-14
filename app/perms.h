@@ -342,6 +342,24 @@ typedef enum {
 } MtPermsForeverPlan;
 MtPermsForeverPlan perms_forever_plan(const MtPermEntry *entry);
 
+/* The outcome line for a grant the app cannot re-drive (the
+ * caller-retry cases above, and allow-once grants of the same
+ * shape): composes, into out, the plain statement of what the
+ * click did and what happens next for the waiting call. The
+ * wording is held to what the mechanism actually does, because
+ * the owner's Dec 14 report ("the buttons don't do anything")
+ * was, for these calls, a feedback failure as much as anything:
+ * the grant landed silently and only the caller's NEXT try
+ * could show it. The line therefore states that nothing was
+ * re-run from here and why, that the grant covers the caller's
+ * next try of this same call, and, for a one-time grant
+ * (forever == 0), that the grant is cleared when the app
+ * restarts so a later retry asks again. The subject is placed
+ * last so a maximum-length subject truncates itself, never the
+ * explanation. Pure: a function of the entry only. */
+void perms_grant_outcome(const MtPermEntry *entry, int forever,
+                         char *out, size_t out_len);
+
 /* Deny: write NOTHING to grants.txt; the refusal stands. The entry
  * is remembered as resolved in app-side state only
  * (perms-resolved.txt) so it stops nagging, and the denial is
