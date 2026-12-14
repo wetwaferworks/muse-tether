@@ -371,6 +371,23 @@ static int g_dict_have_base = 0;
 static RECT g_connect_rect = {0};
 static RECT g_update_rect = {0};
 static RECT g_tool_rects[TETHER_MAX_TOOLS];
+/* The TOOLS list scroll (workstation-readiness Defect 3): the
+ * shared PanelsScroll model, translated for a top-anchored list
+ * by panels_scroll_top_shift. The list's home is its first tool
+ * (offset at max); g_rail_scroll_homed performs that homing on
+ * the first layout after each connect. */
+static PanelsScroll g_rail_scroll;
+static int g_rail_scroll_homed = 0;
+static float g_rail_tools_top = 0.0f; /* the list's clip top */
+static float g_rail_tools_h = 0.0f;   /* the list's view height */
+static int g_rail_bar = 0;            /* the list overflows */
+static RECT g_rail_bar_rect = {0};
+static RECT g_rail_thumb_rect = {0};
+static float g_rail_thumb_y = 0.0f, g_rail_thumb_h = 0.0f;
+static float g_rail_track_y = 0.0f, g_rail_track_h = 0.0f;
+static int g_rail_drag = 0;
+static float g_rail_drag_grab = 0.0f;
+static int g_hover_rail_thumb = 0;
 static int g_hover_connect = 0;
 static int g_hover_update = 0;
 static int g_hover_tool = -1;
@@ -845,6 +862,28 @@ static int chat_scroll_key(WPARAM wp) {
     return 1;
 }
 
+/* Rail wheel (Defect 3): the pointer decides. A wheel turn over
+ * the TOOLS list scrolls the list (when it overflows); anywhere
+ * else the caller's existing per-view handling stands. Shared by
+ * the window proc and the edit subclass, because the wheel goes
+ * to the focused window and in Chat that is usually the edit
+ * control, wherever the pointer rests. WM_MOUSEWHEEL points are
+ * screen coordinates. Returns 1 when consumed. */
+static int rail_wheel(WPARAM wp, LPARAM lp) {
+    if (!g_rail_bar) return 0;
+    POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+    ScreenToClient(g_hwnd, &pt);
+    if (pt.x < 0 || pt.x >= (LONG)RAIL_W) return 0;
+    if (pt.y < (LONG)g_rail_tools_top ||
+        pt.y >= (LONG)(g_rail_tools_top + g_rail_tools_h))
+        return 0;
+    float steps = (float)GET_WHEEL_DELTA_WPARAM(wp) /
+                  (float)WHEEL_DELTA;
+    panels_scroll_wheel_steps(&g_rail_scroll, steps, g_rail_tools_h);
+    refresh();
+    return 1;
+}
+
 static LRESULT CALLBACK edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_KEYDOWN && chord_action(msg, wp) == MT_KEYACT_SEND) {
         edit_send();
@@ -863,6 +902,9 @@ static LRESULT CALLBACK edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (view_hotkey(msg, wp)) return 0;
     if (msg == WM_KEYDOWN && chat_scroll_key(wp)) return 0;
     if (msg == WM_MOUSEWHEEL) {
+        /* Over the rail, the wheel scrolls the tools list, not
+         * the chat (Defect 3). */
+        if (rail_wheel(wp, lp)) return 0;
         /* The wheel goes to the focused window, and in Chat view
          * that is this edit control; the parent window's own
          * WM_MOUSEWHEEL only fires when the window itself has
@@ -1614,6 +1656,10 @@ static void on_connect_click(void) {
         g_tstate = 0;
         g_busy = 0;
         g_shell_armed = 0;
+        panels_scroll_init(&g_rail_scroll); /* the next connect
+                            homes the tools list at its first tool */
+        g_rail_scroll_homed = 0;
+        g_rail_bar = 0;
         g_listener_status[0] = '\0';
         g_input_poll_inflight = 0;
         input_status_set_unknown(); /* unreachable: unknown, not idle */
@@ -1913,18 +1959,88 @@ static void paint(void) {
                                     : "click a tool to run it",
                      PAD, ry, RAIL_W - PAD * 2, 16.0f, 11.0f, COL_DIM, 0);
         ry += 20.0f;
-        for (int i = 0; i < g_info.tool_count && i < TETHER_MAX_TOOLS; i++) {
+        /* The list scrolls (workstation-readiness Defect 3): the
+         * server serves 30 tools, more rows than fit under the
+         * status block at ordinary window heights, and the list
+         * used to run off the bottom of the window, unreachable.
+         * It now gets the shared PanelsScroll model and a clip,
+         * like the Chat stack: the wheel over the rail scrolls
+         * it, the overlay scrollbar drags and pages, and a row
+         * outside the clip keeps no live rect, so a click can
+         * never land on a tool that is not on screen. */
+        float tools_top = ry;
+        float tools_view_h = (H - TITLE_H) - tools_top - 8.0f;
+        if (tools_view_h < 28.0f) tools_view_h = 28.0f;
+        int tool_rows = g_info.tool_count < TETHER_MAX_TOOLS
+                            ? g_info.tool_count
+                            : TETHER_MAX_TOOLS;
+        panels_scroll_set_total(&g_rail_scroll, tool_rows * 28.0f);
+        panels_scroll_clamp(&g_rail_scroll, tools_view_h);
+        if (!g_rail_scroll_homed) {
+            /* Home for a top-anchored list is its first row:
+             * offset at max, shift 0. */
+            g_rail_scroll.offset = panels_scroll_max(
+                g_rail_scroll.total, tools_view_h);
+            g_rail_scroll_homed = 1;
+        }
+        float shift = panels_scroll_top_shift(&g_rail_scroll,
+                                              tools_view_h);
+        g_rail_tools_top = tools_top;
+        g_rail_tools_h = tools_view_h;
+        mt_draw_clip_begin(g_draw, 0.0f, tools_top, RAIL_W,
+                           tools_view_h);
+        for (int i = 0; i < tool_rows; i++) {
+            float row_y = tools_top - shift + i * 28.0f;
+            if (!panels_scroll_row_visible(row_y, 26.0f, tools_top,
+                                            tools_view_h)) {
+                memset(&g_tool_rects[i], 0, sizeof(RECT));
+                continue;
+            }
             g_tool_rects[i].left = (LONG)PAD;
-            g_tool_rects[i].top = (LONG)ry;
+            g_tool_rects[i].top = (LONG)row_y;
             g_tool_rects[i].right = (LONG)(RAIL_W - PAD);
-            g_tool_rects[i].bottom = (LONG)(ry + 26.0f);
+            g_tool_rects[i].bottom = (LONG)(row_y + 26.0f);
             if (g_hover_tool == i && !g_busy)
-                mt_draw_fill_round_rect(g_draw, PAD, ry, RAIL_W - PAD * 2,
-                                        26.0f, 6.0f, COL_BTN_HOVER);
-            mt_draw_text(g_draw, g_info.tools[i], PAD + 8.0f, ry + 5.0f,
-                         RAIL_W - PAD * 2 - 8.0f, 18.0f, 12.5f,
-                         g_busy ? COL_DIM : COL_TEXT, 0);
-            ry += 28.0f;
+                mt_draw_fill_round_rect(g_draw, PAD, row_y,
+                                        RAIL_W - PAD * 2, 26.0f, 6.0f,
+                                        COL_BTN_HOVER);
+            mt_draw_text(g_draw, g_info.tools[i], PAD + 8.0f,
+                         row_y + 5.0f, RAIL_W - PAD * 2 - 8.0f, 18.0f,
+                         12.5f, g_busy ? COL_DIM : COL_TEXT, 0);
+        }
+        mt_draw_clip_end(g_draw);
+        /* Scrollbar overlay at the rail's right edge, shown only
+         * when the list overflows: the Chat scrollbar's geometry
+         * and behavior, on the shared model. */
+        g_rail_bar = (g_rail_scroll.total > tools_view_h &&
+                      tools_view_h > 0.0f);
+        if (g_rail_bar) {
+            float tx = RAIL_W - 10.0f;
+            g_rail_track_y = tools_top + 2.0f;
+            g_rail_track_h = tools_view_h - 4.0f;
+            panels_scroll_thumb(&g_rail_scroll, tools_view_h,
+                                g_rail_track_y, g_rail_track_h,
+                                &g_rail_thumb_y, &g_rail_thumb_h);
+            mt_draw_fill_round_rect(g_draw, tx, g_rail_track_y, 6.0f,
+                                    g_rail_track_h, 3.0f, COL_BORDER);
+            mt_draw_fill_round_rect(g_draw, tx - 1.0f, g_rail_thumb_y,
+                                    8.0f, g_rail_thumb_h, 4.0f,
+                                    (g_rail_drag || g_hover_rail_thumb)
+                                        ? COL_ACCENT
+                                        : COL_DIM);
+            g_rail_bar_rect.left = (LONG)(tx - 3.0f);
+            g_rail_bar_rect.top = (LONG)g_rail_track_y;
+            g_rail_bar_rect.right = (LONG)(tx + 9.0f);
+            g_rail_bar_rect.bottom = (LONG)(g_rail_track_y +
+                                            g_rail_track_h);
+            g_rail_thumb_rect.left = (LONG)(tx - 3.0f);
+            g_rail_thumb_rect.top = (LONG)g_rail_thumb_y;
+            g_rail_thumb_rect.right = (LONG)(tx + 9.0f);
+            g_rail_thumb_rect.bottom = (LONG)(g_rail_thumb_y +
+                                              g_rail_thumb_h);
+        } else {
+            memset(&g_rail_bar_rect, 0, sizeof(RECT));
+            memset(&g_rail_thumb_rect, 0, sizeof(RECT));
         }
     }
 
@@ -2503,6 +2619,16 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
+            if (g_rail_drag) {
+                g_rail_scroll.offset =
+                    panels_scroll_offset_for_thumb_y(
+                        &g_rail_scroll, g_rail_tools_h, g_rail_track_y,
+                        g_rail_track_h,
+                        (float)pt.y - g_rail_drag_grab);
+                panels_scroll_clamp(&g_rail_scroll, g_rail_tools_h);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
             if (!g_mouse_tracked) {
                 TRACKMOUSEEVENT tme;
                 memset(&tme, 0, sizeof tme);
@@ -2525,6 +2651,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (PtInRect(&g_view_rects[i], pt)) hv = i;
             int hct = (g_view == 0 && g_chat_bar &&
                        PtInRect(&g_chat_thumb_rect, pt)) ? 1 : 0;
+            int hrt = (g_rail_bar &&
+                       PtInRect(&g_rail_thumb_rect, pt)) ? 1 : 0;
             if (g_view == 5) {
                 MtSettingsView *v = &g_settings_view;
                 int hs2 = (pt.x >= v->save_x &&
@@ -2551,7 +2679,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 hu != g_hover_update || ht != g_hover_tool ||
                 hs != g_hover_stop || hm != g_hover_mic ||
                 ha != g_hover_attach || hv != g_hover_view ||
-                hct != g_hover_chat_thumb) {
+                hct != g_hover_chat_thumb ||
+                hrt != g_hover_rail_thumb) {
                 g_hover_btn = hb;
                 g_hover_connect = hc;
                 g_hover_update = hu;
@@ -2561,6 +2690,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_hover_attach = ha;
                 g_hover_view = hv;
                 g_hover_chat_thumb = hct;
+                g_hover_rail_thumb = hrt;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -2570,7 +2700,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_hover_btn || g_hover_connect || g_hover_update ||
                 g_hover_tool != -1 || g_hover_stop || g_hover_mic ||
                 g_hover_attach || g_hover_view != -1 ||
-                g_hover_chat_thumb) {
+                g_hover_chat_thumb || g_hover_rail_thumb) {
                 g_hover_btn = 0;
                 g_hover_connect = 0;
                 g_hover_update = 0;
@@ -2580,6 +2710,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_hover_attach = 0;
                 g_hover_view = -1;
                 g_hover_chat_thumb = 0;
+                g_hover_rail_thumb = 0;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -2707,6 +2838,26 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
             }
+            if (g_rail_bar) {
+                /* The rail scrollbar overlays the list's right
+                 * edge, so it claims its clicks before the tool
+                 * rows do (the Chat scrollbar's order, Defect 3). */
+                if (PtInRect(&g_rail_thumb_rect, pt)) {
+                    g_rail_drag = 1;
+                    g_rail_drag_grab = (float)pt.y - g_rail_thumb_y;
+                    SetCapture(hwnd);
+                    refresh();
+                    return 0;
+                }
+                if (PtInRect(&g_rail_bar_rect, pt)) {
+                    /* A track click pages toward the click. */
+                    panels_scroll_page(&g_rail_scroll,
+                                       pt.y < (LONG)g_rail_thumb_y ? 1 : -1,
+                                       g_rail_tools_h);
+                    refresh();
+                    return 0;
+                }
+            }
             if (g_view == 0) {
                 for (int i = g_perm_card_count - 1; i >= 0; i--) {
                     PermCard *c = &g_perm_cards[i];
@@ -2748,6 +2899,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 refresh();
                 return 0;
             }
+            if (g_rail_drag) {
+                g_rail_drag = 0;
+                ReleaseCapture();
+                refresh();
+                return 0;
+            }
             return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_TETHER_CONNECTED: {
             TetherInfo *info = (TetherInfo *)lp;
@@ -2764,6 +2921,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         g_input_poll_inflight = 0; /* a new
                             connection supersedes any poll a stale
                             result could still be carrying */
+                        panels_scroll_init(&g_rail_scroll);
+                        g_rail_scroll_homed = 0; /* the new tool
+                            list homes at its first tool */
                         g_listener_status[0] = '\0'; /* fills from
                             the first machine_status result */
                         char card[512];
@@ -3216,6 +3376,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_MOUSEWHEEL:
+            /* Over the rail, the wheel scrolls the tools list,
+             * not the view (Defect 3). */
+            if (rail_wheel(wp, lp)) return 0;
             if (g_view == 0) {
                 /* Fractional steps, so precision wheels and
                  * touchpads scroll proportionally, not in whole

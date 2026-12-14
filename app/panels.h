@@ -176,6 +176,18 @@ void panels_scroll_thumb(const PanelsScroll *s, float view_h,
 float panels_scroll_offset_for_thumb_y(const PanelsScroll *s,
                                        float view_h, float track_y,
                                        float track_h, float thumb_y);
+/* The draw shift for a TOP-anchored list scrolled with this
+ * model (the rail's TOOLS list): the list's rows are drawn at
+ * their natural top minus this shift. offset = max is the
+ * list's home (shift 0, first row at the top); offset = 0 shows
+ * the tail. The thumb geometry above needs no translation: it
+ * sits at the track top exactly when the shift is 0. */
+float panels_scroll_top_shift(const PanelsScroll *s, float view_h);
+/* 1 when a row at [row_y, row_y + row_h] intersects the viewport
+ * [view_top, view_top + view_h]: only a visible row may keep a
+ * live click rect. */
+int panels_scroll_row_visible(float row_y, float row_h,
+                              float view_top, float view_h);
 
 /* ---------- separable logic (unit-tested on the bench) ---------- */
 

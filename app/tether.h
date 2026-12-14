@@ -26,7 +26,13 @@
 #define WM_TETHER_RESULT (WM_APP + 2)
 #define WM_TETHER_GONE (WM_APP + 3)
 
-#define TETHER_MAX_TOOLS 16
+/* The server's served tool list is the cap this client must
+ * hold: 30 tools at Phase 4 (14 base, 5 transfer, 6 input, 5
+ * browser; counted from the tools/list fragments). It was 16
+ * until workstation-readiness Defect 3: at 16 the rail silently
+ * dropped every tool past the sixteenth, at any window height.
+ * 32 matches the bridge's MCP_MAX_TOOLS and leaves headroom. */
+#define TETHER_MAX_TOOLS 32
 #define TETHER_TOOL_NAME_MAX 64
 
 typedef struct {

@@ -164,6 +164,49 @@ int main(void){
         panels_scroll_thumb(&s,200.0f,10.0f,400.0f,&ty,&th);
         CHECK(th==400.0f && ty==10.0f);
     }
+    /* the rail's TOOLS list (Defect 3): a top-anchored list on
+     * the same model. 30 tools at the rail's 28 px row pitch in
+     * a 280 px viewport: the home position (offset at max) shows
+     * the first rows, the tail position shows the last, and the
+     * wheel walks the window between them. */
+    {
+        PanelsScroll r; panels_scroll_init(&r);
+        panels_scroll_set_total(&r,30.0f*28.0f); /* 840 */
+        /* home: first tool at the top */
+        r.offset=panels_scroll_max(r.total,280.0f);
+        CHECK(panels_scroll_max(r.total,280.0f)==560.0f);
+        CHECK(panels_scroll_top_shift(&r,280.0f)==0.0f);
+        /* at home the first row shows and the 30th is off-screen */
+        CHECK(panels_scroll_row_visible(0.0f,26.0f,0.0f,280.0f)==1);
+        CHECK(panels_scroll_row_visible(29.0f*28.0f,26.0f,0.0f,280.0f)==0);
+        /* one wheel notch up (toward older = toward the top of
+         * the list) is already home: clamped, no movement */
+        panels_scroll_wheel_steps(&r,1.0f,280.0f);
+        CHECK(r.offset==560.0f);
+        /* wheel down walks toward the tail 54 px a notch */
+        panels_scroll_wheel_steps(&r,-1.0f,280.0f);
+        CHECK(r.offset==506.0f);
+        CHECK(panels_scroll_top_shift(&r,280.0f)==54.0f);
+        /* the tail: the last row's bottom meets the viewport's */
+        panels_scroll_wheel_steps(&r,-100.0f,280.0f);
+        CHECK(r.offset==0.0f);
+        CHECK(panels_scroll_top_shift(&r,280.0f)==560.0f);
+        CHECK(840.0f-panels_scroll_top_shift(&r,280.0f)==280.0f);
+        /* at the tail the 30th row shows and the first is gone */
+        CHECK(panels_scroll_row_visible(29.0f*28.0f-560.0f,26.0f,0.0f,280.0f)==1);
+        CHECK(panels_scroll_row_visible(-560.0f,26.0f,0.0f,280.0f)==0);
+        /* a list that fits does not scroll */
+        panels_scroll_set_total(&r,200.0f);
+        CHECK(panels_scroll_top_shift(&r,280.0f)==0.0f);
+        CHECK(panels_scroll_top_shift(NULL,280.0f)==0.0f);
+        /* row visibility: the live-rect rule */
+        CHECK(panels_scroll_row_visible(100.0f,26.0f,100.0f,280.0f)==1);
+        CHECK(panels_scroll_row_visible(80.0f,26.0f,100.0f,280.0f)==1);
+        CHECK(panels_scroll_row_visible(74.0f,26.0f,100.0f,280.0f)==0);
+        CHECK(panels_scroll_row_visible(370.0f,26.0f,100.0f,280.0f)==1);
+        CHECK(panels_scroll_row_visible(380.0f,26.0f,100.0f,280.0f)==0);
+        CHECK(panels_scroll_row_visible(500.0f,26.0f,100.0f,280.0f)==0);
+    }
     printf("panels tests: %d checks, %d failures\n",checks,fails);
     return fails?1:0;
 }

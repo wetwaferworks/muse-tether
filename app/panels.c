@@ -1011,6 +1011,35 @@ float panels_scroll_offset_for_thumb_y(const PanelsScroll *s,
     return (1.0f - frac) * m;
 }
 
+/* Top-anchored lists (the rail's TOOLS list, Defect 3): the model
+ * is bottom-anchored, so a top-anchored list is drawn shifted up
+ * by this many pixels from its natural top. offset = max (the
+ * model's "fully scrolled up") is the list's home: shift 0, the
+ * first row at the top. offset = 0 shows the tail: the last rows.
+ * The scrollbar geometry above already reads the same way (the
+ * thumb sits at the track top exactly when shift is 0), so no
+ * second translation is needed there. */
+float panels_scroll_top_shift(const PanelsScroll *s, float view_h) {
+    if (!s) return 0.0f;
+    float m = panels_scroll_max(s->total, view_h);
+    float off = s->offset;
+    if (off > m) off = m;
+    if (off < 0.0f) off = 0.0f;
+    return m - off;
+}
+
+/* The rect-liveness rule for a scrolled row: 1 when the row's
+ * [row_y, row_y + row_h] intersects the viewport's
+ * [view_top, view_top + view_h]. A row outside keeps no live
+ * click rect, the same discipline the Chat stack's Permission
+ * cards follow. */
+int panels_scroll_row_visible(float row_y, float row_h,
+                              float view_top, float view_h) {
+    return (row_y + row_h > view_top && row_y < view_top + view_h)
+               ? 1
+               : 0;
+}
+
 /* ---------- events ---------- */
 
 int panels_click(float mx, float my, PanelsAction *out) {
