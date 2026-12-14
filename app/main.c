@@ -36,6 +36,7 @@
 #include "update.h"
 #include "config.h"
 #include "agent.h"
+#include "remote.h"
 #include "session.h"
 #include "image.h"
 #include "panels.h"
@@ -189,6 +190,20 @@ static int g_mouse_tracked = 0;
 /* Conversation state. */
 static char g_session_id[64] = "";
 static int g_agent_running = 0;
+/* Phase 3 (CHAT-SPAN section 4): the conversation transport.
+ * Local mode is behaviorally unchanged: when agent_transport is
+ * not "remote", every site below calls the agent functions
+ * exactly as before and no remote function is called. */
+static int g_turn_remote = 0; /* the running turn's transport */
+static int chat_is_remote(void) {
+    char transport[16];
+    return mt_config_get("agent_transport", transport,
+                         sizeof transport) &&
+           strcmp(transport, "remote") == 0;
+}
+static void chat_stop(void) {
+    if (g_turn_remote) remote_stop(); else agent_stop();
+}
 static RECT g_stop_rect = {0};
 static int g_hover_stop = 0;
 
@@ -594,16 +609,22 @@ static void edit_send(void) {
             const char *paths[MT_IMAGE_MAX_PENDING];
             for (int i = 0; i < stored_count; i++)
                 paths[i] = stored[i].full_path;
-            int rc = agent_start(g_hwnd, utf8,
-                                 stored_count ? paths : NULL,
-                                 stored_count);
+            int remote = chat_is_remote();
+            int rc = remote
+                ? remote_start(g_hwnd, utf8,
+                               stored_count ? paths : NULL,
+                               stored_count)
+                : agent_start(g_hwnd, utf8,
+                              stored_count ? paths : NULL,
+                              stored_count);
+            if (rc == AGENT_OK) g_turn_remote = remote;
             if (pending > 0 && stored_count == 0) {
                 add_message(KIND_TETHER, "Tether",
                             "Those images could not be stored beside "
                             "the session, so they are still attached "
                             "above the input and were not sent with "
                             "the message.");
-            } else if (pending > 0) {
+            } else if (pending > 0 && !remote) {
                 char cmd[1024], args[1024];
                 int configured =
                     mt_config_get("agent_command", cmd, sizeof cmd) &&
@@ -623,10 +644,37 @@ static void edit_send(void) {
                              stored_count, pending);
                 add_message(KIND_TETHER, "Tether", note);
                 if (rc != AGENT_BAD_ARGS) mt_images_clear(g_images);
+            } else if (pending > 0 && remote &&
+                       rc != AGENT_BAD_ARGS) {
+                /* Remote carriage is inline on the wire (CHAT-SPAN
+                 * 3.6); there is no local carriage note. */
+                mt_images_clear(g_images);
             }
             if (rc == AGENT_NOT_CONFIGURED) {
                 char txt[512];
-                agent_not_configured_text(txt, sizeof txt);
+                if (remote)
+                    remote_not_configured_text(txt, sizeof txt);
+                else
+                    agent_not_configured_text(txt, sizeof txt);
+                add_message(KIND_TETHER, "Tether", txt);
+                mt_session_append(g_session_id, "tether", "Tether",
+                                  txt, "");
+            } else if (rc == REMOTE_UNREACHABLE ||
+                       rc == REMOTE_AUTH_REFUSED) {
+                char txt[512];
+                remote_not_configured_text(txt, sizeof txt);
+                add_message(KIND_TETHER, "Tether", txt);
+                mt_session_append(g_session_id, "tether", "Tether",
+                                  txt, "");
+            } else if (rc == AGENT_BAD_ARGS && remote &&
+                       utf8 && utf8[0]) {
+                /* The turn's images exceed the wire caps (3.6);
+                 * the message was not sent. */
+                const char *txt =
+                    "Those images are too large to send to the "
+                    "remote endpoint (4 MB per image, 8 MB per "
+                    "message), so the message was not sent. The "
+                    "images are still stored beside the session.";
                 add_message(KIND_TETHER, "Tether", txt);
                 mt_session_append(g_session_id, "tether", "Tether",
                                   txt, "");
@@ -704,7 +752,7 @@ static LRESULT CALLBACK edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             add_message(KIND_TETHER, "Tether", "Shell command cancelled.");
             refresh();
         } else if (g_agent_running) {
-            agent_stop();
+            chat_stop();
         }
         return 0;
     }
@@ -767,7 +815,7 @@ static LRESULT CALLBACK edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == WM_KEYDOWN && wp == VK_ESCAPE && g_agent_running) {
-        agent_stop();
+        chat_stop();
         return 0;
     }
     if (msg == WM_CHAR && wp == '\r') return 0;
@@ -1304,7 +1352,7 @@ static void voice_command_dispatch(VoiceCommand *cmd) {
         }
     } else if (strcmp(action, "stop") == 0) {
         if (g_agent_running) {
-            agent_stop();
+            chat_stop();
         } else if (g_shell_armed) {
             g_shell_armed = 0;
             add_message(KIND_TETHER, "Tether", "Shell command cancelled.");
@@ -2126,6 +2174,19 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                       sizeof g_session_id);
                 }
             }
+            /* Phase 3 (CHAT-SPAN 4.3, 4.4): with the remote
+             * transport selected, start the rendezvous at
+             * startup and render the current status as a card.
+             * Local mode never touches the remote module. */
+            if (chat_is_remote()) {
+                remote_connect(hwnd);
+                RemoteStatusInfo ri;
+                remote_get_status_info(&ri);
+                char txt[512];
+                remote_status_text(ri.status, &ri, txt,
+                                   sizeof txt);
+                add_message(KIND_TETHER, "Tether", txt);
+            }
             return 0;
         }
         case WM_SIZE:
@@ -2332,7 +2393,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (g_agent_running && PtInRect(&g_stop_rect, pt)) {
-                agent_stop();
+                chat_stop();
                 return 0;
             }
             if (PtInRect(&g_mic_rect, pt)) {
@@ -2619,7 +2680,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_AGENT_DONE: {
             MtAgentDone *done = (MtAgentDone *)lp;
             if (done) {
+                int was_remote = g_turn_remote;
                 g_agent_running = 0;
+                g_turn_remote = 0;
                 layout_edit();
                 if (done->spawn_failed) {
                     /* Drop the empty in-progress card; the failure
@@ -2666,6 +2729,33 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                           "Tether",
                                           "Turn stopped by the user.",
                                           "");
+                    /* Phase 3 (CHAT-SPAN 3.7, 4.1): an
+                     * error-bearing completion (the Leg B drop
+                     * note, driver_gone) becomes a labeled app
+                     * note in the record, not just on screen. */
+                    if (done->error[0]) {
+                        add_message(KIND_TETHER, "Tether",
+                                    done->error);
+                        mt_session_append(g_session_id, "tether",
+                                          "Tether", done->error,
+                                          "");
+                    }
+                    /* The session tool turn carrying the exact
+                     * images_delivered wire word (4.1). */
+                    if (was_remote) {
+                        RemoteStatusInfo ri;
+                        remote_get_status_info(&ri);
+                        char note[64];
+                        snprintf(note, sizeof note,
+                                 "images_delivered: %s",
+                                 ri.last_images_word);
+                        mt_session_append(g_session_id, "tool",
+                                          "Tether", note, "");
+                        if (ri.last_done_truncated)
+                            mt_session_append(
+                                g_session_id, "tool", "Tether",
+                                "reply truncated on the wire", "");
+                    }
                 }
                 free(done->text);
                 free(done);
@@ -2674,11 +2764,56 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_AGENT_GONE:
-            add_message(KIND_TETHER, "Tether",
-                        "The session agent process exited between "
-                        "turns; the next message starts it again.");
+            if (chat_is_remote()) {
+                /* Remote GONEs carry their transport generation
+                 * in lParam; a stale one is not news. */
+                if (lp != 0 && (unsigned)lp != remote_generation())
+                    return 0;
+                RemoteStatusInfo ri;
+                remote_get_status_info(&ri);
+                char txt[512];
+                remote_status_text(ri.status, &ri, txt,
+                                   sizeof txt);
+                add_message(KIND_TETHER, "Tether", txt);
+            } else {
+                add_message(KIND_TETHER, "Tether",
+                            "The session agent process exited "
+                            "between turns; the next message starts "
+                            "it again.");
+            }
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
+        case WM_AGENT_IMAGE: {
+            /* Phase 3 (CHAT-SPAN 3.6): a tool result's image,
+             * saved by remote.c to a temp file. Move it beside
+             * the session and record the tool turn with it. */
+            RemoteImage *image = (RemoteImage *)lp;
+            if (image) {
+                const char *base = image->temp_path;
+                for (const char *p = image->temp_path; *p; p++)
+                    if (*p == '/' || *p == '\\') base = p + 1;
+                char dir[1088];
+                sessions_dir(dir, sizeof dir);
+                char dest[1200];
+                snprintf(dest, sizeof dest, "%s/%s", dir, base);
+                if (CopyFileA(image->temp_path, dest, FALSE)) {
+                    char text[512];
+                    snprintf(text, sizeof text,
+                             "tool result image: %s",
+                             image->name);
+                    mt_session_append(g_session_id, "tool",
+                                      "Tether", text, base);
+                    add_message_image(KIND_ACTIVITY, "agent", text,
+                                      base);
+                }
+                DeleteFileA(image->temp_path);
+                free(image->name);
+                free(image->temp_path);
+                free(image);
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
             /* Ctrl+Alt+Space when the window itself (not the edit
@@ -2875,6 +3010,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             mt_tray_remove();
             voice_shutdown();
             agent_shutdown();
+            remote_shutdown(); /* safe when never started */
             tether_disconnect();
             panels_shutdown();
             if (g_images) mt_images_destroy(g_images);

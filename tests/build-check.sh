@@ -79,6 +79,12 @@ else
     fail "bridge smoke test (see build/smoke-bridge-latest.log)"
 fi
 
+if ./tests/smoke-span.sh > build/smoke-span-latest.log 2>&1; then
+    pass "full-span smoke test ($(grep -c '^PASS' build/smoke-span-latest.log) checks)"
+else
+    fail "full-span smoke test (see build/smoke-span-latest.log)"
+fi
+
 echo "== transfer tools (Phase 4 F-06.1), native unit test =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/test_transfer \
         tests/test_transfer.c server/transfer.c server/sha256.c \
@@ -148,6 +154,20 @@ if "$MG" -std=c17 -Wall -Wextra -O2 -o build/tether-chatd.exe \
     pass "chatd cross-compiles for Windows, warning-clean"
 else
     fail "chatd Windows cross-compile"
+fi
+
+echo "== remote transport core, native unit test and loopback =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/test_remote \
+        tests/test_remote.c app/remote.c server/json.c \
+        && gcc -std=c17 -Wall -Wextra -O2 -o build/bridge_double \
+        tests/bridge_double.c server/json.c \
+        && ./build/test_remote > build/test-remote-latest.log 2>&1 \
+        && for s in notconfigured unreachable auth empty normal stop; do
+               ./build/test_remote loopback $s >> build/test-remote-latest.log 2>&1 || exit 1
+           done; then
+    pass "remote transport core unit test ($(grep -c '^PASS' build/test-remote-latest.log) checks) and six loopback scenarios against the real chatd"
+else
+    fail "remote transport core test (see build/test-remote-latest.log)"
 fi
 
 echo "== session store, native unit test =="
@@ -235,6 +255,7 @@ echo "== app, Windows cross-compile =="
 if "$MG" -std=c17 -Wall -Wextra -O2 -mwindows -municode \
         -o build/muse-tether-app.exe \
         app/main.c app/tether.c app/update.c app/config.c app/agent.c \
+        app/remote.c \
         app/session.c app/image.c app/panels.c app/perms.c \
         app/voice.c app/voice_match.c app/settings.c app/draw_d2d.c \
         app/palette_file.c app/keys.c app/account.c app/tray.c app/browser_panel.c \

@@ -47,6 +47,7 @@ if(WIN32)
         app/update.c
         app/config.c
         app/agent.c
+        app/remote.c
         app/session.c
         app/image.c
         app/panels.c
