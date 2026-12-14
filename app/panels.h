@@ -113,6 +113,70 @@ int panels_key(int key, PanelsAction *out);
  * window forwards WM_MOUSEWHEEL for non-Chat views to this. */
 void panels_wheel(int steps);
 
+/* Like panels_wheel, but the wheel event's point (same coordinates
+ * as the last panels_paint region) chooses the sub-area it scrolls:
+ * in the Files view, the open-file viewer or the tree, whichever is
+ * under the point. Other views behave exactly as panels_wheel. */
+void panels_wheel_at(float mx, float my, int steps);
+
+/* ---------- shared scroll model (unit-tested on the bench) ------
+ *
+ * The one scroll idiom for a vertically stacked content area whose
+ * total height is known at paint time (the Chat card stack in
+ * main.c is the first consumer; the Journal/Activity views inside
+ * this module follow the same model with their own state).
+ *
+ * offset is measured in pixels ABOVE the tail: 0 pins the newest
+ * content to the bottom of the viewport (the home position), and
+ * larger offsets view older content. total is the content height
+ * seen at the last layout. The model gives the three properties
+ * the Chat defect demanded:
+ *   - the scroll range always covers the full measured content
+ *     height, at any viewport height (any window size, any DPI);
+ *   - new content follows the tail only when offset is already 0;
+ *   - when content grows (or shrinks) while the user is scrolled
+ *     up, panels_scroll_set_total shifts offset by the same delta,
+ *     so the content on screen does not move.
+ * All functions clamp offset into [0, panels_scroll_max]. */
+typedef struct {
+    float offset; /* px scrolled up from the tail; 0 = at bottom */
+    float total;  /* content height at the last layout */
+} PanelsScroll;
+
+void panels_scroll_init(PanelsScroll *s);
+/* The largest useful offset: max(0, total - view_h). */
+float panels_scroll_max(float total, float view_h);
+int panels_scroll_at_bottom(const PanelsScroll *s);
+/* Record a newly measured content height, applying the
+ * stationary-view adjustment when scrolled up. Does not clamp;
+ * call panels_scroll_clamp with the current view height after. */
+void panels_scroll_set_total(PanelsScroll *s, float new_total);
+float panels_scroll_clamp(PanelsScroll *s, float view_h);
+/* Move by delta px (positive = toward older content). */
+void panels_scroll_by(PanelsScroll *s, float delta, float view_h);
+/* Mouse wheel: steps in wheel notches, fractional allowed;
+ * positive steps (wheel up) move toward older content, at the
+ * module's established 54 px per notch. */
+void panels_scroll_wheel_steps(PanelsScroll *s, float steps,
+                               float view_h);
+/* Page move: dir > 0 toward older content, dir < 0 toward newer,
+ * by one viewport height less a small overlap. */
+void panels_scroll_page(PanelsScroll *s, int dir, float view_h);
+void panels_scroll_to_bottom(PanelsScroll *s);
+void panels_scroll_to_top(PanelsScroll *s, float view_h);
+/* Scrollbar geometry for a track at (track_y, track_h): the thumb
+ * that represents (view_h of total), positioned so offset = max
+ * puts it at the track top and offset = 0 at the track bottom.
+ * When the content fits, the thumb fills the track. */
+void panels_scroll_thumb(const PanelsScroll *s, float view_h,
+                         float track_y, float track_h,
+                         float *out_y, float *out_h);
+/* Inverse of panels_scroll_thumb: the offset a drag to thumb top
+ * thumb_y means. Clamped into range. */
+float panels_scroll_offset_for_thumb_y(const PanelsScroll *s,
+                                       float view_h, float track_y,
+                                       float track_h, float thumb_y);
+
 /* ---------- separable logic (unit-tested on the bench) ---------- */
 
 #define PANELS_JOURNAL_TS_MAX 32

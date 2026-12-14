@@ -100,6 +100,70 @@ int main(void){
     CHECK(n==3);
     CHECK(strcmp(arr[1].tool,"machine_status")==0);
     CHECK(panels_journal_load_file("/tmp/panels-test/missing.log","tether",arr,8)==0);
+    /* shared scroll model (the Chat card stack's state) */
+    {
+        PanelsScroll s; panels_scroll_init(&s);
+        CHECK(s.offset==0.0f && s.total==0.0f);
+        CHECK(panels_scroll_max(100.0f,100.0f)==0.0f);
+        CHECK(panels_scroll_max(250.0f,100.0f)==150.0f);
+        CHECK(panels_scroll_max(50.0f,100.0f)==0.0f);
+        /* content that fits: no scroll, always at bottom */
+        panels_scroll_set_total(&s,80.0f);
+        panels_scroll_wheel_steps(&s,3.0f,100.0f);
+        CHECK(s.offset==0.0f && panels_scroll_at_bottom(&s)==1);
+        /* overflow: wheel up moves toward older, clamped at max */
+        panels_scroll_set_total(&s,1000.0f);
+        panels_scroll_wheel_steps(&s,1.0f,200.0f);
+        CHECK(s.offset==54.0f);
+        panels_scroll_wheel_steps(&s,100.0f,200.0f);
+        CHECK(s.offset==800.0f); /* max = 1000-200 */
+        /* wheel down returns to the tail and stops there */
+        panels_scroll_wheel_steps(&s,-100.0f,200.0f);
+        CHECK(s.offset==0.0f && panels_scroll_at_bottom(&s)==1);
+        /* growth while following: stays pinned to the tail */
+        panels_scroll_set_total(&s,1200.0f);
+        CHECK(s.offset==0.0f && s.total==1200.0f);
+        /* growth while scrolled up: the view does not move */
+        panels_scroll_by(&s,300.0f,200.0f);
+        CHECK(s.offset==300.0f);
+        panels_scroll_set_total(&s,1500.0f); /* +300 of new cards */
+        CHECK(s.offset==600.0f);
+        panels_scroll_clamp(&s,200.0f);
+        CHECK(s.offset==600.0f); /* max is now 1300: untouched */
+        /* shrink (session load): offset shifts down with content */
+        panels_scroll_set_total(&s,900.0f);
+        CHECK(s.offset==0.0f); /* 600-600, clamped at the tail */
+        /* page moves: up a viewport, down a viewport */
+        panels_scroll_set_total(&s,2000.0f);
+        panels_scroll_page(&s,1,200.0f);
+        CHECK(s.offset==160.0f); /* 200-40 overlap */
+        panels_scroll_page(&s,-1,200.0f);
+        CHECK(s.offset==0.0f);
+        panels_scroll_to_top(&s,200.0f);
+        CHECK(s.offset==1800.0f);
+        panels_scroll_to_bottom(&s);
+        CHECK(s.offset==0.0f);
+        /* thumb geometry: bottom -> track bottom, top -> track top */
+        float ty=0.0f, th=0.0f;
+        panels_scroll_set_total(&s,1000.0f);
+        panels_scroll_thumb(&s,200.0f,10.0f,400.0f,&ty,&th);
+        CHECK(th>23.9f && th<80.1f); /* 400*200/1000 = 80 */
+        CHECK(ty+th>409.9f && ty+th<410.1f); /* pinned at bottom */
+        panels_scroll_to_top(&s,200.0f);
+        panels_scroll_thumb(&s,200.0f,10.0f,400.0f,&ty,&th);
+        CHECK(ty>9.9f && ty<10.1f); /* at the track top */
+        /* drag inverse round-trips at both ends and the middle */
+        CHECK(panels_scroll_offset_for_thumb_y(&s,200.0f,10.0f,400.0f,10.0f)==800.0f);
+        float mid_y=0.0f, mid_h=0.0f;
+        s.offset=400.0f;
+        panels_scroll_thumb(&s,200.0f,10.0f,400.0f,&mid_y,&mid_h);
+        float back=panels_scroll_offset_for_thumb_y(&s,200.0f,10.0f,400.0f,mid_y);
+        CHECK(back>399.0f && back<401.0f);
+        /* tiny content: the thumb fills the track */
+        panels_scroll_set_total(&s,50.0f);
+        panels_scroll_thumb(&s,200.0f,10.0f,400.0f,&ty,&th);
+        CHECK(th==400.0f && ty==10.0f);
+    }
     printf("panels tests: %d checks, %d failures\n",checks,fails);
     return fails?1:0;
 }

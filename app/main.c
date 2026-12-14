@@ -171,6 +171,25 @@ static const char *const VIEW_NAMES[6] = {
     "Chat", "Sessions", "Files", "Journal", "Activity", "Settings"
 };
 
+/* Chat card-stack scrolling (Phase 3 scroll fix). Before this the
+ * stack was bottom-anchored with no offset at all: once the cards
+ * grew past the message area, paint clamped the stack's top to the
+ * area top and the newest cards ran off the bottom under the clip,
+ * unreachable. The state is the shared PanelsScroll model
+ * (panels.h): offset 0 pins the tail to the bottom, new cards
+ * follow the tail only from there, and growth while scrolled up
+ * shifts the offset so the reading position does not move. */
+static PanelsScroll g_chat_scroll;
+static float g_chat_view_h = 0.0f; /* message-area height, last paint */
+static float g_chat_track_y = 0.0f, g_chat_track_h = 0.0f;
+static float g_chat_thumb_y = 0.0f, g_chat_thumb_h = 0.0f;
+static RECT g_chat_bar_rect = {0};
+static RECT g_chat_thumb_rect = {0};
+static int g_chat_bar = 0;      /* scrollbar shown at last paint */
+static int g_chat_drag = 0;     /* thumb drag in progress */
+static float g_chat_drag_grab = 0.0f; /* pointer's offset in thumb */
+static int g_hover_chat_thumb = 0;
+
 static void set_view(int v); /* defined with the panels wiring */
 static int view_hotkey(UINT msg, WPARAM wp);
 static void perm_mode_confirm(void); /* defined with the perms wiring */
@@ -451,6 +470,9 @@ static int try_paste_image(void) {
 static void edit_send(void) {
     int len = GetWindowTextLengthW(g_edit);
     if (len <= 0) return;
+    /* Sending is the user's own move to the tail: resume following
+     * it, wherever they had scrolled to read. */
+    panels_scroll_to_bottom(&g_chat_scroll);
     wchar_t *wide = (wchar_t *)malloc(((size_t)len + 1) * sizeof(wchar_t));
     if (!wide) return;
     GetWindowTextW(g_edit, wide, len + 1);
@@ -589,8 +611,37 @@ static int voice_hotkey(UINT msg, WPARAM wp) {
     return 0;
 }
 
+/* Chat scroll keys, shared by the window and the edit control
+ * (whoever has focus gets the key first, exactly like view_hotkey).
+ * The edit control is single-line, so Up/Down have no caret job to
+ * steal; PageUp/PageDown scroll a page, the arrows one notch. */
+static int chat_scroll_key(WPARAM wp) {
+    if (g_view != 0) return 0;
+    switch (wp) {
+        case VK_PRIOR: panels_scroll_page(&g_chat_scroll, 1, g_chat_view_h); break;
+        case VK_NEXT: panels_scroll_page(&g_chat_scroll, -1, g_chat_view_h); break;
+        case VK_UP: panels_scroll_by(&g_chat_scroll, 54.0f, g_chat_view_h); break;
+        case VK_DOWN: panels_scroll_by(&g_chat_scroll, -54.0f, g_chat_view_h); break;
+        default: return 0;
+    }
+    refresh();
+    return 1;
+}
+
 static LRESULT CALLBACK edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (view_hotkey(msg, wp)) return 0;
+    if (msg == WM_KEYDOWN && chat_scroll_key(wp)) return 0;
+    if (msg == WM_MOUSEWHEEL) {
+        /* The wheel goes to the focused window, and in Chat view
+         * that is this edit control; the parent window's own
+         * WM_MOUSEWHEEL only fires when the window itself has
+         * focus. Both paths land on the same scroll state. */
+        float steps = (float)GET_WHEEL_DELTA_WPARAM(wp) /
+                      (float)WHEEL_DELTA;
+        panels_scroll_wheel_steps(&g_chat_scroll, steps, g_chat_view_h);
+        refresh();
+        return 0;
+    }
     if (voice_hotkey(msg, wp)) {
         voice_toggle();
         return 0;
@@ -687,6 +738,8 @@ static void load_session_into_view(const char *id) {
     snprintf(g_session_id, sizeof g_session_id, "%s", id);
     g_message_count = 0;
     g_agent_card = -1;
+    panels_scroll_init(&g_chat_scroll); /* a loaded session opens
+                                          * at its tail */
     MtSessionTurn *turns = NULL;
     int n = 0;
     if (mt_session_load(g_session_id, &turns, &n)) {
@@ -1524,8 +1577,15 @@ static void paint(void) {
     for (int i = 0; i < g_perm_card_count; i++)
         total += perm_card_height(g_draw, &g_perm_cards[i], text_w) +
                  CARD_GAP;
-    float y = area_bottom - total;
-    if (y < area_top) y = area_top;
+    /* The stack's full measured height is the scroll range: every
+     * card is reachable at any window size. set_total keeps a
+     * scrolled-up reader's place when the stack grows (a new card,
+     * a streaming line) and leaves a tail-following view pinned. */
+    float view_h = area_bottom - area_top;
+    g_chat_view_h = view_h;
+    panels_scroll_set_total(&g_chat_scroll, total);
+    panels_scroll_clamp(&g_chat_scroll, view_h);
+    float y = area_bottom - total + g_chat_scroll.offset;
 
     mt_draw_clip_begin(g_draw, area_x, area_top, area_w, area_bottom - area_top);
     for (int i = 0; i < g_message_count; i++) {
@@ -1608,17 +1668,62 @@ static void paint(void) {
                     draw_button_label(btns[b].label, bx, by,
                                       btns[b].w, 28.0f, 12.0f,
                                       COL_TEXT, 0);
-                    btns[b].r->left = (LONG)bx;
-                    btns[b].r->top = (LONG)by;
-                    btns[b].r->right = (LONG)(bx + btns[b].w);
-                    btns[b].r->bottom = (LONG)(by + 28.0f);
+                    /* A button row scrolled out of the message
+                     * area keeps no live rect: its card is clipped
+                     * there, so a click there belongs to whatever
+                     * is actually on screen. */
+                    if (by + 28.0f >= area_top && by <= area_bottom) {
+                        btns[b].r->left = (LONG)bx;
+                        btns[b].r->top = (LONG)by;
+                        btns[b].r->right = (LONG)(bx + btns[b].w);
+                        btns[b].r->bottom = (LONG)(by + 28.0f);
+                    } else {
+                        memset(btns[b].r, 0, sizeof(RECT));
+                    }
                     bx += btns[b].w + 8.0f;
                 }
             }
+        } else {
+            /* Off-screen this paint (scrolled away): no stale
+             * button rects may survive from an earlier paint. */
+            memset(&c->once_rect, 0, sizeof(RECT));
+            memset(&c->forever_rect, 0, sizeof(RECT));
+            memset(&c->deny_rect, 0, sizeof(RECT));
         }
         y += h + CARD_GAP;
     }
     mt_draw_clip_end(g_draw);
+
+    /* Scrollbar: an overlay at the message area's right edge,
+     * shown only when the stack overflows. The track is the full
+     * area height; the thumb is the shared model's geometry. */
+    g_chat_bar = (total > view_h && view_h > 0.0f);
+    if (g_chat_bar) {
+        float tx = area_x + area_w - 10.0f;
+        g_chat_track_y = area_top + 2.0f;
+        g_chat_track_h = view_h - 4.0f;
+        panels_scroll_thumb(&g_chat_scroll, view_h, g_chat_track_y,
+                            g_chat_track_h, &g_chat_thumb_y,
+                            &g_chat_thumb_h);
+        mt_draw_fill_round_rect(g_draw, tx, g_chat_track_y, 6.0f,
+                                g_chat_track_h, 3.0f, COL_BORDER);
+        mt_draw_fill_round_rect(g_draw, tx - 1.0f, g_chat_thumb_y,
+                                8.0f, g_chat_thumb_h, 4.0f,
+                                (g_chat_drag || g_hover_chat_thumb)
+                                    ? COL_ACCENT
+                                    : COL_DIM);
+        g_chat_bar_rect.left = (LONG)(tx - 3.0f);
+        g_chat_bar_rect.top = (LONG)g_chat_track_y;
+        g_chat_bar_rect.right = (LONG)(tx + 9.0f);
+        g_chat_bar_rect.bottom = (LONG)(g_chat_track_y + g_chat_track_h);
+        g_chat_thumb_rect.left = (LONG)(tx - 3.0f);
+        g_chat_thumb_rect.top = (LONG)g_chat_thumb_y;
+        g_chat_thumb_rect.right = (LONG)(tx + 9.0f);
+        g_chat_thumb_rect.bottom = (LONG)(g_chat_thumb_y + g_chat_thumb_h);
+    } else {
+        memset(&g_chat_bar_rect, 0, sizeof(RECT));
+        memset(&g_chat_thumb_rect, 0, sizeof(RECT));
+    }
 
     /* Thumbnail strip (Area C): pending attachments sit directly
      * above the input row; clicking one removes it. */
@@ -1820,6 +1925,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             /* Voice (Area B): never fails the app; the current
              * status arrives as WM_VOICE_STATUS. */
             g_images = mt_images_create();
+            panels_scroll_init(&g_chat_scroll);
             panels_init();
             perms_init(); /* sweeps leftover transient grants */
             perms_poll();
@@ -1911,6 +2017,16 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_MOUSEMOVE: {
             POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            if (g_chat_drag) {
+                g_chat_scroll.offset =
+                    panels_scroll_offset_for_thumb_y(
+                        &g_chat_scroll, g_chat_view_h, g_chat_track_y,
+                        g_chat_track_h,
+                        (float)pt.y - g_chat_drag_grab);
+                panels_scroll_clamp(&g_chat_scroll, g_chat_view_h);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
             if (!g_mouse_tracked) {
                 TRACKMOUSEEVENT tme;
                 memset(&tme, 0, sizeof tme);
@@ -1931,6 +2047,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int hv = -1;
             for (int i = 0; i < 6; i++)
                 if (PtInRect(&g_view_rects[i], pt)) hv = i;
+            int hct = (g_view == 0 && g_chat_bar &&
+                       PtInRect(&g_chat_thumb_rect, pt)) ? 1 : 0;
             if (g_view == 5) {
                 MtSettingsView *v = &g_settings_view;
                 int hs2 = (pt.x >= v->save_x &&
@@ -1956,7 +2074,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (hb != g_hover_btn || hc != g_hover_connect ||
                 hu != g_hover_update || ht != g_hover_tool ||
                 hs != g_hover_stop || hm != g_hover_mic ||
-                ha != g_hover_attach || hv != g_hover_view) {
+                ha != g_hover_attach || hv != g_hover_view ||
+                hct != g_hover_chat_thumb) {
                 g_hover_btn = hb;
                 g_hover_connect = hc;
                 g_hover_update = hu;
@@ -1965,6 +2084,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_hover_mic = hm;
                 g_hover_attach = ha;
                 g_hover_view = hv;
+                g_hover_chat_thumb = hct;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -1973,7 +2093,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_mouse_tracked = 0;
             if (g_hover_btn || g_hover_connect || g_hover_update ||
                 g_hover_tool != -1 || g_hover_stop || g_hover_mic ||
-                g_hover_attach || g_hover_view != -1) {
+                g_hover_attach || g_hover_view != -1 ||
+                g_hover_chat_thumb) {
                 g_hover_btn = 0;
                 g_hover_connect = 0;
                 g_hover_update = 0;
@@ -1982,6 +2103,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_hover_mic = 0;
                 g_hover_attach = 0;
                 g_hover_view = -1;
+                g_hover_chat_thumb = 0;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -2051,6 +2173,25 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
             }
+            if (g_view == 0 && g_chat_bar) {
+                /* The scrollbar overlays the cards' right edge, so
+                 * it claims its clicks before the cards do. */
+                if (PtInRect(&g_chat_thumb_rect, pt)) {
+                    g_chat_drag = 1;
+                    g_chat_drag_grab = (float)pt.y - g_chat_thumb_y;
+                    SetCapture(hwnd);
+                    refresh();
+                    return 0;
+                }
+                if (PtInRect(&g_chat_bar_rect, pt)) {
+                    /* A track click pages toward the click. */
+                    panels_scroll_page(&g_chat_scroll,
+                                       pt.y < (LONG)g_chat_thumb_y ? 1 : -1,
+                                       g_chat_view_h);
+                    refresh();
+                    return 0;
+                }
+            }
             if (g_view == 0) {
                 for (int i = g_perm_card_count - 1; i >= 0; i--) {
                     PermCard *c = &g_perm_cards[i];
@@ -2085,6 +2226,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
+        case WM_LBUTTONUP:
+            if (g_chat_drag) {
+                g_chat_drag = 0;
+                ReleaseCapture();
+                refresh();
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_TETHER_CONNECTED: {
             TetherInfo *info = (TetherInfo *)lp;
             if (info) {
@@ -2330,6 +2479,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (msg == WM_KEYDOWN && view_hotkey(msg, wp)) return 0;
+            if (msg == WM_KEYDOWN && chat_scroll_key(wp)) return 0;
             if (msg == WM_KEYDOWN && g_view == 5) {
                 /* Settings field keys (Area F). */
                 if (wp == VK_TAB) {
@@ -2394,8 +2544,22 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_MOUSEWHEEL:
+            if (g_view == 0) {
+                /* Fractional steps, so precision wheels and
+                 * touchpads scroll proportionally, not in whole
+                 * notches only. */
+                float steps = (float)GET_WHEEL_DELTA_WPARAM(wp) /
+                              (float)WHEEL_DELTA;
+                panels_scroll_wheel_steps(&g_chat_scroll, steps,
+                                          g_chat_view_h);
+                refresh();
+                return 0;
+            }
             if (g_view >= 1 && g_view <= 4) {
-                panels_wheel(GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA);
+                POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+                ScreenToClient(hwnd, &pt);
+                panels_wheel_at((float)pt.x, (float)pt.y,
+                                GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA);
                 refresh();
                 return 0;
             }
