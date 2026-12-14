@@ -23,6 +23,7 @@
 #include "systools.h"
 #include "transfer.h"
 #include "input.h"
+#include "browser.h"
 
 const char TETHER_TOOLS_JSON[] =
     "["
@@ -302,6 +303,15 @@ int tether_tool_call(TetherConfig *cfg, const char *origin,
                                          text_out, summary,
                                          summary_len);
         if (irc != -1) return irc;
+    }
+    /* Phase 4 F-11/F-12/F-13/U-11: the browser tools route to
+     * browser.c, which carries their gate subjects, takeover
+     * discipline, and journal summaries. */
+    {
+        int brc = tether_browser_tool_call(cfg, origin, name, args,
+                                           text_out, summary,
+                                           summary_len);
+        if (brc != -1) return brc;
     }
     return -1;
 }

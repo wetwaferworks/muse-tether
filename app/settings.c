@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 
 #include "config.h"
+#include "browser_panel.h"
 #include "palette.h"
 #include "palette_file.h"
 #include "keys.h"
@@ -126,6 +127,11 @@ int mt_settings_load(MtSettings *out) {
     if (!mt_config_get("appearance", out->appearance, sizeof out->appearance))
         copy_str(out->appearance, sizeof out->appearance, "dark");
     mt_config_get("palette_file", out->palette_file, sizeof out->palette_file);
+    /* F-12: the profile selection lives in the browser panel
+     * module's config key; mirror it into the field buffer. */
+    if (!mt_browser_profile_get_selected(out->browser_profile,
+                                         sizeof out->browser_profile))
+        out->browser_profile[0] = '\0';
     out->permission_mode_known =
         mt_settings_read_permission_mode(out->permission_mode,
                                          sizeof out->permission_mode);
@@ -144,6 +150,9 @@ int mt_settings_save(const MtSettings *s) {
     if (!mt_config_set("appearance",
                        s->appearance[0] ? s->appearance : "dark")) ok = 0;
     if (!mt_config_set("palette_file", s->palette_file)) ok = 0;
+    /* F-12: stored through the panel module, which validates
+     * the name and refuses an invalid one (nothing written). */
+    if (!mt_browser_profile_set_selected(s->browser_profile)) ok = 0;
     return ok;
 }
 
@@ -382,6 +391,7 @@ static const MtShortcut k_shortcuts[] = {
     { "Ctrl+4",         "Switch to the Journal view",          MT_ACTION_SWITCH_VIEW, MT_VIEW_JOURNAL },
     { "Ctrl+5",         "Switch to the Activity view",         MT_ACTION_SWITCH_VIEW, MT_VIEW_ACTIVITY },
     { "Ctrl+6",         "Switch to the Settings view",         MT_ACTION_SWITCH_VIEW, MT_VIEW_SETTINGS },
+    { "Ctrl+7",         "Switch to the Browser view",          MT_ACTION_SWITCH_VIEW, MT_VIEW_BROWSER },
     { "Esc",            "Stop the running agent, or cancel the armed shell command",
       MT_ACTION_STOP_CANCEL, -1 },
 };
@@ -410,6 +420,7 @@ static const char *k_field_labels[MT_FIELD_COUNT] = {
     "Agent mode (agent_mode: oneshot or session)",
     "Voice wake phrase (voice_wake)",
     "Palette file (palette_file; empty = built-in palette)",
+    "Browser profile (empty = the browser's default profile)",
 };
 
 char *mt_settings_field_buffer(MtSettingsView *v, MtSettingsField f,
@@ -424,6 +435,7 @@ char *mt_settings_field_buffer(MtSettingsView *v, MtSettingsField f,
         case MT_FIELD_AGENT_MODE:    buf = v->settings.agent_mode;    cap = sizeof v->settings.agent_mode; break;
         case MT_FIELD_VOICE_WAKE:    buf = v->settings.voice_wake;    cap = sizeof v->settings.voice_wake; break;
         case MT_FIELD_PALETTE_FILE:  buf = v->settings.palette_file;  cap = sizeof v->settings.palette_file; break;
+        case MT_FIELD_BROWSER_PROFILE: buf = v->settings.browser_profile; cap = sizeof v->settings.browser_profile; break;
         default: return NULL;
     }
     if (out_len) *out_len = cap;
@@ -476,6 +488,14 @@ static MtSettingsClick view_save(MtSettingsView *view) {
     if (!mt_settings_agent_mode_valid(view->settings.agent_mode)) {
         copy_str(view->status, sizeof view->status,
                  "Not saved: Agent mode must be oneshot or session.");
+        return MT_SETTINGS_CLICK_SAVE_FAILED;
+    }
+    if (view->settings.browser_profile[0] &&
+        !mt_browser_profile_name_valid(view->settings.browser_profile)) {
+        copy_str(view->status, sizeof view->status,
+                 "Not saved: the browser profile name is not valid "
+                 "(letters, digits, '-', '_' and '.'; no leading "
+                 "or doubled '.').");
         return MT_SETTINGS_CLICK_SAVE_FAILED;
     }
     if (mt_settings_save(&view->settings)) {

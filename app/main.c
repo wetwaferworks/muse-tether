@@ -46,6 +46,7 @@
 #include "keys.h"         /* Phase 4 F-43 */
 #include "account.h"      /* Phase 4 U-15 */
 #include "tray.h"         /* Phase 4 U-13 */
+#include "browser_panel.h" /* Phase 4 U-07 */
 
 /* ---------- palette ----------
  * Adopted from app/palette.h (Area F, integration-f adoption
@@ -206,13 +207,22 @@ static int g_hover_mic = 0;
 /* Views (Area D wiring): 0 Chat, 1 Sessions, 2 Files, 3 Journal,
  * 4 Activity, 5 Settings. The rail switcher is six entries
  * (integration-d's recommendation, adopted): Chat, Sessions,
- * Files, Journal, Activity, Settings on Ctrl+1..6. */
+ * Files, Journal, Activity, Settings on Ctrl+1..6.
+ * Phase 4 (U-07) appends a seventh: 6 Browser, on Ctrl+7,
+ * appended so every existing index keeps its meaning. */
 static int g_view = 0;
-static RECT g_view_rects[6];
+static RECT g_view_rects[7];
 static int g_hover_view = -1;
-static const char *const VIEW_NAMES[6] = {
-    "Chat", "Sessions", "Files", "Journal", "Activity", "Settings"
+static const char *const VIEW_NAMES[7] = {
+    "Chat", "Sessions", "Files", "Journal", "Activity", "Settings",
+    "Browser"
 };
+
+/* Browser view state (Phase 4, U-07): the panel model from
+ * browser_panel.c, refreshed by parsing browser_status result
+ * text where tool results arrive (the machine_status listener
+ * line's precedent). Never holds page content. */
+static MtBrowserPanel g_browser_panel;
 
 /* Chat card-stack scrolling (Phase 3 scroll fix). Before this the
  * stack was bottom-anchored with no offset at all: once the cards
@@ -377,6 +387,7 @@ static void refresh(void) {
 /* ---------- the input box ---------- */
 
 static void run_tool(const char *name); /* below */
+static void run_tool_args(const char *name, const char *args_json);
 static void on_connect_click(void);     /* below */
 static void on_update_click(void);      /* below */
 static void voice_toggle(void);         /* below */
@@ -816,7 +827,16 @@ static void layout_edit(void) {
 static void set_view(int v) {
     if (v == g_view) { refresh(); return; }
     g_view = v;
-    if (v >= 1 && v <= 4) {
+    if (v == 6) {
+        /* Browser view: hide the input shell and ask the server
+         * for a fresh browser_status (its result refreshes the
+         * panel where results arrive). One call at a time, like
+         * every tool path here. */
+        ShowWindow(g_edit, SW_HIDE);
+        if (g_tstate == 2 && !g_busy &&
+            tether_call("browser_status", "{}") == 0)
+            g_busy = 1;
+    } else if (v >= 1 && v <= 4) {
         static const PanelsView map[5] = {
             PANELS_VIEW_SESSIONS, PANELS_VIEW_SESSIONS,
             PANELS_VIEW_FILES, PANELS_VIEW_JOURNAL,
@@ -1351,6 +1371,28 @@ static void voice_command_dispatch(VoiceCommand *cmd) {
 
 /* ---------- tools ---------- */
 
+/* The generic guarded tool call with caller-supplied arguments
+ * (Phase 4 wiring: the browser panel's takeover/resume button).
+ * Same one-at-a-time discipline and failure card as run_tool. */
+static void run_tool_args(const char *name, const char *args_json) {
+    if (g_tstate != 2) return;
+    if (g_busy) {
+        add_message(KIND_TETHER, "Tether",
+                    "A tool call is already running; one at a time "
+                    "for now.");
+        refresh();
+        return;
+    }
+    if (tether_call(name, args_json) == 0) {
+        g_busy = 1;
+    } else {
+        add_message(KIND_TETHER, "Tether",
+                    "That call did not start: the tether is not "
+                    "connected, or another call is still running.");
+    }
+    refresh();
+}
+
 static void run_tool(const char *name) {
     if (g_tstate != 2) return;
     if (g_busy) {
@@ -1573,8 +1615,8 @@ static void paint(void) {
     ry += 52.0f;
     mt_draw_fill_rect(g_draw, PAD, ry, RAIL_W - PAD * 2, 1.0f, COL_BORDER);
     ry += 14.0f;
-    /* View switcher (Area D): six entries, Ctrl+1..6. */
-    for (int i = 0; i < 6; i++) {
+    /* View switcher (Area D): seven entries, Ctrl+1..7. */
+    for (int i = 0; i < MT_VIEW_COUNT; i++) {
         g_view_rects[i].left = (LONG)PAD;
         g_view_rects[i].top = (LONG)ry;
         g_view_rects[i].right = (LONG)(RAIL_W - PAD);
@@ -2013,6 +2055,40 @@ static void paint(void) {
         float px = RAIL_W + PAD;
         float py = TITLE_H + 8.0f;
         panels_paint(g_draw, px, py, W - px - PAD, H - py - PAD);
+    } else if (g_view == 6) {
+        /* Browser view (Phase 4, U-07): the panel model renders
+         * the Tether-side browser state lines and the Take
+         * over / Resume button. Page content is never drawn:
+         * there is no embedded renderer, and the model's last
+         * line says so in the window itself. */
+        float px = RAIL_W + PAD;
+        float py = TITLE_H + 8.0f;
+        float pw = W - px - PAD;
+        mt_browser_panel_layout(&g_browser_panel, px, py, pw);
+        char lines[MT_BROWSER_MAX_LINES][MT_BROWSER_LINE_MAX];
+        int n = mt_browser_format_lines(&g_browser_panel.state,
+                                        lines, MT_BROWSER_MAX_LINES);
+        float ly = py + 44.0f;
+        for (int i = 0; i < n; i++) {
+            mt_draw_text(g_draw, lines[i], px, ly, pw, 20.0f, 13.0f,
+                         COL_TEXT, 0);
+            ly += 24.0f;
+        }
+        const char *blabel = g_browser_panel.state.takeover
+                                 ? "Resume" : "Take over";
+        mt_draw_fill_round_rect(g_draw, g_browser_panel.btn_x,
+                                g_browser_panel.btn_y,
+                                g_browser_panel.btn_w,
+                                g_browser_panel.btn_h, 8.0f, COL_CARD);
+        mt_draw_stroke_round_rect(g_draw, g_browser_panel.btn_x,
+                                  g_browser_panel.btn_y,
+                                  g_browser_panel.btn_w,
+                                  g_browser_panel.btn_h, 8.0f,
+                                  COL_BORDER, 1.0f);
+        draw_button_label(blabel, g_browser_panel.btn_x,
+                          g_browser_panel.btn_y,
+                          g_browser_panel.btn_w,
+                          g_browser_panel.btn_h, 12.0f, COL_TEXT, 0);
     } else {
         /* Settings view (Area F): painted by the module into the
          * content region, scrolled by re-painting above the
@@ -2148,6 +2224,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             sync_perm_cards();
             perms_get_mode(g_perm_mode, sizeof g_perm_mode);
             mt_settings_view_init(&g_settings_view);
+            mt_browser_panel_init(&g_browser_panel);
             run_first_run_checks();
             /* Phase 4 surfaces: live bindings, palette, tray. */
             mt_keys_load(&g_keys);
@@ -2267,7 +2344,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int hm = PtInRect(&g_mic_rect, pt) ? 1 : 0;
             int ha = PtInRect(&g_attach_rect, pt) ? 1 : 0;
             int hv = -1;
-            for (int i = 0; i < 6; i++)
+            for (int i = 0; i < MT_VIEW_COUNT; i++)
                 if (PtInRect(&g_view_rects[i], pt)) hv = i;
             int hct = (g_view == 0 && g_chat_bar &&
                        PtInRect(&g_chat_thumb_rect, pt)) ? 1 : 0;
@@ -2401,9 +2478,28 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 voice_toggle();
                 return 0;
             }
-            for (int i = 0; i < 6; i++) {
+            for (int i = 0; i < MT_VIEW_COUNT; i++) {
                 if (PtInRect(&g_view_rects[i], pt)) {
                     set_view(i);
+                    return 0;
+                }
+            }
+            if (g_view == 6) {
+                /* Browser view (Phase 4, U-07/U-11): the panel's
+                 * one button asks for takeover or resume through
+                 * the normal gated tool path; the next
+                 * browser_status refresh is what flips the
+                 * display. */
+                MtBrowserClick bc = mt_browser_panel_click(
+                    &g_browser_panel, (float)pt.x, (float)pt.y);
+                if (bc == MT_BROWSER_CLICK_TAKEOVER) {
+                    run_tool_args("browser_takeover",
+                                  "{\"action\":\"takeover\"}");
+                    return 0;
+                }
+                if (bc == MT_BROWSER_CLICK_RESUME) {
+                    run_tool_args("browser_takeover",
+                                  "{\"action\":\"resume\"}");
                     return 0;
                 }
             }
@@ -2562,6 +2658,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 g_listener_status,
                                 sizeof g_listener_status))
                             g_listener_status[0] = '\0';
+                    }
+                    /* Phase 4 (U-07): browser_status result text
+                     * refreshes the Browser view's panel state,
+                     * the same arrival-point pattern. */
+                    if (strcmp(res->tool, "browser_status") == 0) {
+                        mt_browser_state_parse(
+                            res->text ? res->text : "",
+                            &g_browser_panel.state);
                     }
                     InvalidateRect(hwnd, NULL, FALSE);
                 }

@@ -30,11 +30,13 @@ static const char *k_names[MT_KEYACT_COUNT] = {
     "Switch to the Chat view", "Switch to the Sessions view",
     "Switch to the Files view", "Switch to the Journal view",
     "Switch to the Activity view", "Switch to the Settings view",
+    "Switch to the Browser view",
     "Stop / cancel",
 };
 static const char *k_defaults[MT_KEYACT_COUNT] = {
     "Ctrl+Enter", "Ctrl+Alt+Space",
     "Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+6",
+    "Ctrl+7",
     "Esc",
 };
 static const char *k_config_keys[MT_KEYACT_COUNT] = {
@@ -42,6 +44,7 @@ static const char *k_config_keys[MT_KEYACT_COUNT] = {
     "shortcut_view_chat", "shortcut_view_sessions",
     "shortcut_view_files", "shortcut_view_journal",
     "shortcut_view_activity", "shortcut_view_settings",
+    "shortcut_view_browser",
     "shortcut_stop",
 };
 
@@ -52,7 +55,7 @@ const char *mt_keyact_default_spec(int a) {
     return (a >= 0 && a < MT_KEYACT_COUNT) ? k_defaults[a] : "";
 }
 int mt_keyact_view(int a) {
-    if (a >= MT_KEYACT_VIEW_CHAT && a <= MT_KEYACT_VIEW_SETTINGS)
+    if (a >= MT_KEYACT_VIEW_CHAT && a <= MT_KEYACT_VIEW_BROWSER)
         return a - MT_KEYACT_VIEW_CHAT;
     return -1;
 }

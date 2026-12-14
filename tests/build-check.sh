@@ -59,7 +59,7 @@ echo "== tool-list fragments parse (Phase 4 coordinator regression) =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/test_tools_json \
         tests/test_tools_json.c server/tools.c server/filetools.c \
         server/screen.c server/systools.c server/transfer.c \
-        server/sha256.c server/input.c server/listener.c \
+        server/sha256.c server/input.c server/browser.c server/listener.c \
         server/dispatch.c server/core.c server/json.c -lpthread \
         && ./build/test_tools_json > build/test-tools-json-latest.log 2>&1; then
     pass "tool-list fragments parse ($(grep -c '^PASS' build/test-tools-json-latest.log) fragment checks)"
@@ -86,7 +86,7 @@ fi
 echo "== transfer client + wire smoke (Phase 4 F-06.2) =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/transfer_harness \
         tests/transfer_harness.c server/listener.c server/dispatch.c \
-        server/transfer.c server/sha256.c server/input.c server/core.c server/json.c -lpthread \
+        server/transfer.c server/sha256.c server/input.c server/browser.c server/core.c server/json.c -lpthread \
         && gcc -std=c17 -Wall -Wextra -O2 -o build/tether-put \
         client/tether-put.c server/json.c server/sha256.c \
         && gcc -std=c17 -Wall -Wextra -O2 -o build/fake_connect_proxy \
@@ -105,7 +105,7 @@ fi
 echo "== input tools (Phase 4 F-01), harness + smoke =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/input_harness \
         tests/input_harness.c server/dispatch.c server/input.c \
-        server/transfer.c server/sha256.c server/core.c server/json.c; then
+        server/transfer.c server/sha256.c server/browser.c server/core.c server/json.c; then
     pass "input harness builds natively, warning-clean"
 else
     fail "input harness build"
@@ -188,7 +188,7 @@ fi
 
 echo "== settings and first-run, native unit test =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/test_settings \
-        tests/test_settings.c app/settings.c app/config.c app/palette_file.c app/keys.c server/core.c \
+        tests/test_settings.c app/settings.c app/config.c app/palette_file.c app/keys.c app/browser_panel.c server/core.c \
         && ./build/test_settings > build/test-settings-latest.log 2>&1; then
     pass "settings native test ($(tail -1 build/test-settings-latest.log))"
 else
@@ -199,6 +199,7 @@ echo "== Phase 4 app surfaces, native unit test =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/test_surfaces \
         tests/test_surfaces.c app/palette_file.c app/keys.c \
         app/account.c app/tray.c app/settings.c app/config.c \
+        app/browser_panel.c \
         server/core.c \
         && ./build/test_surfaces > build/test-surfaces-latest.log 2>&1; then
     pass "Phase 4 app surfaces native test ($(tail -1 build/test-surfaces-latest.log))"
