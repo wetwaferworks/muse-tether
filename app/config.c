@@ -105,7 +105,12 @@ int mt_config_set(const char *key, const char *value) {
               "# repo_dir: the muse-tether git checkout the Check for\n"
               "# updates button fetches, rebuilds, and relaunches from.\n"
               "# agent_command / agent_args: the local agent process the\n"
-              "# conversation layer runs (docs/BUILD-OUT.md section 4).\n",
+              "# conversation layer runs (docs/BUILD-OUT.md section 4).\n"
+              "# agent_transport / remote_target / remote_host /\n"
+              "# remote_port / remote_chatd_command: the Phase 3 remote\n"
+              "# transport (docs/CHAT-SPAN.md section 4.2). The chat\n"
+              "# pairing token is not a key in this file; it lives in\n"
+              "# chat-token.txt in the data directory.\n",
               f);
     }
 

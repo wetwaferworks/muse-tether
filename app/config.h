@@ -12,6 +12,11 @@
  *   repo_dir, agent_command, agent_args, agent_mode,
  *   agent_turn_marker, agent_idle_ms, active_session, voice_wake,
  *   update_restore_connect
+ * Phase 3 remote transport keys (docs/CHAT-SPAN.md section 4.2):
+ *   agent_transport, remote_target, remote_host, remote_port,
+ *   remote_chatd_command
+ * The chat pairing token is NOT a key here: it lives only in
+ * <data dir>/chat-token.txt (section 4.2).
  */
 #ifndef MUSE_TETHER_CONFIG_H
 #define MUSE_TETHER_CONFIG_H
