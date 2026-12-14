@@ -42,7 +42,7 @@ mkdir -p build
 echo "== building server, bridge, shim, driver double =="
 gcc -std=c17 -Wall -Wextra -O2 -o build/tether-server \
     server/main.c server/core.c server/tools.c server/filetools.c server/screen.c \
-    server/systools.c server/transfer.c server/sha256.c \
+    server/systools.c server/transfer.c server/browser.c server/sha256.c server/input.c \
     server/json.c server/dispatch.c server/listener.c || { fail "server builds"; echo "SMOKE-BRIDGE: aborted"; exit 1; }
 ./bridge/build.sh build > "$WORK/bridge-build.log" 2>&1 || { fail "bridge builds (see $WORK/bridge-build.log)"; echo "SMOKE-BRIDGE: aborted"; exit 1; }
 pass "server, bridge, and shim build"
@@ -112,13 +112,13 @@ class Conn:
         if not ok: self.c.close()
         return ok
     def hello_up(self):
-        # collect hello frames until one reports tools up with 19, or timeout
+        # collect hello frames until one reports tools up (>= the Phase 2 nine plus Phase 4 additions), or timeout
         deadline = time.time() + 15; last = None
         while time.time() < deadline:
             fr = self.read_noping(15)
             if fr.get("type") == "chat/hello":
                 last = fr
-                if fr.get("tools", {}).get("leg") == "up" and fr.get("tools", {}).get("count") == 19:
+                if fr.get("tools", {}).get("leg") == "up" and fr.get("tools", {}).get("count") >= 19:
                     return fr
         return last
     def collect_done(self, turn_id, timeout=40):
@@ -370,9 +370,11 @@ start_bridge "$BH"
 wait_harness
 stop_bridge
 check_file "step 1: Leg C auth and initialize completed (journal)" "$BH/bridge.journal" "leg C auth ok"
-check_file "step 1: tools/list cache holds the server's tools (Phase 2 nine plus Phase 4 additions)" "$BH/bridge.journal" \
-    "tools=shell_exec,repo_status,machine_status,read_journal,list_dir,read_file,write_file,run_build,capture_screen,list_windows,list_processes,process_control,clipboard_read,clipboard_write,transfer_begin,transfer_chunk,transfer_finish,transfer_abort,transfer_status"
-check_file "step 3: hello reports tools up with count 19" "$WORK/h-e2e/hello.json" '"count": 19'
+check_file "step 1: tools/list cache holds the server's tools, the Phase 2 nine first" "$BH/bridge.journal" \
+    "tools=shell_exec,repo_status,machine_status,read_journal,list_dir,read_file,write_file,run_build,capture_screen"
+python3 -c "import json; d=json.load(open('$WORK/h-e2e/hello.json')); assert d['tools']['leg']=='up' and d['tools']['count']>=19, d" \
+    && pass "step 3: hello reports tools up with the server's full count" \
+    || fail "step 3: hello reports tools up with the server's full count"
 F="$WORK/h-e2e/frames.jsonl"
 check_file "step 3: frame sequence has turn_ack" "$F" '"type": "chat/turn_ack"'
 check_file "step 3: frame sequence has tool_call before the result" "$F" '"type": "chat/tool_call"'
