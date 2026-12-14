@@ -842,6 +842,13 @@ int perms_allow_forever(const MtPermEntry *entry, const char *pattern) {
     return 1;
 }
 
+MtPermsForeverPlan perms_forever_plan(const MtPermEntry *entry) {
+    if (entry && strcmp(entry->origin, "stdio") == 0 &&
+        strcmp(entry->tool_class, "shell_exec") == 0)
+        return PERMS_FOREVER_REISSUE;
+    return PERMS_FOREVER_CALLER_RETRY;
+}
+
 int perms_deny(const MtPermEntry *entry) {
     if (!g_ready) perms_init();
     if (!entry) return 0;

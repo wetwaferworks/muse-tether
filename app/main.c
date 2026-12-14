@@ -296,7 +296,7 @@ static void perm_mode_confirm(void); /* defined with the perms wiring */
 typedef struct {
     MtPermEntry entry; /* the card OWNS a copy */
     int resolved;
-    char outcome[256];
+    char outcome[640]; /* grant pattern + what happened, one line */
     RECT once_rect, forever_rect, deny_rect;
 } PermCard;
 static PermCard g_perm_cards[MAX_PERM_CARDS];
@@ -308,6 +308,7 @@ static RECT g_kill_rect = {0};
 static RECT g_mode_rect = {0};
 static char g_perm_mode[32] = PERMS_MODE_ASK_FIRST;
 static void perm_resolve(int idx, const char *outcome);
+static int perms_reissue(const char *cmd, void *ctx); /* perms wiring */
 
 /* Image attachments (Area C). The pending list, the Attach
  * button, the thumbnail strip above the input, and a small bitmap
@@ -617,13 +618,54 @@ static void edit_send(void) {
             char why[256];
             if (!perms_pattern_valid(utf8, why, sizeof why)) {
                 add_message(KIND_TETHER, "Tether", why);
-            } else if (idx < g_perm_card_count) {
+            } else if (idx >= g_perm_card_count) {
+                /* Workstation-readiness Defect 2: the armed card
+                 * went away between the click and Enter, and this
+                 * used to be a silent no-op: the box cleared and
+                 * nothing at all happened. Say so, plainly. */
+                add_message(KIND_TETHER, "Tether",
+                            "That permission card is no longer "
+                            "there, so nothing was written to "
+                            "grants.txt.");
+            } else {
                 MtPermEntry entry = g_perm_cards[idx].entry;
                 if (perms_allow_forever(&entry, utf8)) {
-                    char outcome[300];
-                    snprintf(outcome, sizeof outcome,
-                             "allowed forever: `%s` is now a "
-                             "permanent line in grants.txt", utf8);
+                    /* Defect 2: writing the grant is not the
+                     * whole flow. Allow once re-issues the call;
+                     * Allow forever now completes the request the
+                     * same way when the call is the app's own
+                     * (perms_forever_plan): re-issued at once
+                     * under the new permanent grant, with no
+                     * transient grant involved, so the allow-once
+                     * finish hook does not apply. Other classes
+                     * belong to callers the app cannot re-issue
+                     * for; the card says the caller may retry. */
+                    char outcome[768];
+                    MtPermsForeverPlan plan = perms_forever_plan(&entry);
+                    if (plan == PERMS_FOREVER_REISSUE && !g_busy &&
+                        !perms_allow_once_in_flight() &&
+                        perms_reissue(entry.command, NULL) == 0) {
+                        g_busy = 1;
+                        snprintf(outcome, sizeof outcome,
+                                 "allowed forever: `%s` is now a "
+                                 "permanent line in grants.txt, "
+                                 "and the call was re-issued under "
+                                 "it", utf8);
+                    } else if (plan == PERMS_FOREVER_REISSUE) {
+                        snprintf(outcome, sizeof outcome,
+                                 "allowed forever: `%s` is now a "
+                                 "permanent line in grants.txt. "
+                                 "The call was not re-issued (the "
+                                 "tether is busy or not connected); "
+                                 "run it again and the grant covers "
+                                 "it", utf8);
+                    } else {
+                        snprintf(outcome, sizeof outcome,
+                                 "allowed forever: `%s` is now a "
+                                 "permanent line in grants.txt; "
+                                 "the caller may retry now (nothing "
+                                 "was re-issued from here)", utf8);
+                    }
                     perm_resolve(idx, outcome);
                 } else {
                     add_message(KIND_TETHER, "Tether",

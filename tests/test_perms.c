@@ -623,6 +623,69 @@ static void test_allow_once_grant(void) {
           "grant: refused grants leave no companion file");
 }
 
+/* ---------- allow forever completes the flow (Defect 2) ---------- */
+
+static void test_allow_forever_flow(void) {
+    /* The plan: which entries the app re-issues under the new
+     * permanent grant, and which belong to a caller who retries.
+     * This is the decision main.c's Enter path acts on; before
+     * the fix there was no re-issue at all, and the flow ended
+     * at the grants.txt write with the request unrun. */
+    MtPermEntry e;
+    CHECK(perms_parse_line(
+              "2026-12-14T08:00:00Z\tPENDING\tgit status\n", &e) == 1,
+          "forever flow: legacy entry parses");
+    CHECK(perms_forever_plan(&e) == PERMS_FOREVER_REISSUE,
+          "forever flow: stdio shell_exec is re-issued");
+    CHECK(perms_parse_line(
+              "2026-12-14T08:00:00Z\tPENDING\ttailnet\tgit status\n",
+              &e) == 1,
+          "forever flow: tailnet entry parses");
+    CHECK(perms_forever_plan(&e) == PERMS_FOREVER_CALLER_RETRY,
+          "forever flow: a tailnet call is the caller's retry");
+    CHECK(perms_parse_line(
+              "2026-12-14T08:00:00Z\tPENDING\tstdio\tcapture_screen\n",
+              &e) == 1,
+          "forever flow: capture_screen entry parses");
+    CHECK(perms_forever_plan(&e) == PERMS_FOREVER_CALLER_RETRY,
+          "forever flow: a non-shell class is the caller's retry");
+    CHECK(perms_forever_plan(NULL) == PERMS_FOREVER_CALLER_RETRY,
+          "forever flow: no entry, no re-issue");
+
+    /* The lifecycle against the server's REAL gate: refused,
+     * allow-forever, granted; still granted after the startup
+     * sweep (permanent means the gate keeps seeing it); and an
+     * exact grant does not leak onto a different command. */
+    TetherConfig cfg;
+    tether_config_load(&cfg);
+    write_text("permission-requests.log",
+               "2026-12-14T08:01:00Z\tPENDING\t"
+               "defect-two-probe --check\n");
+    CHECK(tether_permission_check(&cfg, "defect-two-probe --check") == 0,
+          "forever flow: the real gate refuses before any grant");
+    perms_init();
+    perms_poll();
+    const MtPermEntry *found = NULL;
+    for (int i = 0; i < perms_pending_count(); i++) {
+        const MtPermEntry *cand = perms_pending_at(i);
+        if (cand && strcmp(cand->command,
+                           "defect-two-probe --check") == 0)
+            found = cand;
+    }
+    CHECK(found != NULL, "forever flow: the refusal is pending");
+    if (!found) return;
+    MtPermEntry entry = *found;
+    CHECK(perms_allow_forever(&entry, entry.command) == 1,
+          "forever flow: allow-forever writes the grant");
+    CHECK(tether_permission_check(&cfg, "defect-two-probe --check") == 1,
+          "forever flow: the real gate grants the identical call");
+    perms_init(); /* the startup sweep must not touch it */
+    CHECK(tether_permission_check(&cfg, "defect-two-probe --check") == 1,
+          "forever flow: still granted after a restart sweep");
+    CHECK(tether_permission_check(&cfg, "defect-two-probe --other") == 0,
+          "forever flow: a different command is still refused");
+}
+
 /* ---------- mode writer ---------- */
 
 static void test_mode_writer(void) {
@@ -715,6 +778,7 @@ int main(void) {
     test_crash_sweep();
     test_allow_forever();
     test_allow_once_grant();
+    test_allow_forever_flow();
     test_mode_writer();
     test_mode_missing_file();
     test_kill_switch();

@@ -313,6 +313,22 @@ int perms_allow_once_grant(const MtPermEntry *entry);
  * Returns 1 on success. */
 int perms_allow_forever(const MtPermEntry *entry, const char *pattern);
 
+/* What completing an allow-forever grant means for the pending
+ * call (workstation-readiness Defect 2: the button's flow must
+ * finish the owner's request, not only write the grant). A stdio
+ * shell_exec is the app's own call: main.c re-issues it at once
+ * under the new permanent grant, as Allow once does (without the
+ * transient grant, so no allow-once finish hook applies). Every
+ * other class, and any tailnet-origin call, belongs to a caller
+ * the app cannot re-issue for (for write_file it never sees the
+ * content; a tailnet caller is remote): the caller retries under
+ * the grant. Pure: a function of the entry only. */
+typedef enum {
+    PERMS_FOREVER_CALLER_RETRY = 0,
+    PERMS_FOREVER_REISSUE
+} MtPermsForeverPlan;
+MtPermsForeverPlan perms_forever_plan(const MtPermEntry *entry);
+
 /* Deny: write NOTHING to grants.txt; the refusal stands. The entry
  * is remembered as resolved in app-side state only
  * (perms-resolved.txt) so it stops nagging, and the denial is

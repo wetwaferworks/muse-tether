@@ -257,7 +257,12 @@ buttons:
   leftover is swept at the next app start).
 - **Allow forever...** prefills the input box with the command so
   the grant pattern can be edited first (end it with `*` for a
-  prefix); Enter writes it to `grants.txt` permanently.
+  prefix); Enter writes it to `grants.txt` permanently. For a
+  shell command the app itself sent, the call is then re-issued
+  at once under the new grant, like Allow once (or the card says
+  why it was not, and that running it again is covered); for the
+  other tool classes and tailnet calls the caller retries under
+  the grant.
 - **Deny** writes nothing.
 
 The rail also shows the current `permission_mode`, a **Switch
