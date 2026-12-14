@@ -42,10 +42,17 @@ const char TETHER_TOOLS_JSON[] =
 int tether_tool_call(TetherConfig *cfg, const char *origin,
                      const char *name, const Json *args,
                      StrBuf *text_out, StrBuf *content_out,
-                     char *summary, size_t summary_len) {
+                     char *summary, size_t summary_len,
+                     char *result_summary, size_t result_summary_len) {
     (void)content_out;
-    return tether_transfer_tool_call(cfg, origin, name, args, text_out,
-                                     summary, summary_len);
+    int rc = tether_transfer_tool_call(cfg, origin, name, args, text_out,
+                                       summary, summary_len);
+    /* Mirror tools.c: transfer result texts are audited fact
+     * lines, safe as the journal's result summary. */
+    if (rc != -1 && result_summary && result_summary_len)
+        tether_oneline(result_summary, result_summary_len,
+                       text_out->buf ? text_out->buf : "", 200);
+    return rc;
 }
 
 int main(void) {

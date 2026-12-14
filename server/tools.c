@@ -221,97 +221,185 @@ static int tool_read_journal(TetherConfig *cfg, const Json *args, StrBuf *out) {
     return 0;
 }
 
+/* Result-summary helpers for the journal contract (tools.h):
+ * mirror a designed fact-line result, or record fact + size for a
+ * content-bearing one. */
+static void rsum_mirror(char *rsum, size_t rsum_len, const StrBuf *text) {
+    if (rsum && rsum_len)
+        tether_oneline(rsum, rsum_len, text->buf ? text->buf : "", 200);
+}
+
+static void rsum_fact_size(char *rsum, size_t rsum_len, const char *tool,
+                           const StrBuf *text) {
+    if (rsum && rsum_len)
+        snprintf(rsum, rsum_len, "%s result: %zu bytes (content not journaled)",
+                 tool, text->len);
+}
+
 int tether_tool_call(TetherConfig *cfg, const char *origin,
                      const char *name, const Json *args,
                      StrBuf *text_out, StrBuf *content_out,
-                     char *summary, size_t summary_len) {
+                     char *summary, size_t summary_len,
+                     char *result_summary, size_t result_summary_len) {
     if (summary && summary_len) summary[0] = '\0';
+    if (result_summary && result_summary_len) result_summary[0] = '\0';
     if (!name) return -1;
 
     if (strcmp(name, "shell_exec") == 0) {
         const char *cmd = json_get_string(args, "command", "");
         if (summary) tether_oneline(summary, summary_len, cmd, 160);
-        return tool_shell_exec(cfg, origin, args, text_out);
+        int rc = tool_shell_exec(cfg, origin, args, text_out);
+        /* Command output can carry anything the command printed:
+         * file contents, secrets, screen text. Fact + size only. */
+        rsum_fact_size(result_summary, result_summary_len, "shell_exec",
+                       text_out);
+        return rc;
     }
     if (strcmp(name, "repo_status") == 0) {
         const char *path = json_get_string(args, "path", "");
         if (summary) tether_oneline(summary, summary_len, path, 160);
-        return tool_repo_status(cfg, args, text_out);
+        int rc = tool_repo_status(cfg, args, text_out);
+        rsum_mirror(result_summary, result_summary_len, text_out);
+        return rc;
     }
     if (strcmp(name, "machine_status") == 0) {
-        return tool_machine_status(cfg, args, text_out);
+        int rc = tool_machine_status(cfg, args, text_out);
+        rsum_mirror(result_summary, result_summary_len, text_out);
+        return rc;
     }
     if (strcmp(name, "read_journal") == 0) {
-        return tool_read_journal(cfg, args, text_out);
+        int rc = tool_read_journal(cfg, args, text_out);
+        /* The result IS journal text; never journal it again. */
+        rsum_fact_size(result_summary, result_summary_len, "read_journal",
+                       text_out);
+        return rc;
     }
     if (strcmp(name, "list_dir") == 0) {
-        return tether_tool_list_dir(cfg, origin, args, text_out,
-                                    summary, summary_len);
+        int rc = tether_tool_list_dir(cfg, origin, args, text_out,
+                                      summary, summary_len);
+        rsum_mirror(result_summary, result_summary_len, text_out);
+        return rc;
     }
     if (strcmp(name, "read_file") == 0) {
-        return tether_tool_read_file(cfg, origin, args, text_out,
-                                     summary, summary_len);
+        int rc = tether_tool_read_file(cfg, origin, args, text_out,
+                                       summary, summary_len);
+        if (rc == 0) {
+            /* The result text is the file's content. The journal
+             * records the fact, the canonical path (the arguments
+             * summary), and the byte count... never the content
+             * (code review 2026-12-13, Finding 1). */
+            if (result_summary && result_summary_len)
+                snprintf(result_summary, result_summary_len,
+                         "read_file %s: %zu bytes read (content not journaled)",
+                         summary ? summary : "", text_out->len);
+        } else {
+            /* Error results are fact lines (path, size, refusal). */
+            rsum_mirror(result_summary, result_summary_len, text_out);
+        }
+        return rc;
     }
     if (strcmp(name, "write_file") == 0) {
-        return tether_tool_write_file(cfg, origin, args, text_out,
-                                      summary, summary_len);
+        int rc = tether_tool_write_file(cfg, origin, args, text_out,
+                                        summary, summary_len);
+        rsum_mirror(result_summary, result_summary_len, text_out);
+        return rc;
     }
     if (strcmp(name, "run_build") == 0) {
-        return tether_tool_run_build(cfg, origin, args, text_out,
-                                     summary, summary_len);
+        int rc = tether_tool_run_build(cfg, origin, args, text_out,
+                                       summary, summary_len);
+        /* Build output is arbitrary program output, like
+         * shell_exec's. Fact + size only. */
+        rsum_fact_size(result_summary, result_summary_len, "run_build",
+                       text_out);
+        return rc;
     }
     if (strcmp(name, "capture_screen") == 0) {
-        return tether_tool_capture_screen(cfg, origin, text_out,
-                                          content_out, summary,
-                                          summary_len);
+        int rc = tether_tool_capture_screen(cfg, origin, text_out,
+                                            content_out, summary,
+                                            summary_len);
+        /* The image travels in content_out, which dispatch never
+         * journals; the text result is a fact line (dimensions,
+         * byte count, channel). */
+        rsum_mirror(result_summary, result_summary_len, text_out);
+        return rc;
     }
     if (strcmp(name, "list_windows") == 0) {
-        return tether_tool_list_windows(cfg, origin, text_out,
-                                        summary, summary_len);
+        int rc = tether_tool_list_windows(cfg, origin, text_out,
+                                          summary, summary_len);
+        rsum_mirror(result_summary, result_summary_len, text_out);
+        return rc;
     }
     if (strcmp(name, "list_processes") == 0) {
-        return tether_tool_list_processes(cfg, origin, text_out,
-                                          summary, summary_len);
+        int rc = tether_tool_list_processes(cfg, origin, text_out,
+                                            summary, summary_len);
+        rsum_mirror(result_summary, result_summary_len, text_out);
+        return rc;
     }
     if (strcmp(name, "process_control") == 0) {
-        return tether_tool_process_control(cfg, origin, args, text_out,
-                                           summary, summary_len);
+        int rc = tether_tool_process_control(cfg, origin, args, text_out,
+                                             summary, summary_len);
+        rsum_mirror(result_summary, result_summary_len, text_out);
+        return rc;
     }
     if (strcmp(name, "clipboard_read") == 0) {
-        return tether_tool_clipboard_read(cfg, origin, text_out,
-                                          content_out, summary,
-                                          summary_len);
+        int rc = tether_tool_clipboard_read(cfg, origin, text_out,
+                                            content_out, summary,
+                                            summary_len);
+        /* Content travels in content_out; the text result is
+         * fact + size by design (systools.c). */
+        rsum_mirror(result_summary, result_summary_len, text_out);
+        return rc;
     }
     if (strcmp(name, "clipboard_write") == 0) {
-        return tether_tool_clipboard_write(cfg, origin, args, text_out,
-                                           summary, summary_len);
+        int rc = tether_tool_clipboard_write(cfg, origin, args, text_out,
+                                             summary, summary_len);
+        rsum_mirror(result_summary, result_summary_len, text_out);
+        return rc;
     }
     /* Phase 4 F-06: the transfer tools route to transfer.c,
      * which carries their confine/gate/journal behavior in the
-     * same shapes filetools.c uses. */
+     * same shapes filetools.c uses. Their result texts are
+     * audited fact lines (ids, chunk counts, hash prefixes,
+     * paths): payload bytes arrive in the arguments, never in a
+     * result, so mirroring the one-lined result is safe. */
     {
         int trc = tether_transfer_tool_call(cfg, origin, name, args,
                                             text_out, summary,
                                             summary_len);
-        if (trc != -1) return trc;
+        if (trc != -1) {
+            rsum_mirror(result_summary, result_summary_len, text_out);
+            return trc;
+        }
     }
     /* Phase 4 F-01: the input tools route to input.c, which
      * carries their gate, journal, kill-switch, and yield
-     * behavior in the same shapes as transfer.c. */
+     * behavior in the same shapes as transfer.c. Their result
+     * texts are audited fact lines (coordinates, counts, the
+     * key_press chord spec, which is also the gate subject);
+     * typed content never appears in a result. */
     {
         int irc = tether_input_tool_call(cfg, origin, name, args,
                                          text_out, summary,
                                          summary_len);
-        if (irc != -1) return irc;
+        if (irc != -1) {
+            rsum_mirror(result_summary, result_summary_len, text_out);
+            return irc;
+        }
     }
     /* Phase 4 F-11/F-12/F-13/U-11: the browser tools route to
      * browser.c, which carries their gate subjects, takeover
-     * discipline, and journal summaries. */
+     * discipline, and journal summaries. Their result texts are
+     * audited fact lines (state, profile names, and URLs, which
+     * are also the calls' arguments); page content is never
+     * returned (the CDP layer reports not-landed). */
     {
         int brc = tether_browser_tool_call(cfg, origin, name, args,
                                            text_out, summary,
                                            summary_len);
-        if (brc != -1) return brc;
+        if (brc != -1) {
+            rsum_mirror(result_summary, result_summary_len, text_out);
+            return brc;
+        }
     }
     return -1;
 }

@@ -41,13 +41,20 @@ const char TETHER_TOOLS_JSON[] = TETHER_INPUT_TOOLS_JSON_LITERAL;
 int tether_tool_call(TetherConfig *cfg, const char *origin,
                      const char *name, const Json *args,
                      StrBuf *text_out, StrBuf *content_out,
-                     char *summary, size_t summary_len) {
+                     char *summary, size_t summary_len,
+                     char *result_summary, size_t result_summary_len) {
     (void)content_out;
     int rc = tether_input_tool_call(cfg, origin, name, args, text_out,
                                     summary, summary_len);
-    if (rc != -1) return rc;
-    return tether_transfer_tool_call(cfg, origin, name, args, text_out,
-                                     summary, summary_len);
+    if (rc == -1)
+        rc = tether_transfer_tool_call(cfg, origin, name, args, text_out,
+                                       summary, summary_len);
+    /* Mirror tools.c: these families' result texts are audited
+     * fact lines, safe as the journal's result summary. */
+    if (rc != -1 && result_summary && result_summary_len)
+        tether_oneline(result_summary, result_summary_len,
+                       text_out->buf ? text_out->buf : "", 200);
+    return rc;
 }
 
 static void emit_stdout(void *ctx, const char *line) {

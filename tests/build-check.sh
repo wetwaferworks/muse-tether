@@ -73,6 +73,12 @@ else
     fail "listener smoke test (see build/smoke-listener-latest.log)"
 fi
 
+if ./tests/smoke-regressions.sh ./build/tether-server > build/smoke-regressions-latest.log 2>&1; then
+    pass "code-review regression test ($(grep -c '^PASS' build/smoke-regressions-latest.log) checks)"
+else
+    fail "code-review regression test (see build/smoke-regressions-latest.log)"
+fi
+
 if ./tests/smoke-bridge.sh > build/smoke-bridge-latest.log 2>&1; then
     pass "bridge smoke test ($(grep -c '^PASS' build/smoke-bridge-latest.log) checks)"
 else

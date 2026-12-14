@@ -92,8 +92,11 @@ static void handle_tools_call(TetherConfig *cfg, const char *origin,
     StrBuf content;
     sb_init(&content);
     char summary[192];
+    char tool_result_summary[256];
     int rc = tether_tool_call(cfg, origin, name, args, &text, &content,
-                              summary, sizeof summary);
+                              summary, sizeof summary,
+                              tool_result_summary,
+                              sizeof tool_result_summary);
 
     /* Journal args summary: non-stdio origins are prefixed so the
      * journal always shows where a call came from. */
@@ -104,7 +107,6 @@ static void handle_tools_call(TetherConfig *cfg, const char *origin,
     else
         snprintf(journal_args, sizeof journal_args, "%s", summary);
 
-    char result_summary[256];
     if (rc == -1) {
         tether_journal(cfg, name, journal_args, "error: unknown tool");
         reply_error(emit, ctx, id, -32602, "unknown tool");
@@ -112,8 +114,20 @@ static void handle_tools_call(TetherConfig *cfg, const char *origin,
         sb_free(&content);
         return;
     }
-    tether_oneline(result_summary, sizeof result_summary,
-                   text.buf ? text.buf : "", 200);
+    /* Journal ONLY the result summary the tool layer supplied
+     * (tools.h). Result text is never journaled generically: a
+     * content-bearing result (read_file's file content was the
+     * proven case, code review 2026-12-13, Finding 1) is recorded
+     * as fact and size by the tool layer, and a tool that supplies
+     * no summary is recorded as a bare byte count. */
+    char result_summary[256];
+    if (tool_result_summary[0]) {
+        tether_oneline(result_summary, sizeof result_summary,
+                       tool_result_summary, 200);
+    } else {
+        snprintf(result_summary, sizeof result_summary,
+                 "result: %zu bytes (not journaled)", text.len);
+    }
     tether_journal(cfg, name, journal_args, result_summary);
 
     StrBuf result;
