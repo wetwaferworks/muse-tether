@@ -408,3 +408,28 @@ a real agent conversation (a model CLI configured as agent_command);
 Eagle Ear's model download and a live microphone; the 125/150 percent
 DPI pass over the new views; the self-update cycle carrying this
 build to the workstation. None of that is claimed by bench proof.
+
+## 14. Phase 3 addendum: the chat span (December 13, 2026)
+
+Phase 3 gave the conversation layer a second transport: beside
+the local agent process, the chat can target the remote endpoint
+on Elfie's bench over the tailnet, per the plan's sections 18
+to 20. The design is docs/CHAT-SPAN.md (with its landed-state
+annotation); the components are the workstation rendezvous
+(server/chatd.c, built as tether-chatd), the app remote
+transport (app/remote.c behind the agent.h window contract,
+wired into app/main.c by the coordinator), the Settings Remote
+section (transport, target, host, port, chatd command, and the
+chat pairing token surface), and the bench bridge (bridge/),
+which dials out to both workstation listeners and drives a
+configured agent process whose tool calls pass the server's
+gates with origin tailnet. The campaign's defect addendum (the
+Chat view's clipped, unscrollable card stack) was fixed in the
+same campaign: a shared scroll model across the panels, wheel
+in the window and the focused edit control, a draggable
+scrollbar, keyboard scrolling, and follow-the-tail only at the
+bottom. Bench verification: build-check green including the
+remote core's unit and loopback suites, the bridge smoke, and
+the full-span smoke (tests/smoke-span.sh). The live session
+checklist is docs/PHASE3-SESSION.md; what remains unproven
+until it runs is listed there and in CHAT-SPAN section 8.

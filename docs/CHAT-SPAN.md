@@ -1413,3 +1413,51 @@ Named plainly, per the charter's own instruction:
 
 *End of design. Landed-state annotation to be added by the
 coordinator as the Phase 3 crews land.*
+
+## Landed-state annotation (coordinator, December 13, 2026)
+
+Landed and bench-verified, per section 7 as amended by the
+crews' integration notes (docs/integration-chatd.md,
+docs/integration-bridge.md, docs/integration-remote.md,
+docs/integration-settings-remote.md):
+
+- chatd (section 3.2) as designed; the coordinator's wiring
+  added it to build-check.sh, build.bat, and CMakeLists.txt.
+- The bridge (sections 5 and 6) as designed, with the named
+  incompletes its note records: the Leg E loopback-TCP
+  rendezvous fallback is unimplemented (Unix domain sockets
+  are the bench's form), the mcp driver class is verified at
+  shim level only (no MCP-capable driver exists on the bench),
+  and session-mode plain-class replay writes seed, transcript,
+  and message as one stdin block (the verified session path
+  is btp).
+- The app remote transport (section 4) as designed, with two
+  coordinator completions at integration: (1) chatd's
+  chat/status now relays the bridge hello's driver mode,
+  driver class, and tool count, so state 8's READY text names
+  them in the real span (the App crew's deviation 2, resolved
+  in favor of the design text); (2) a tool result's image
+  (section 3.6) is decoded and saved by the remote core and
+  delivered to the window as WM_AGENT_IMAGE, which moves it
+  beside the session and records the tool turn with it (the
+  App crew's deviation 5, completed). The `blocks`
+  images_delivered mapping follows section 4.1's paragraph
+  (AGENT_IMAGES_ARGS plus the exact wire word in the session's
+  tool turn).
+- The full-span smoke (tests/smoke-span.sh) runs one turn
+  through the real chatd, the real bridge, the scripted driver
+  double, and a bench-local server in a single run: turn_ack,
+  a gated machine_status call journaled with origin tailnet,
+  its tool_result, the reply chunks, and exactly one done.
+  This closes the bridge verification's scripted-Leg-A gap.
+- The scroll fix (the campaign's defect addendum) is landed
+  with the chat span: the Chat stack scrolls (wheel in both
+  the window and the focused edit control, a draggable
+  scrollbar, PageUp/PageDown/arrows), follows the tail only
+  when already at the bottom, and the five other views were
+  audited per-view in the scroll crew's report.
+
+Still unproven, exactly as section 8 states: the real tailnet
+path through the bench's runtime proxy, any production driver,
+and the two-machine experience. Those are the live session's
+work (docs/PHASE3-SESSION.md), not the bench's.

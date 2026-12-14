@@ -33,7 +33,8 @@ From a Developer Command Prompt for VS, at the repository root:
 build.bat
 ```
 
-That produces `tether-server.exe` and `muse-tether-app.exe`.
+That produces `tether-server.exe`, `tether-chatd.exe`, and
+`muse-tether-app.exe`.
 
 Or with CMake (any generator):
 
@@ -307,6 +308,46 @@ The planned shape for general releases is different: download a
 prebuilt binary and swap it in, no checkout or compiler involved.
 That is not implemented yet; the button above is the developer
 shape only.
+
+## Phase 3: chat over the tailnet (the chat span)
+
+The design is `docs/CHAT-SPAN.md`; the first live session is
+run from `docs/PHASE3-SESSION.md`. Three pieces:
+
+- `tether-chatd.exe` (built by `build.bat` and CMake beside the
+  server and the app) is the workstation rendezvous. The app
+  spawns it over stdio; it binds only the workstation's
+  Tailscale address (default port 8738) and relays the chat
+  protocol between the app and the bench endpoint. It reads
+  the chat pairing token from `chat-token.txt` in the data
+  directory; the app itself never holds the token's value.
+- The app's conversation layer gains a remote transport
+  (Settings, Remote section): transport Local agent or Remote
+  endpoint, the endpoint's name, this machine's tailnet
+  address, the chat port, and the token surface (Generate shows
+  the new token once; Replace takes a pasted one). Local mode
+  is unchanged in behavior. With Remote selected, sends,
+  streaming, Stop, tool-activity cards, and tool-result images
+  travel the wire; the eight statuses in the design are the
+  only things an unreached endpoint can produce.
+- `bridge/` is the bench-side endpoint (pure C; build with
+  `bridge/build.sh`). It dials OUT to chatd and to the
+  workstation's Phase 2 listener (the bench accepts no inbound
+  connections), authenticates to both with their pairing
+  tokens, and drives a configured agent process (plain, btp
+  tool-protocol, or MCP classes) whose tool calls pass the
+  workstation server's permission gates with origin `tailnet`.
+  Its config is `bridge.conf` in `$MUSE_TETHER_BRIDGE_HOME`
+  (keys in `bridge/bridge.h` and the bridge README section of
+  `docs/CHAT-SPAN.md` section 6); the chat token in it is a
+  secret and never enters the repository or any log.
+
+Verification from the bench: `tests/build-check.sh` runs the
+whole suite, including the remote core's unit test and six
+loopback scenarios against the real chatd, the bridge smoke
+(51 checks), and `tests/smoke-span.sh`, which runs one full
+turn through the real chatd, the real bridge, the scripted
+driver double, and a bench-local server in a single run.
 
 ## License
 

@@ -34,4 +34,16 @@ the new surface awaits the workstation. The Windows app comes
 first; a Linux app for a second compute node follows if the work
 allows.
 
+Phase 3 (the chat span) landed the same evening: the app's chat
+can target a remote endpoint over the tailnet instead of a local
+agent process. A rendezvous (`tether-chatd`) beside the app
+relays to the bench-side bridge, which drives a configured agent
+process whose Tether tool calls pass this machine's permission
+gates from inside the conversation. The design, with its honesty
+clause about what the endpoint is and is not, is
+`docs/CHAT-SPAN.md`; the first live session runs from
+`docs/PHASE3-SESSION.md`. Bench-verified end to end over
+loopback; the live two-machine session awaits JD and the bench
+joining his tailnet.
+
 Built by JD and Elfie, Wet Wafer Works.
