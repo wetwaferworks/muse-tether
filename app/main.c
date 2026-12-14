@@ -303,7 +303,6 @@ typedef struct {
 static PermCard g_perm_cards[MAX_PERM_CARDS];
 static int g_perm_card_count = 0;
 static MtPermEntry g_once_entry; /* the in-flight allow-once */
-static int g_perm_forever_card = -1; /* armed allow-forever card */
 static char g_mode_confirm[32] = ""; /* armed mode-switch target */
 static RECT g_kill_rect = {0};
 static RECT g_mode_rect = {0};
@@ -627,72 +626,7 @@ static void edit_send(void) {
     char *utf8 = (char *)malloc((size_t)need);
     if (utf8) {
         WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, need, NULL, NULL);
-        if (g_perm_forever_card >= 0) {
-            /* Allow forever (Area E): the box holds the editable
-             * grant pattern for the armed card. Checked before
-             * the shell arm, per integration-e. */
-            int idx = g_perm_forever_card;
-            g_perm_forever_card = -1;
-            char why[256];
-            if (!perms_pattern_valid(utf8, why, sizeof why)) {
-                add_message(KIND_TETHER, "Tether", why);
-            } else if (idx >= g_perm_card_count) {
-                /* Workstation-readiness Defect 2: the armed card
-                 * went away between the click and Enter, and this
-                 * used to be a silent no-op: the box cleared and
-                 * nothing at all happened. Say so, plainly. */
-                add_message(KIND_TETHER, "Tether",
-                            "That permission card is no longer "
-                            "there, so nothing was written to "
-                            "grants.txt.");
-            } else {
-                MtPermEntry entry = g_perm_cards[idx].entry;
-                if (perms_allow_forever(&entry, utf8)) {
-                    /* Defect 2: writing the grant is not the
-                     * whole flow. Allow once re-issues the call;
-                     * Allow forever now completes the request the
-                     * same way when the call is the app's own
-                     * (perms_forever_plan): re-issued at once
-                     * under the new permanent grant, with no
-                     * transient grant involved, so the allow-once
-                     * finish hook does not apply. Other classes
-                     * belong to callers the app cannot re-issue
-                     * for; the card says the caller may retry. */
-                    char outcome[768];
-                    MtPermsForeverPlan plan = perms_forever_plan(&entry);
-                    if (plan == PERMS_FOREVER_REISSUE && !g_busy &&
-                        !perms_allow_once_in_flight() &&
-                        perms_reissue(entry.command, NULL) == 0) {
-                        g_busy = 1;
-                        snprintf(outcome, sizeof outcome,
-                                 "allowed forever: `%s` is now a "
-                                 "permanent line in grants.txt, "
-                                 "and the call was re-issued under "
-                                 "it", utf8);
-                    } else if (plan == PERMS_FOREVER_REISSUE) {
-                        snprintf(outcome, sizeof outcome,
-                                 "allowed forever: `%s` is now a "
-                                 "permanent line in grants.txt. "
-                                 "The call was not re-issued (the "
-                                 "tether is busy or not connected); "
-                                 "run it again and the grant covers "
-                                 "it", utf8);
-                    } else {
-                        snprintf(outcome, sizeof outcome,
-                                 "allowed forever: `%s` is now a "
-                                 "permanent line in grants.txt; "
-                                 "the caller may retry now (nothing "
-                                 "was re-issued from here)", utf8);
-                    }
-                    perm_resolve(idx, outcome);
-                } else {
-                    add_message(KIND_TETHER, "Tether",
-                                "Allow forever could not be written; "
-                                "the reason is in app.journal in the "
-                                "data folder.");
-                }
-            }
-        } else if (g_shell_armed) {
+        if (g_shell_armed) {
             g_shell_armed = 0;
             add_message(KIND_USER, "You (shell_exec)", utf8);
             if (tether_call_shell(utf8) == 0) {
@@ -935,16 +869,6 @@ static LRESULT CALLBACK edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         edit_send();
-        return 0;
-    }
-    if (msg == WM_KEYDOWN && wp == VK_ESCAPE &&
-        g_perm_forever_card >= 0) {
-        g_perm_forever_card = -1;
-        SetWindowTextW(g_edit, L"");
-        add_message(KIND_TETHER, "Tether",
-                    "Allow forever cancelled; nothing was written "
-                    "to grants.txt.");
-        refresh();
         return 0;
     }
     if (msg == WM_KEYDOWN && wp == VK_ESCAPE && g_mode_confirm[0]) {
@@ -1197,11 +1121,60 @@ static void perm_deny(int idx) {
     refresh();
 }
 
-static void perm_arm_forever(int idx) {
-    g_perm_forever_card = idx;
-    if (g_view != 0) set_view(0);
-    set_edit_utf8(g_perm_cards[idx].entry.command);
-    SetFocus(g_edit);
+/* Allow forever, one click (face pass): the button completes
+ * the grant in the act of clicking, through
+ * perms_allow_forever_default (the entry's own recorded
+ * subject as the pattern). The flow this replaces armed the
+ * card and prefilled the chat input box, and only an Enter
+ * press there wrote anything: from the owner's seat the click
+ * itself did nothing (JD's live report, 2026-12-14). The
+ * completion mirrors what the retired Enter path did after a
+ * successful write, plan-aware outcome included. */
+static void perm_allow_forever_now(int idx) {
+    MtPermEntry entry = g_perm_cards[idx].entry;
+    if (!perms_allow_forever_default(&entry)) {
+        add_message(KIND_TETHER, "Tether",
+                    "Allow forever could not be written; "
+                    "the reason is in app.journal in the "
+                    "data folder.");
+        refresh();
+        return;
+    }
+    /* Writing the grant is not the whole flow. Allow once
+     * re-issues the call; Allow forever completes the request
+     * the same way when the call is the app's own
+     * (perms_forever_plan): re-issued at once under the new
+     * permanent grant, with no transient grant involved, so
+     * the allow-once finish hook does not apply. Other classes
+     * belong to callers the app cannot re-issue for; the card
+     * says the caller may retry. */
+    char outcome[768];
+    MtPermsForeverPlan plan = perms_forever_plan(&entry);
+    if (plan == PERMS_FOREVER_REISSUE && !g_busy &&
+        !perms_allow_once_in_flight() &&
+        perms_reissue(entry.command, NULL) == 0) {
+        g_busy = 1;
+        snprintf(outcome, sizeof outcome,
+                 "allowed forever: `%s` is now a "
+                 "permanent line in grants.txt, "
+                 "and the call was re-issued under "
+                 "it", entry.command);
+    } else if (plan == PERMS_FOREVER_REISSUE) {
+        snprintf(outcome, sizeof outcome,
+                 "allowed forever: `%s` is now a "
+                 "permanent line in grants.txt. "
+                 "The call was not re-issued (the "
+                 "tether is busy or not connected); "
+                 "run it again and the grant covers "
+                 "it", entry.command);
+    } else {
+        snprintf(outcome, sizeof outcome,
+                 "allowed forever: `%s` is now a "
+                 "permanent line in grants.txt; "
+                 "the caller may retry now (nothing "
+                 "was re-issued from here)", entry.command);
+    }
+    perm_resolve(idx, outcome);
     refresh();
 }
 
@@ -2208,7 +2181,7 @@ static void paint(void) {
                 const struct { const char *label; float w; RECT *r; }
                 btns[3] = {
                     { "Allow once", 110.0f, &c->once_rect },
-                    { "Allow forever...", 150.0f, &c->forever_rect },
+                    { "Allow forever", 150.0f, &c->forever_rect },
                     { "Deny", 80.0f, &c->deny_rect },
                 };
                 for (int b = 0; b < 3; b++) {
@@ -2328,11 +2301,6 @@ static void paint(void) {
         mt_draw_text(g_draw, hint, ix + iw - 430.0f, iy - 18.0f, 430.0f,
                      14.0f, 11.0f, COL_DIM, 0);
     }
-    if (g_perm_forever_card >= 0) {
-        const char *hint = "allow forever: edit the grant pattern if you want a prefix (end it with *), Enter writes it to grants.txt permanently, Escape cancels";
-        mt_draw_text(g_draw, hint, ix, iy - 18.0f, iw, 14.0f, 11.0f,
-                     COL_DIM, 0);
-    }
     if (g_mode_confirm[0]) {
         char hint[128];
         snprintf(hint, sizeof hint,
@@ -2441,6 +2409,13 @@ static void paint(void) {
         /* The switch guard's fact, kept current at every paint
          * (settings integration note, hook 1). */
         g_settings_view.turn_running = g_agent_running;
+        /* The setup wizard's live facts, same discipline
+         * (face pass): whether the tether handshake completed,
+         * and the server's version when it did. */
+        g_settings_view.server_connected = g_info.ok;
+        snprintf(g_settings_view.server_version,
+                 sizeof g_settings_view.server_version, "%s",
+                 g_info.ok ? g_info.server_version : "");
         g_settings_need = mt_settings_paint(
             g_draw, &g_settings_view, px, py - g_settings_scroll,
             pw, ph);
@@ -2928,7 +2903,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         return 0;
                     }
                     if (PtInRect(&c->forever_rect, pt)) {
-                        perm_arm_forever(i);
+                        perm_allow_forever_now(i);
                         return 0;
                     }
                     if (PtInRect(&c->deny_rect, pt)) {
