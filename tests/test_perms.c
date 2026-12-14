@@ -243,6 +243,56 @@ static void test_parser_phase2(void) {
     perms_format_prompt(&e, prompt, sizeof prompt);
     CHECK(strstr(prompt, "arrived over the tailnet") == NULL,
           "phase2 prompt: stdio entry makes no tailnet claim");
+
+    /* Phase 4 (F-09/F-10, U-10): the server-hands subjects derive
+     * their own classes instead of falling back to shell_exec,
+     * and their cards render under their own names. */
+    static const struct { const char *subject; const char *cls; } hands[] = {
+        { "list_windows", "list_windows" },
+        { "list_processes", "list_processes" },
+        { "process_start C:\\Tools\\thing.exe", "process_start" },
+        { "process_focus 4242", "process_focus" },
+        { "process_stop 4242", "process_stop" },
+        { "clipboard_read", "clipboard_read" },
+        { "clipboard_write (128 bytes)", "clipboard_write" },
+    };
+    for (size_t i = 0; i < sizeof hands / sizeof hands[0]; i++) {
+        char line[600];
+        snprintf(line, sizeof line,
+                 "2026-12-13T11:00:00Z\tPENDING\tstdio\t%s\n",
+                 hands[i].subject);
+        CHECK(perms_parse_line(line, &e) == 1 &&
+              strcmp(e.tool_class, hands[i].cls) == 0,
+              "phase4: hands subject derives its own class");
+        char want[64];
+        snprintf(want, sizeof want, "Tool: %s", hands[i].cls);
+        perms_format_prompt(&e, prompt, sizeof prompt);
+        CHECK(strstr(prompt, want) != NULL,
+              "phase4 prompt: hands class named as the tool");
+    }
+    /* Near-miss prefixes still fall through to shell_exec: class
+     * derivation matches the whole first token, never a prefix. */
+    CHECK(perms_parse_line("2026-12-13T11:01:00Z\tPENDING\tstdio\tprocess_startx /y\n", &e) == 1 &&
+          strcmp(e.tool_class, "shell_exec") == 0,
+          "phase4: process_startx is not process_start");
+    CHECK(perms_parse_line("2026-12-13T11:02:00Z\tPENDING\tstdio\tclipboard_readall\n", &e) == 1 &&
+          strcmp(e.tool_class, "shell_exec") == 0,
+          "phase4: clipboard_readall is not clipboard_read");
+    /* Prompt specifics for the new classes. */
+    perms_parse_line("2026-12-13T11:03:00Z\tPENDING\ttailnet\tclipboard_write (128 bytes)\n", &e);
+    perms_format_prompt(&e, prompt, sizeof prompt);
+    CHECK(strstr(prompt, "clipboard") != NULL &&
+          strstr(prompt, "128 bytes") != NULL,
+          "phase4 prompt: clipboard_write names the byte count");
+    perms_parse_line("2026-12-13T11:04:00Z\tPENDING\tstdio\tprocess_stop 4242\n", &e);
+    perms_format_prompt(&e, prompt, sizeof prompt);
+    CHECK(strstr(prompt, "Stopping a process") != NULL &&
+          strstr(prompt, "4242") != NULL,
+          "phase4 prompt: process_stop states the action and subject");
+    perms_parse_line("2026-12-13T11:05:00Z\tPENDING\tstdio\tlist_windows\n", &e);
+    perms_format_prompt(&e, prompt, sizeof prompt);
+    CHECK(strstr(prompt, "windows open on this machine") != NULL,
+          "phase4 prompt: list_windows states what was requested");
 }
 
 /* ---------- Phase 2: listener-line parse ---------- */
