@@ -1033,7 +1033,27 @@ static void sync_perm_cards(void) {
                 known = 1;
                 break;
             }
-        if (known || g_perm_card_count >= MAX_PERM_CARDS) continue;
+        if (known) continue;
+        if (g_perm_card_count >= MAX_PERM_CARDS) {
+            /* Make room for a live request by dropping the
+             * oldest resolved card. Without this, a long
+             * session's answered cards fill the fixed array
+             * and a new refusal gets a rail badge count but no
+             * card and no buttons at all: a request the owner
+             * cannot answer, with nothing on screen saying
+             * why (the stale-card swallow the Dec 14 Allow
+             * investigation went looking for). Resolved state
+             * itself is not lost: it lives in
+             * perms-resolved.txt, not in the card. */
+            int drop = -1;
+            for (int j = 0; j < g_perm_card_count; j++)
+                if (g_perm_cards[j].resolved) { drop = j; break; }
+            if (drop < 0) continue;
+            memmove(&g_perm_cards[drop], &g_perm_cards[drop + 1],
+                    sizeof(PermCard) *
+                        (size_t)(g_perm_card_count - drop - 1));
+            g_perm_card_count--;
+        }
         PermCard *c = &g_perm_cards[g_perm_card_count++];
         c->entry = *e;
         c->resolved = 0;
@@ -1080,11 +1100,16 @@ static void perm_allow_once(int idx) {
          * g_once_entry, no finish hook (docs/integration-g.md
          * section 3). */
         if (perms_allow_once_grant(&entry)) {
-            perm_resolve(idx,
-                         "granted once; the caller may retry now "
-                         "(nothing was re-issued from here; the "
-                         "temporary grant is removed by the usual "
-                         "sweep)");
+            /* The outcome line is perms_grant_outcome's: what
+             * the click did and what happens next for the
+             * waiting call, in the mechanism's own terms. It
+             * also goes up as a full Tether message: the
+             * card's small dim line alone read as "nothing
+             * happened" from the owner's seat (Dec 14). */
+            char outcome[768];
+            perms_grant_outcome(&entry, 0, outcome, sizeof outcome);
+            perm_resolve(idx, outcome);
+            add_message(KIND_TETHER, "Tether", outcome);
         } else {
             add_message(KIND_TETHER, "Tether",
                         "Allow once could not be done; the reason is "
@@ -1168,11 +1193,16 @@ static void perm_allow_forever_now(int idx) {
                  "run it again and the grant covers "
                  "it", entry.command);
     } else {
-        snprintf(outcome, sizeof outcome,
-                 "allowed forever: `%s` is now a "
-                 "permanent line in grants.txt; "
-                 "the caller may retry now (nothing "
-                 "was re-issued from here)", entry.command);
+        /* Caller-retry: the outcome line is
+         * perms_grant_outcome's, and it also goes up as a
+         * full Tether message, for the same reason as in
+         * perm_allow_once: the card's small dim line alone
+         * read as "nothing happened" (Dec 14). */
+        perms_grant_outcome(&entry, 1, outcome, sizeof outcome);
+        perm_resolve(idx, outcome);
+        add_message(KIND_TETHER, "Tether", outcome);
+        refresh();
+        return;
     }
     perm_resolve(idx, outcome);
     refresh();
