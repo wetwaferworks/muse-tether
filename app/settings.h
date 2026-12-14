@@ -10,6 +10,11 @@
  *  - The permission mode is READ from the server's tether.conf and
  *    displayed. The write path is Area E's pen (section 10/11):
  *    this module never writes tether.conf.
+ *  - The Server setup section of the view is the one exception
+ *    that proves the division: it writes the server-setup keys
+ *    (pairing_token, listen, listen_port, file_root) through
+ *    app/srvconf.h, the module that owns those keys. The
+ *    settings model below still never touches the file.
  *  - Every first-run check is a pure function of an MtFirstRunProbes
  *    snapshot returning ok / missing / remedy text. Filling the
  *    snapshot from the filesystem is a separate, thin step, and the
@@ -30,6 +35,8 @@
 #include "keys.h"
 #include "remote.h" /* RemoteStatusInfo, remote_status_text, and
                      * (Win32 only) remote_get_status_info */
+#include "srvconf.h" /* MtSrvConf: the Server setup section's
+                      * applied-state snapshot */
 
 /* ---------- settings model ---------- */
 
@@ -347,6 +354,16 @@ typedef enum {
      * is stored through app/browser_panel.h, not as a plain
      * settings field; the buffer mirrors the stored selection. */
     MT_FIELD_BROWSER_PROFILE,
+    /* In-app setup: the Server setup section's two text fields.
+     * They are appended at the end so every existing index
+     * keeps its meaning, and the main field loop does NOT paint
+     * them: the Server setup section paints them itself (their
+     * buffers live in the view, not in MtSettings, because both
+     * belong to tether.conf through srvconf, not to
+     * tether-app.conf). Focus, caret, and typing reach them
+     * through the same field machinery as every other field. */
+    MT_FIELD_SRV_PORT,
+    MT_FIELD_SRV_TOKEN_REPLACE,
     MT_FIELD_COUNT
 } MtSettingsField;
 
@@ -370,9 +387,29 @@ typedef enum {
                                        restarts the remote transport
                                        (remote_shutdown + remote_connect)
                                        when it is active */
-    MT_SETTINGS_CLICK_TOKEN_REPLACED   /* the pasted chat pairing token
+    MT_SETTINGS_CLICK_TOKEN_REPLACED,  /* the pasted chat pairing token
                                        was written to chat-token.txt;
                                        same restart signal as above */
+    MT_SETTINGS_CLICK_SRV_TOKEN_GENERATED, /* a new server pairing
+                                       token was minted and written
+                                       to tether.conf; the window
+                                       reconnects a live local
+                                       tether so the server reads
+                                       it (the server loads
+                                       tether.conf at start) */
+    MT_SETTINGS_CLICK_SRV_TOKEN_REPLACED,  /* the pasted server
+                                       pairing token was written
+                                       to tether.conf; same
+                                       reconnect signal as above */
+    MT_SETTINGS_CLICK_SRV_APPLIED,     /* Apply server setup wrote
+                                       the listen/port/roots to
+                                       tether.conf; same reconnect
+                                       signal as above */
+    MT_SETTINGS_CLICK_SRV_PICK_ROOT    /* Add folder pressed: the
+                                       window opens its folder
+                                       picker and hands the chosen
+                                       path back through
+                                       mt_settings_view_srv_add_root */
 } MtSettingsClick;
 
 typedef enum {
@@ -427,6 +464,39 @@ typedef struct {
     float tokgen_x, tokgen_y, tokgen_w, tokgen_h; /* Generate button */
     float tokrep_x, tokrep_y, tokrep_w, tokrep_h; /* Replace button */
     int hover_tokgen, hover_tokrep;
+    /* Server setup section (in-app setup). srv_applied is the
+     * state read back from tether.conf through srvconf; the
+     * srv_listen_on / srv_port / srv_roots values are the
+     * PENDING edits, seeded from srv_applied by
+     * mt_settings_view_srv_refresh and written by the Apply
+     * button (never by Save: these are tether.conf values,
+     * not tether-app.conf ones). The token surface mirrors
+     * the chat token's discipline: the value crosses the view
+     * only in srv_token_once after a Generate, and the paste
+     * buffer is cleared the moment a Replace writes it. */
+    MtSrvConf srv_applied;
+    int srv_listen_on;
+    char srv_port[8];
+    char srv_roots[SRVCONF_MAX_ROOTS][SRVCONF_PATH_MAX];
+    int srv_root_count;
+    int srv_root_selected;   /* index into srv_roots, or -1 */
+    char srv_token_replace[256]; /* paste buffer; never saved */
+    char srv_token_once[64];     /* the generated token, shown once */
+    int srv_show_token_once;
+    int srv_token_armed;     /* the regeneration warning is
+                                armed: the next Generate click
+                                is the confirmed one */
+    char srv_status[256];    /* last server-setup outcome */
+    float srv_tokgen_x, srv_tokgen_y, srv_tokgen_w, srv_tokgen_h;
+    float srv_tokrep_x, srv_tokrep_y, srv_tokrep_w, srv_tokrep_h;
+    float srv_listen_x, srv_listen_y, srv_listen_w, srv_listen_h;
+    float srv_apply_x, srv_apply_y, srv_apply_w, srv_apply_h;
+    float srv_addroot_x, srv_addroot_y, srv_addroot_w, srv_addroot_h;
+    float srv_delroot_x, srv_delroot_y, srv_delroot_w, srv_delroot_h;
+    float srv_root_x[SRVCONF_MAX_ROOTS], srv_root_y[SRVCONF_MAX_ROOTS];
+    float srv_root_w, srv_root_h;
+    int hover_srv_tokgen, hover_srv_tokrep, hover_srv_listen,
+        hover_srv_apply, hover_srv_addroot, hover_srv_delroot;
 } MtSettingsView;
 
 /* Clear the show-once token (buffer zeroed, flag dropped).
@@ -434,6 +504,32 @@ typedef struct {
  * any view switch, so the minted value never outlives the
  * Settings visit that generated it. */
 void mt_settings_clear_token_once(MtSettingsView *view);
+
+/* ---------- Server setup section (in-app setup) ---------- */
+
+/* The instruction text shown with the server token's
+ * show-once box. */
+extern const char MT_SRV_TOKEN_ONCE_TEXT[];
+
+/* Clear the server token's show-once state (buffer zeroed,
+ * flag dropped). Same discipline as the chat token's:
+ * called on every save, and by main.c on any view switch. */
+void mt_settings_clear_srv_token_once(MtSettingsView *view);
+
+/* Reload the applied snapshot from tether.conf and reseed
+ * the pending edits (listen toggle, port text, roots list)
+ * from it; the regeneration warning is disarmed. Called by
+ * mt_settings_view_init and after a successful Apply. */
+void mt_settings_view_srv_refresh(MtSettingsView *view);
+
+/* Add a folder to the pending roots list (the window's
+ * folder picker hands the chosen path here). Refuses an
+ * empty or control-bearing path, a duplicate, and a ninth
+ * root; the refusal reason lands in the section's status
+ * line. Nothing is written: Apply writes the list.
+ * Returns 1 when the folder was added. */
+int mt_settings_view_srv_add_root(MtSettingsView *view,
+                                  const char *path);
 
 void mt_settings_view_init(MtSettingsView *view); /* loads settings */
 /* Replace the checklist shown in the view (from mt_first_run_run). */

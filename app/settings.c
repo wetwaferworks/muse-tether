@@ -8,7 +8,10 @@
  * the Tailscale service and opening the browser for sign-in.
  *
  * Colors come only from palette.h. Drawing goes only through
- * draw.h. This file never writes tether.conf.
+ * draw.h. The settings model in this file never writes
+ * tether.conf; the view's Server setup section writes the
+ * server-setup keys through app/srvconf.c, the module that
+ * owns them.
  */
 
 #include "settings.h"
@@ -705,6 +708,10 @@ static const char *k_field_labels[MT_FIELD_COUNT] = {
     "Replace chat pairing token (paste a value, then press Replace token)",
     "Palette file (palette_file; empty = built-in palette)",
     "Browser profile (empty = the browser's default profile)",
+    /* The Server setup section paints these two itself; the
+     * labels exist so the array covers MT_FIELD_COUNT. */
+    "Listen port (Server setup section below)",
+    "Replace server pairing token (Server setup section below)",
 };
 
 char *mt_settings_field_buffer(MtSettingsView *v, MtSettingsField f,
@@ -726,6 +733,8 @@ char *mt_settings_field_buffer(MtSettingsView *v, MtSettingsField f,
         case MT_FIELD_REMOTE_TOKEN_REPLACE: buf = v->token_replace;  cap = sizeof v->token_replace; break;
         case MT_FIELD_PALETTE_FILE:  buf = v->settings.palette_file;  cap = sizeof v->settings.palette_file; break;
         case MT_FIELD_BROWSER_PROFILE: buf = v->settings.browser_profile; cap = sizeof v->settings.browser_profile; break;
+        case MT_FIELD_SRV_PORT:      buf = v->srv_port;           cap = sizeof v->srv_port; break;
+        case MT_FIELD_SRV_TOKEN_REPLACE: buf = v->srv_token_replace; cap = sizeof v->srv_token_replace; break;
         default: return NULL;
     }
     if (out_len) *out_len = cap;
@@ -744,6 +753,12 @@ void mt_settings_view_init(MtSettingsView *view) {
              "Palette files are re-checked about every two seconds "
              "while the app runs, and by the Reload button below.");
     mt_settings_load(&view->settings);
+    mt_settings_view_srv_refresh(view);
+    copy_str(view->srv_status, sizeof view->srv_status,
+             "Server setup writes tether.conf at once (it is "
+             "not part of Save). Changes apply when the server "
+             "next starts: the next Connect, or at once when "
+             "the window reconnects a live tether.");
     copy_str(view->status, sizeof view->status,
              "Changes are not saved until you press Save.");
 }
@@ -780,6 +795,84 @@ void mt_settings_clear_token_once(MtSettingsView *view) {
     view->show_token_once = 0;
 }
 
+/* ---------- Server setup section (in-app setup) ----------
+ * The view-side state over app/srvconf.c. The applied
+ * snapshot is re-read from tether.conf, never remembered
+ * from the view's own writes, so a hand edit to the file
+ * (Cortana's, say) shows up here truthfully. */
+
+const char MT_SRV_TOKEN_ONCE_TEXT[] =
+    "This is the server pairing token. It will not be shown "
+    "again. Give it to the client that will connect (for "
+    "example the bench bridge) by a channel you choose; the "
+    "server itself reads it from tether.conf on this "
+    "machine, and it is written nowhere else.";
+
+void mt_settings_clear_srv_token_once(MtSettingsView *view) {
+    if (!view) return;
+    memset(view->srv_token_once, 0, sizeof view->srv_token_once);
+    view->srv_show_token_once = 0;
+}
+
+void mt_settings_view_srv_refresh(MtSettingsView *view) {
+    if (!view) return;
+    srvconf_read(&view->srv_applied);
+    view->srv_listen_on = view->srv_applied.listen_enabled;
+    snprintf(view->srv_port, sizeof view->srv_port, "%d",
+             view->srv_applied.listen_port);
+    view->srv_root_count = view->srv_applied.file_root_count;
+    for (int i = 0; i < view->srv_root_count; i++)
+        copy_str(view->srv_roots[i], sizeof view->srv_roots[i],
+                 view->srv_applied.file_roots[i]);
+    view->srv_root_selected = view->srv_root_count > 0 ? 0 : -1;
+    view->srv_token_armed = 0;
+}
+
+int mt_settings_view_srv_add_root(MtSettingsView *view,
+                                  const char *path) {
+    if (!view) return 0;
+    if (!path || !*path) {
+        copy_str(view->srv_status, sizeof view->srv_status,
+                 "No folder was chosen; the list is unchanged.");
+        return 0;
+    }
+    for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+        if (*p < ' ' || *p == 0x7F) {
+            copy_str(view->srv_status, sizeof view->srv_status,
+                     "That folder path carries control "
+                     "characters; it was not added.");
+            return 0;
+        }
+    }
+    if (strlen(path) >= SRVCONF_PATH_MAX) {
+        copy_str(view->srv_status, sizeof view->srv_status,
+                 "That folder path is too long; it was not added.");
+        return 0;
+    }
+    for (int i = 0; i < view->srv_root_count; i++) {
+        if (strcmp(view->srv_roots[i], path) == 0) {
+            view->srv_root_selected = i;
+            copy_str(view->srv_status, sizeof view->srv_status,
+                     "That folder is already in the list.");
+            return 0;
+        }
+    }
+    if (view->srv_root_count >= SRVCONF_MAX_ROOTS) {
+        copy_str(view->srv_status, sizeof view->srv_status,
+                 "At most 8 file roots; remove one before "
+                 "adding another.");
+        return 0;
+    }
+    copy_str(view->srv_roots[view->srv_root_count],
+             sizeof view->srv_roots[view->srv_root_count], path);
+    view->srv_root_selected = view->srv_root_count;
+    view->srv_root_count++;
+    copy_str(view->srv_status, sizeof view->srv_status,
+             "Folder added to the list. Press Apply server "
+             "setup to write it to tether.conf.");
+    return 1;
+}
+
 /* The Remote section's live status line, refreshed on every
  * paint. On Windows the line is remote.c's current state,
  * rendered by remote_get_status_info + remote_status_text
@@ -803,8 +896,9 @@ static void settings_remote_status_line(MtSettingsView *view) {
 }
 
 static MtSettingsClick view_save(MtSettingsView *view) {
-    /* The show-once token never survives a save. */
+    /* The show-once tokens never survive a save. */
     mt_settings_clear_token_once(view);
+    mt_settings_clear_srv_token_once(view);
     if (!mt_settings_agent_mode_valid(view->settings.agent_mode)) {
         copy_str(view->status, sizeof view->status,
                  "Not saved: Agent mode must be oneshot or session.");
@@ -986,6 +1080,147 @@ MtSettingsClick mt_settings_click(MtSettingsView *view, float px, float py) {
                  "nothing was changed.");
         return MT_SETTINGS_CLICK_NONE;
     }
+    /* Server setup: Generate mints the server pairing token
+     * into tether.conf and shows it once. When a token is
+     * already set (however it got there, a hand edit
+     * included), the first click only arms the warning and
+     * the second is the confirmed regeneration: a hand-set
+     * token is never silently overwritten. */
+    if (view->srv_tokgen_w > 0 &&
+        in_rect(px, py, view->srv_tokgen_x, view->srv_tokgen_y,
+                view->srv_tokgen_w, view->srv_tokgen_h)) {
+        if (view->srv_applied.token_set && !view->srv_token_armed) {
+            view->srv_token_armed = 1;
+            copy_str(view->srv_status, sizeof view->srv_status,
+                     "A pairing token is already set. "
+                     "Generating a new one replaces it in "
+                     "tether.conf and invalidates the old "
+                     "token for every client that uses it. "
+                     "Press Confirm regenerate to proceed.");
+            return MT_SETTINGS_CLICK_NONE;
+        }
+        char hex[64];
+        if (srvconf_mint_token(hex, sizeof hex)) {
+            copy_str(view->srv_token_once,
+                     sizeof view->srv_token_once, hex);
+            view->srv_show_token_once = 1;
+            view->srv_token_armed = 0;
+            srvconf_read(&view->srv_applied);
+            copy_str(view->srv_status, sizeof view->srv_status,
+                     "A new server pairing token was generated "
+                     "and written to tether.conf. It is shown "
+                     "once, below.");
+            return MT_SETTINGS_CLICK_SRV_TOKEN_GENERATED;
+        }
+        copy_str(view->srv_status, sizeof view->srv_status,
+                 "The server pairing token could not be "
+                 "generated or written; nothing was changed.");
+        return MT_SETTINGS_CLICK_NONE;
+    }
+    if (view->srv_tokrep_w > 0 &&
+        in_rect(px, py, view->srv_tokrep_x, view->srv_tokrep_y,
+                view->srv_tokrep_w, view->srv_tokrep_h)) {
+        /* The paste + click is itself the explicit act, as
+         * with the chat token's Replace: no arm needed. */
+        int empty = 1;
+        for (const char *p = view->srv_token_replace; *p; p++)
+            if (*p != ' ' && *p != '\t') { empty = 0; break; }
+        if (srvconf_write_token(view->srv_token_replace)) {
+            memset(view->srv_token_replace, 0,
+                   sizeof view->srv_token_replace);
+            mt_settings_clear_srv_token_once(view);
+            view->srv_token_armed = 0;
+            srvconf_read(&view->srv_applied);
+            copy_str(view->srv_status, sizeof view->srv_status,
+                     "The server pairing token was replaced "
+                     "in tether.conf. Clients using the old "
+                     "token will be refused until they carry "
+                     "the new one.");
+            return MT_SETTINGS_CLICK_SRV_TOKEN_REPLACED;
+        }
+        copy_str(view->srv_status, sizeof view->srv_status,
+                 empty ? "Paste a token into the server "
+                         "Replace field first; nothing was "
+                         "changed."
+                       : "That token was refused (empty, too "
+                         "long, or carrying spaces or control "
+                         "characters); nothing was changed.");
+        return MT_SETTINGS_CLICK_NONE;
+    }
+    if (view->srv_listen_w > 0 &&
+        in_rect(px, py, view->srv_listen_x, view->srv_listen_y,
+                view->srv_listen_w, view->srv_listen_h)) {
+        view->srv_listen_on = view->srv_listen_on ? 0 : 1;
+        copy_str(view->srv_status, sizeof view->srv_status,
+                 view->srv_listen_on
+                     ? "The listener will be ON when you press "
+                       "Apply server setup."
+                     : "The listener will be OFF when you press "
+                       "Apply server setup.");
+        return MT_SETTINGS_CLICK_NONE;
+    }
+    if (view->srv_root_w > 0) {
+        for (int i = 0; i < view->srv_root_count; i++) {
+            if (in_rect(px, py, view->srv_root_x[i],
+                        view->srv_root_y[i], view->srv_root_w,
+                        view->srv_root_h)) {
+                view->srv_root_selected = i;
+                return MT_SETTINGS_CLICK_NONE;
+            }
+        }
+    }
+    if (view->srv_addroot_w > 0 &&
+        in_rect(px, py, view->srv_addroot_x, view->srv_addroot_y,
+                view->srv_addroot_w, view->srv_addroot_h))
+        return MT_SETTINGS_CLICK_SRV_PICK_ROOT; /* window picks */
+    if (view->srv_delroot_w > 0 &&
+        in_rect(px, py, view->srv_delroot_x, view->srv_delroot_y,
+                view->srv_delroot_w, view->srv_delroot_h)) {
+        int sel = view->srv_root_selected;
+        if (sel >= 0 && sel < view->srv_root_count) {
+            for (int i = sel; i + 1 < view->srv_root_count; i++)
+                copy_str(view->srv_roots[i],
+                         sizeof view->srv_roots[i],
+                         view->srv_roots[i + 1]);
+            view->srv_root_count--;
+            if (view->srv_root_selected >= view->srv_root_count)
+                view->srv_root_selected = view->srv_root_count - 1;
+            copy_str(view->srv_status, sizeof view->srv_status,
+                     "Folder removed from the list. Press "
+                     "Apply server setup to write the change.");
+        } else {
+            copy_str(view->srv_status, sizeof view->srv_status,
+                     "Select a folder in the list first.");
+        }
+        return MT_SETTINGS_CLICK_NONE;
+    }
+    if (view->srv_apply_w > 0 &&
+        in_rect(px, py, view->srv_apply_x, view->srv_apply_y,
+                view->srv_apply_w, view->srv_apply_h)) {
+        if (!mt_settings_remote_port_valid(view->srv_port)) {
+            copy_str(view->srv_status, sizeof view->srv_status,
+                     "Not applied: the listen port must be a "
+                     "number from 1 to 65535.");
+            return MT_SETTINGS_CLICK_NONE;
+        }
+        const char *roots[SRVCONF_MAX_ROOTS];
+        for (int i = 0; i < view->srv_root_count; i++)
+            roots[i] = view->srv_roots[i];
+        if (srvconf_write_roots(roots, view->srv_root_count) &&
+            srvconf_write_listen(view->srv_listen_on,
+                                 atoi(view->srv_port))) {
+            mt_settings_view_srv_refresh(view);
+            copy_str(view->srv_status, sizeof view->srv_status,
+                     "Server setup was written to tether.conf "
+                     "(listener, port, and file roots). It "
+                     "applies when the server next starts.");
+            return MT_SETTINGS_CLICK_SRV_APPLIED;
+        }
+        copy_str(view->srv_status, sizeof view->srv_status,
+                 "Server setup could not be fully written to "
+                 "tether.conf; check the file and try again.");
+        return MT_SETTINGS_CLICK_NONE;
+    }
     for (int i = 0; i < MT_FIELD_COUNT; i++) {
         if (in_rect(px, py, view->field_x[i], view->field_y[i],
                     view->field_w[i], view->field_h[i])) {
@@ -1119,6 +1354,8 @@ float mt_settings_paint(MtDraw *d, MtSettingsView *view,
 
     settings_remote_status_line(view);
     for (int i = 0; i < MT_FIELD_COUNT; i++) {
+        if (i == MT_FIELD_SRV_PORT || i == MT_FIELD_SRV_TOKEN_REPLACE)
+            continue; /* the Server setup section paints these */
         if (i == MT_FIELD_TRANSPORT) {
             mt_draw_text(d, "REMOTE", x, cy, w, 16.0f, 11.0f,
                          MT_PAL_TEXT_DIM, 1);
@@ -1241,6 +1478,235 @@ float mt_settings_paint(MtDraw *d, MtSettingsView *view,
                      12.5f, MT_PAL_TEXT, 0);
     }
     cy += ROW_FIELD_H + SECTION_GAP;
+
+    /* Server setup (in-app setup): the surface over
+     * app/srvconf.c. Its actions write tether.conf at once
+     * (not through Save, which is tether-app.conf's), and
+     * main.c reconnects a live local tether so the running
+     * server reads the new configuration. The applied
+     * snapshot is re-read here, at paint, like the chat
+     * token's presence above: a hand edit to tether.conf
+     * shows up truthfully. */
+    srvconf_read(&view->srv_applied);
+    mt_draw_text(d, "SERVER SETUP", x, cy, w, 16.0f, 11.0f,
+                 MT_PAL_TEXT_DIM, 1);
+    cy += 20.0f;
+    {
+        char line[512];
+        snprintf(line, sizeof line,
+                 "Now: pairing token %s, listener %s, port %d, "
+                 "%d file root(s). Set everything here, then "
+                 "press Apply server setup (the token buttons "
+                 "act at once).",
+                 view->srv_applied.token_set ? "set" : "not set",
+                 view->srv_applied.listen_enabled ? "on" : "off",
+                 view->srv_applied.listen_port,
+                 view->srv_applied.file_root_count);
+        float ih = mt_measure_text(d, line, w, 12.0f, 0);
+        if (ih < 15.0f) ih = 15.0f;
+        mt_draw_text(d, line, x, cy, w, ih + 2.0f, 12.0f,
+                     MT_PAL_TEXT_DIM, 0);
+        cy += ih + 6.0f;
+    }
+    /* Pairing token: masked state, Generate (with the
+     * regeneration arm), the show-once box, Replace. */
+    mt_draw_text(d, "Server pairing token (tether.conf)",
+                 x, cy, w, ROW_LABEL_H, 12.0f, MT_PAL_TEXT_DIM, 1);
+    cy += ROW_LABEL_H;
+    mt_draw_text(d, view->srv_applied.token_set
+                     ? "Pairing token: set (the value is never "
+                       "shown from the file)"
+                     : "Pairing token: not set (the listener "
+                       "will not start without one)",
+                 x, cy, w, ROW_LABEL_H, 12.0f, MT_PAL_TEXT_DIM, 0);
+    cy += ROW_LABEL_H + 2.0f;
+    {
+        const char *label = !view->srv_applied.token_set
+                                ? "Generate token"
+                            : view->srv_token_armed
+                                ? "Confirm regenerate"
+                                : "Regenerate token";
+        view->srv_tokgen_x = x; view->srv_tokgen_y = cy;
+        view->srv_tokgen_w = 220.0f; view->srv_tokgen_h = 30.0f;
+        mt_draw_fill_round_rect(d, x, cy, 220.0f, 30.0f, 8.0f,
+                                view->hover_srv_tokgen ? MT_PAL_HOVER
+                                                       : MT_PAL_SURFACE);
+        mt_draw_stroke_round_rect(d, x, cy, 220.0f, 30.0f, 8.0f,
+                                  MT_PAL_BORDER, 1.0f);
+        mt_draw_text(d, label, x + 16.0f, cy + 7.0f, 200.0f,
+                     16.0f, 12.5f, MT_PAL_TEXT, 0);
+        cy += 38.0f;
+    }
+    if (view->srv_token_armed) {
+        const char *warn =
+            "A token is already set. A new one replaces it in "
+            "tether.conf and invalidates the old token for "
+            "every client that uses it.";
+        float wh = mt_measure_text(d, warn, w, 12.0f, 0);
+        if (wh < 15.0f) wh = 15.0f;
+        mt_draw_text(d, warn, x, cy, w, wh + 2.0f, 12.0f,
+                     MT_PAL_WARN, 0);
+        cy += wh + 6.0f;
+    }
+    if (view->srv_show_token_once) {
+        float ih = mt_measure_text(d, MT_SRV_TOKEN_ONCE_TEXT, w,
+                                   12.0f, 0);
+        if (ih < 15.0f) ih = 15.0f;
+        mt_draw_fill_round_rect(d, x, cy, w, 30.0f + ih + 10.0f,
+                                8.0f, MT_PAL_FIELD);
+        mt_draw_stroke_round_rect(d, x, cy, w, 30.0f + ih + 10.0f,
+                                  8.0f, MT_PAL_BORDER, 1.0f);
+        mt_draw_text(d, view->srv_token_once, x + 10.0f, cy + 7.0f,
+                     w - 20.0f, 18.0f, 13.0f, MT_PAL_TEXT, 1);
+        mt_draw_text(d, MT_SRV_TOKEN_ONCE_TEXT, x + 10.0f,
+                     cy + 32.0f, w - 20.0f, ih + 2.0f, 12.0f,
+                     MT_PAL_TEXT_DIM, 0);
+        cy += 30.0f + ih + 10.0f + ROW_GAP;
+    }
+    mt_draw_text(d, k_field_labels[MT_FIELD_SRV_TOKEN_REPLACE],
+                 x, cy, w, ROW_LABEL_H, 12.0f, MT_PAL_TEXT_DIM, 1);
+    cy += ROW_LABEL_H;
+    view->field_x[MT_FIELD_SRV_TOKEN_REPLACE] = x;
+    view->field_y[MT_FIELD_SRV_TOKEN_REPLACE] = cy;
+    view->field_w[MT_FIELD_SRV_TOKEN_REPLACE] = w;
+    view->field_h[MT_FIELD_SRV_TOKEN_REPLACE] = ROW_FIELD_H;
+    mt_draw_fill_round_rect(d, x, cy, w, ROW_FIELD_H, 8.0f, MT_PAL_FIELD);
+    mt_draw_stroke_round_rect(d, x, cy, w, ROW_FIELD_H, 8.0f,
+                              view->focus == MT_FIELD_SRV_TOKEN_REPLACE
+                                  ? MT_PAL_BORDER_FOCUS : MT_PAL_BORDER,
+                              1.0f);
+    {
+        char shown[260];
+        copy_str(shown, sizeof shown, view->srv_token_replace);
+        if (view->focus == MT_FIELD_SRV_TOKEN_REPLACE) {
+            size_t n = strlen(shown);
+            if (n + 1 < sizeof shown) {
+                shown[n] = '|';
+                shown[n + 1] = '\0';
+            }
+        }
+        mt_draw_text(d, shown, x + 10.0f, cy + 7.0f, w - 20.0f,
+                     18.0f, 13.0f, MT_PAL_TEXT, 0);
+    }
+    cy += ROW_FIELD_H + ROW_GAP;
+    view->srv_tokrep_x = x; view->srv_tokrep_y = cy;
+    view->srv_tokrep_w = 170.0f; view->srv_tokrep_h = 30.0f;
+    mt_draw_fill_round_rect(d, x, cy, 170.0f, 30.0f, 8.0f,
+                            view->hover_srv_tokrep ? MT_PAL_HOVER
+                                                   : MT_PAL_SURFACE);
+    mt_draw_stroke_round_rect(d, x, cy, 170.0f, 30.0f, 8.0f,
+                              MT_PAL_BORDER, 1.0f);
+    mt_draw_text(d, "Replace token", x + 18.0f, cy + 7.0f,
+                 150.0f, 16.0f, 12.5f, MT_PAL_TEXT, 0);
+    cy += 38.0f;
+    /* Listener toggle and port. */
+    mt_draw_text(d, "Tailnet listener (binds this machine's "
+                    "Tailscale address only)",
+                 x, cy, w, ROW_LABEL_H, 12.0f, MT_PAL_TEXT_DIM, 1);
+    cy += ROW_LABEL_H;
+    view->srv_listen_x = x; view->srv_listen_y = cy;
+    view->srv_listen_w = 220.0f; view->srv_listen_h = 30.0f;
+    mt_draw_fill_round_rect(d, x, cy, 220.0f, 30.0f, 8.0f,
+                            view->hover_srv_listen ? MT_PAL_HOVER
+                                                   : MT_PAL_SURFACE);
+    mt_draw_stroke_round_rect(d, x, cy, 220.0f, 30.0f, 8.0f,
+                              MT_PAL_BORDER, 1.0f);
+    mt_draw_text(d, view->srv_listen_on ? "Listener: on"
+                                        : "Listener: off",
+                 x + 16.0f, cy + 7.0f, 200.0f, 16.0f, 12.5f,
+                 MT_PAL_TEXT, 0);
+    cy += 38.0f;
+    mt_draw_text(d, k_field_labels[MT_FIELD_SRV_PORT],
+                 x, cy, w, ROW_LABEL_H, 12.0f, MT_PAL_TEXT_DIM, 1);
+    cy += ROW_LABEL_H;
+    view->field_x[MT_FIELD_SRV_PORT] = x;
+    view->field_y[MT_FIELD_SRV_PORT] = cy;
+    view->field_w[MT_FIELD_SRV_PORT] = 220.0f;
+    view->field_h[MT_FIELD_SRV_PORT] = ROW_FIELD_H;
+    mt_draw_fill_round_rect(d, x, cy, 220.0f, ROW_FIELD_H, 8.0f,
+                            MT_PAL_FIELD);
+    mt_draw_stroke_round_rect(d, x, cy, 220.0f, ROW_FIELD_H, 8.0f,
+                              view->focus == MT_FIELD_SRV_PORT
+                                  ? MT_PAL_BORDER_FOCUS : MT_PAL_BORDER,
+                              1.0f);
+    {
+        char shown[16];
+        copy_str(shown, sizeof shown, view->srv_port);
+        if (view->focus == MT_FIELD_SRV_PORT) {
+            size_t n = strlen(shown);
+            if (n + 1 < sizeof shown) {
+                shown[n] = '|';
+                shown[n + 1] = '\0';
+            }
+        }
+        mt_draw_text(d, shown, x + 10.0f, cy + 7.0f, 200.0f,
+                     18.0f, 13.0f, MT_PAL_TEXT, 0);
+    }
+    cy += ROW_FIELD_H + ROW_GAP;
+    /* File roots: the pending list, click to select. */
+    mt_draw_text(d, "File roots (folders the server's file "
+                    "tools may touch; none = the file tools "
+                    "refuse every call)",
+                 x, cy, w, ROW_LABEL_H, 12.0f, MT_PAL_TEXT_DIM, 1);
+    cy += ROW_LABEL_H;
+    view->srv_root_w = w;
+    view->srv_root_h = 26.0f;
+    if (view->srv_root_count == 0) {
+        mt_draw_text(d, "No file roots in the list.",
+                     x, cy, w, 16.0f, 12.0f, MT_PAL_TEXT_DIM, 0);
+        cy += 20.0f;
+    }
+    for (int i = 0; i < view->srv_root_count; i++) {
+        view->srv_root_x[i] = x;
+        view->srv_root_y[i] = cy;
+        mt_draw_fill_round_rect(d, x, cy, w, 26.0f, 6.0f,
+                                i == view->srv_root_selected
+                                    ? MT_PAL_FIELD : MT_PAL_SURFACE);
+        mt_draw_stroke_round_rect(d, x, cy, w, 26.0f, 6.0f,
+                                  i == view->srv_root_selected
+                                      ? MT_PAL_BORDER_FOCUS
+                                      : MT_PAL_BORDER,
+                                  1.0f);
+        mt_draw_text(d, view->srv_roots[i], x + 10.0f, cy + 5.0f,
+                     w - 20.0f, 16.0f, 12.0f, MT_PAL_TEXT, 0);
+        cy += 30.0f;
+    }
+    view->srv_addroot_x = x; view->srv_addroot_y = cy;
+    view->srv_addroot_w = 170.0f; view->srv_addroot_h = 30.0f;
+    mt_draw_fill_round_rect(d, x, cy, 170.0f, 30.0f, 8.0f,
+                            view->hover_srv_addroot ? MT_PAL_HOVER
+                                                    : MT_PAL_SURFACE);
+    mt_draw_stroke_round_rect(d, x, cy, 170.0f, 30.0f, 8.0f,
+                              MT_PAL_BORDER, 1.0f);
+    mt_draw_text(d, "Add folder...", x + 18.0f, cy + 7.0f,
+                 150.0f, 16.0f, 12.5f, MT_PAL_TEXT, 0);
+    view->srv_delroot_x = x + 182.0f; view->srv_delroot_y = cy;
+    view->srv_delroot_w = 190.0f; view->srv_delroot_h = 30.0f;
+    mt_draw_fill_round_rect(d, x + 182.0f, cy, 190.0f, 30.0f, 8.0f,
+                            view->hover_srv_delroot ? MT_PAL_HOVER
+                                                    : MT_PAL_SURFACE);
+    mt_draw_stroke_round_rect(d, x + 182.0f, cy, 190.0f, 30.0f, 8.0f,
+                              MT_PAL_BORDER, 1.0f);
+    mt_draw_text(d, "Remove selected", x + 182.0f + 16.0f,
+                 cy + 7.0f, 170.0f, 16.0f, 12.5f, MT_PAL_TEXT, 0);
+    cy += 38.0f;
+    /* Apply, then the section's status line. */
+    view->srv_apply_x = x; view->srv_apply_y = cy;
+    view->srv_apply_w = 210.0f; view->srv_apply_h = 34.0f;
+    mt_draw_fill_round_rect(d, x, cy, 210.0f, 34.0f, 8.0f,
+                            view->hover_srv_apply ? MT_PAL_ACCENT_HOVER
+                                                  : MT_PAL_ACCENT);
+    mt_draw_text(d, "Apply server setup", x + 22.0f, cy + 9.0f,
+                 180.0f, 18.0f, 13.0f, MT_PAL_ON_ACCENT, 1);
+    cy += 42.0f;
+    {
+        float sh2 = mt_measure_text(d, view->srv_status, w,
+                                    12.0f, 0);
+        if (sh2 < 15.0f) sh2 = 15.0f;
+        mt_draw_text(d, view->srv_status, x, cy, w, sh2 + 2.0f,
+                     12.0f, MT_PAL_ACCENT, 0);
+        cy += sh2 + SECTION_GAP;
+    }
 
     /* Save + Sign in buttons. */
     view->save_x = x; view->save_y = cy; view->save_w = 150.0f; view->save_h = 34.0f;

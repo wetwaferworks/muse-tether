@@ -25,6 +25,7 @@
 #include <objbase.h> /* CoInitializeEx, COINIT_* (MSVC needs this) */
 #include <commdlg.h> /* GetOpenFileNameW (Area C attach picker) */
 #include <shellapi.h> /* DragQueryFileW (clipboard file drops) */
+#include <shlobj.h>  /* SHBrowseForFolderW (Server setup folder picker) */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1392,8 +1393,59 @@ static void account_sync(void) {
 }
 
 static void settings_note_view_left(void) {
-    /* The show-once token never outlives the Settings view. */
+    /* The show-once tokens never outlive the Settings view. */
     mt_settings_clear_token_once(&g_settings_view);
+    mt_settings_clear_srv_token_once(&g_settings_view);
+}
+
+/* Server setup (in-app setup): tether.conf was just rewritten
+ * through the Settings surface. The server loads tether.conf
+ * once at its start and has no reload signal, so, exactly
+ * like a permission-mode change (perm_mode_confirm above),
+ * a live, idle local tether is disconnected and reconnected,
+ * which starts the server child fresh on the new file. When
+ * that cannot happen, the status line says so plainly and
+ * the change applies on the next Connect. */
+static void srv_setup_applied_note(void) {
+    if (g_tstate == 2 && !g_busy &&
+        !perms_allow_once_in_flight() && !g_updating) {
+        on_connect_click(); /* disconnect */
+        on_connect_click(); /* reconnect: server re-reads conf */
+        set_status("Server setup saved to tether.conf; the "
+                   "tether was reconnected so the server "
+                   "starts on the new configuration.");
+    } else if (g_tstate == 2) {
+        set_status("Server setup saved to tether.conf. The "
+                   "tether is busy, so it applies on the next "
+                   "Connect.");
+    } else {
+        set_status("Server setup saved to tether.conf. It "
+                   "applies when you next press Connect.");
+    }
+}
+
+/* The Server setup folder picker: the standard shell folder
+ * dialog, wide to narrow like the attach picker's result.
+ * The chosen path joins the view's PENDING roots list;
+ * nothing is written until Apply server setup. */
+static void srv_pick_root_folder(void) {
+    wchar_t wdir[MAX_PATH];
+    BROWSEINFOW bi;
+    memset(&bi, 0, sizeof bi);
+    bi.hwndOwner = g_hwnd;
+    bi.pszDisplayName = wdir;
+    bi.lpszTitle = L"Choose a file root folder for the server";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return; /* cancelled: the list is unchanged */
+    if (SHGetPathFromIDListW(pidl, wdir)) {
+        char path[SRVCONF_PATH_MAX];
+        int n = WideCharToMultiByte(CP_UTF8, 0, wdir, -1, path,
+                                    (int)sizeof path, NULL, NULL);
+        if (n > 0)
+            mt_settings_view_srv_add_root(&g_settings_view, path);
+    }
+    CoTaskMemFree(pidl);
 }
 
 static void handle_settings_click(MtSettingsClick c) {
@@ -1428,6 +1480,15 @@ static void handle_settings_click(MtSettingsClick c) {
                 remote_connect(g_hwnd);
             }
         }
+    } else if (c == MT_SETTINGS_CLICK_SRV_TOKEN_GENERATED ||
+               c == MT_SETTINGS_CLICK_SRV_TOKEN_REPLACED ||
+               c == MT_SETTINGS_CLICK_SRV_APPLIED) {
+        /* tether.conf changed under a possibly running
+         * server: reconnect an idle live tether so it starts
+         * on the new configuration (see srv_setup_applied_note). */
+        srv_setup_applied_note();
+    } else if (c == MT_SETTINGS_CLICK_SRV_PICK_ROOT) {
+        srv_pick_root_folder();
     } else if (c == MT_SETTINGS_CLICK_TOKEN_GENERATED ||
                c == MT_SETTINGS_CLICK_TOKEN_REPLACED) {
         /* A new chat pairing token is on disk (settings

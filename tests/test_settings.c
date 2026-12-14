@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #include "../app/settings.h"
 #include "../app/config.h"
@@ -57,6 +58,30 @@ static int g_failures = 0;
         printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
     } \
 } while (0)
+
+static char *read_text_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n < 0) { fclose(f); return NULL; }
+    char *buf = malloc((size_t)n + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = fread(buf, 1, (size_t)n, f);
+    fclose(f);
+    buf[got] = '\0';
+    return buf;
+}
+
+static int write_text_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    size_t n = strlen(text);
+    int ok = fwrite(text, 1, n, f) == n;
+    fclose(f);
+    return ok;
+}
 
 int main(void) {
     char tmpl[] = "/tmp/tether-settings-test-XXXXXX";
@@ -579,6 +604,131 @@ int main(void) {
          * TOOLS_DOWN text, are covered by tests/test_remote.c.
          * The native paint above already proved the line renders
          * (tv.remote_status was non-empty). */
+    }
+
+    /* --- Server setup section (in-app setup) --- */
+    {
+        char conf[1200];
+        snprintf(conf, sizeof conf, "%s/tether.conf", dir);
+        /* A fresh, known fixture: a hand-set token (as placed
+         * by hand on a real machine) plus unrelated keys the
+         * surface must never disturb. */
+        CHECK(write_text_file(conf,
+            "# hand-maintained tether.conf\n"
+            "permission_mode=ask-first\n"
+            "pairing_token=hand-set-token-abc\n"
+            "listen=off\n"
+            "browser_exe=/opt/browser/browser\n") == 1);
+        char rootdir[1200];
+        snprintf(rootdir, sizeof rootdir, "%s/srvroot", dir);
+        mkdir(rootdir, 0700);
+
+        MtDraw d;
+        MtSettingsView sv;
+        memset(&d, 0, sizeof d);
+        memset(&sv, 0, sizeof sv);
+        mt_settings_view_init(&sv);
+        /* Init read the fixture: the hand-set token is
+         * detected (presence only), the pending state seeds
+         * from the file. */
+        CHECK(sv.srv_applied.token_set == 1);
+        CHECK(sv.srv_applied.listen_enabled == 0);
+        CHECK(sv.srv_applied.listen_port == 8737);
+        CHECK(sv.srv_root_count == 0);
+        float th = mt_settings_paint(&d, &sv, 20.0f, 20.0f, 760.0f, 100000.0f);
+        CHECK(th > 0.0f);
+        CHECK(sv.srv_tokgen_w > 0.0f && sv.srv_apply_w > 0.0f);
+
+        /* The regeneration warning path: with a token already
+         * set, the first Generate click only arms the warning
+         * and the file is untouched. */
+        MtSettingsClick c = mt_settings_click(
+            &sv, sv.srv_tokgen_x + 5.0f, sv.srv_tokgen_y + 5.0f);
+        CHECK(c == MT_SETTINGS_CLICK_NONE);
+        CHECK(sv.srv_token_armed == 1);
+        CHECK(strstr(sv.srv_status, "invalidates") != NULL);
+        char *text = read_text_file(conf);
+        CHECK(text != NULL &&
+              strstr(text, "pairing_token=hand-set-token-abc") != NULL);
+        free(text);
+        /* The second click is the confirmed regeneration. */
+        c = mt_settings_click(&sv, sv.srv_tokgen_x + 5.0f,
+                              sv.srv_tokgen_y + 5.0f);
+        CHECK(c == MT_SETTINGS_CLICK_SRV_TOKEN_GENERATED);
+        CHECK(sv.srv_show_token_once == 1);
+        CHECK(strlen(sv.srv_token_once) == 32);
+        CHECK(sv.srv_token_armed == 0);
+        text = read_text_file(conf);
+        CHECK(text != NULL && strstr(text, "hand-set-token-abc") == NULL);
+        CHECK(text != NULL &&
+              strstr(text, "permission_mode=ask-first") != NULL);
+        CHECK(text != NULL &&
+              strstr(text, "browser_exe=/opt/browser/browser") != NULL);
+        free(text);
+        /* The server's real loader reads the minted token. */
+        TetherConfig cfg;
+        CHECK(tether_config_load(&cfg) == 1);
+        CHECK(strcmp(cfg.pairing_token, sv.srv_token_once) == 0);
+        /* Show-once discipline: leaving Settings clears it. */
+        mt_settings_clear_srv_token_once(&sv);
+        CHECK(sv.srv_show_token_once == 0);
+        CHECK(sv.srv_token_once[0] == '\0');
+
+        /* Replace with a pasted token: the paste plus the
+         * click is the explicit act, the buffer is cleared,
+         * and the loader agrees. */
+        snprintf(sv.srv_token_replace, sizeof sv.srv_token_replace,
+                 "pasted-token-xyz");
+        mt_settings_paint(&d, &sv, 20.0f, 20.0f, 760.0f, 100000.0f);
+        c = mt_settings_click(&sv, sv.srv_tokrep_x + 5.0f,
+                              sv.srv_tokrep_y + 5.0f);
+        CHECK(c == MT_SETTINGS_CLICK_SRV_TOKEN_REPLACED);
+        CHECK(sv.srv_token_replace[0] == '\0');
+        CHECK(tether_config_load(&cfg) == 1);
+        CHECK(strcmp(cfg.pairing_token, "pasted-token-xyz") == 0);
+
+        /* Apply: a root added through the same helper the
+         * window's folder picker feeds, the listener toggled
+         * on, a new port; the loader must read all of it, and
+         * the unrelated keys survive. */
+        CHECK(mt_settings_view_srv_add_root(&sv, rootdir) == 1);
+        CHECK(mt_settings_view_srv_add_root(&sv, rootdir) == 0);
+        mt_settings_paint(&d, &sv, 20.0f, 20.0f, 760.0f, 100000.0f);
+        c = mt_settings_click(&sv, sv.srv_listen_x + 5.0f,
+                              sv.srv_listen_y + 5.0f);
+        CHECK(c == MT_SETTINGS_CLICK_NONE);
+        CHECK(sv.srv_listen_on == 1);
+        snprintf(sv.srv_port, sizeof sv.srv_port, "9999");
+        c = mt_settings_click(&sv, sv.srv_apply_x + 5.0f,
+                              sv.srv_apply_y + 5.0f);
+        CHECK(c == MT_SETTINGS_CLICK_SRV_APPLIED);
+        CHECK(tether_config_load(&cfg) == 1);
+        CHECK(cfg.listen_enabled == 1);
+        CHECK(cfg.listen_port == 9999);
+        CHECK(cfg.file_root_count == 1);
+        char canon[1200];
+        CHECK(tether_canonicalize(rootdir, canon, sizeof canon) == 1);
+        CHECK(cfg.file_root_count == 1 &&
+              strcmp(cfg.file_roots[0], canon) == 0);
+        CHECK(strcmp(cfg.pairing_token, "pasted-token-xyz") == 0);
+        text = read_text_file(conf);
+        CHECK(text != NULL &&
+              strstr(text, "permission_mode=ask-first") != NULL);
+        free(text);
+
+        /* An invalid port refuses the Apply, writes nothing. */
+        snprintf(sv.srv_port, sizeof sv.srv_port, "0");
+        c = mt_settings_click(&sv, sv.srv_apply_x + 5.0f,
+                              sv.srv_apply_y + 5.0f);
+        CHECK(c == MT_SETTINGS_CLICK_NONE);
+        CHECK(tether_config_load(&cfg) == 1);
+        CHECK(cfg.listen_port == 9999);
+
+        /* Add folder hands the click to the window's picker. */
+        mt_settings_paint(&d, &sv, 20.0f, 20.0f, 760.0f, 100000.0f);
+        c = mt_settings_click(&sv, sv.srv_addroot_x + 5.0f,
+                              sv.srv_addroot_y + 5.0f);
+        CHECK(c == MT_SETTINGS_CLICK_SRV_PICK_ROOT);
     }
 
     printf("test_settings: %d checks, %d failures\n",

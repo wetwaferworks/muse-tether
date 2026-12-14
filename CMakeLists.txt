@@ -93,6 +93,7 @@ if(WIN32)
         app/voice.c
         app/voice_match.c
         app/settings.c
+        app/srvconf.c
         app/palette_file.c
         app/keys.c
         app/account.c
