@@ -73,6 +73,12 @@ else
     fail "listener smoke test (see build/smoke-listener-latest.log)"
 fi
 
+if ./tests/smoke-bridge.sh > build/smoke-bridge-latest.log 2>&1; then
+    pass "bridge smoke test ($(grep -c '^PASS' build/smoke-bridge-latest.log) checks)"
+else
+    fail "bridge smoke test (see build/smoke-bridge-latest.log)"
+fi
+
 echo "== transfer tools (Phase 4 F-06.1), native unit test =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/test_transfer \
         tests/test_transfer.c server/transfer.c server/sha256.c \
