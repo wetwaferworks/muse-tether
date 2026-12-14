@@ -31,7 +31,7 @@ mkdir -p build
 
 echo "== server, native =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/tether-server \
-        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/sha256.c server/json.c server/dispatch.c server/listener.c; then
+        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/sha256.c server/input.c server/json.c server/dispatch.c server/listener.c; then
     pass "server builds natively, warning-clean"
 else
     fail "server native build"
@@ -90,9 +90,24 @@ else
     fail "transfer wire smoke test (see build/smoke-transfer-latest.log)"
 fi
 
+echo "== input tools (Phase 4 F-01), harness + smoke =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/input_harness \
+        tests/input_harness.c server/dispatch.c server/input.c \
+        server/transfer.c server/sha256.c server/core.c server/json.c; then
+    pass "input harness builds natively, warning-clean"
+else
+    fail "input harness build"
+fi
+
+if ./tests/smoke-input.sh ./build/input_harness > build/smoke-input-latest.log 2>&1; then
+    pass "input smoke test ($(grep -c '^PASS' build/smoke-input-latest.log) checks)"
+else
+    fail "input smoke test (see build/smoke-input-latest.log)"
+fi
+
 echo "== server, Windows cross-compile =="
 if "$MG" -std=c17 -Wall -Wextra -O2 -o build/tether-server.exe \
-        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/sha256.c server/json.c server/dispatch.c server/listener.c -lws2_32 -liphlpapi -lgdi32 -luser32; then
+        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/sha256.c server/input.c server/json.c server/dispatch.c server/listener.c -lws2_32 -liphlpapi -lgdi32 -luser32; then
     pass "server cross-compiles for Windows, warning-clean"
 else
     fail "server Windows cross-compile"
