@@ -129,7 +129,7 @@ It is created on first run and holds:
 
 | File | What it is |
 | --- | --- |
-| `tether.conf` | The server's configuration, its only source: the setup keys (`pairing_token`, `listen`, `listen_port`, `file_root`) and `permission_mode=ask-first` (default) or `always-allow`. Written by hand or by the app's Settings, Server setup section (see Setting up the server below). |
+| `tether.conf` | The server's configuration, its only source: the setup keys (`pairing_token`, `listen`, `listen_port`, `file_root`) and `permission_mode=ask-first` (default) or `always-allow`. Written by hand or by the app's Settings setup steps (see Setting up the server below). |
 | `grants.txt` | Allow-forever patterns for the shell, one per line. A pattern matches a command exactly, or as a prefix when it ends in `*` (for example `git status*`). Lines starting with `#` are comments. Read fresh on every check: edit it while the server runs. |
 | `permission-requests.log` | Pending permission requests recorded in ask-first mode when no grant matched. The command was refused; nothing ran. |
 | `tether.journal` | The append-only journal: one line per call (UTC time, tool, arguments summary, result summary). Also readable through the `read_journal` tool. |
@@ -158,17 +158,25 @@ The server's listener binds the machine's Tailscale interface only
 (an address in 100.64.0.0/10, found at runtime): the tether exists
 inside your own tailnet, never on a public interface, with no port
 forwarding, and every connection must present the pairing token.
-The listener is off until you turn it on (Settings, Server setup,
+The listener is off until you turn it on (Settings setup steps,
 or `listen=on` in `tether.conf`). A Muse account plus Tailscale
 on both computers is the whole requirement list.
 
 ## Setting up the server
 
 Everything the server needs is set inside the app. Launch
-`muse-tether-app.exe`, open **Settings**, and use the
-**Server setup** section:
+`muse-tether-app.exe`, open **Settings**, and work through
+the five steps at the top of the page, under **Set up Muse
+Tether**. Each step says plainly what state it is in; the
+last line of the steps says **You are ready** when everything
+is in place, and names what is still to do until then. The
+raw settings live below the steps, under **Advanced**; you
+do not need them for setup.
 
-1. **Pairing token.** The section shows whether a token is set,
+1. **Server.** A status line: whether the Tether server is
+   running and connected to the app. **Connect** in the left
+   rail starts it.
+2. **Pairing token.** The step shows whether a token is set,
    never its value. Press **Generate token** to mint one: 128
    bits from the operating system's CSPRNG, written by the app
    into `tether.conf` in the data directory, and shown exactly
@@ -181,24 +189,27 @@ Everything the server needs is set inside the app. Launch
    **Confirm regenerate**, is the act that mints. **Replace
    token** instead writes a token you paste into its field
    (for example one generated on another machine).
-2. **Listener.** Toggle **Listener: on** and set the port
-   (default 8737).
-3. **File roots.** Press **Add folder...** and pick each folder
-   the server's file tools may touch (up to 8); select a row
-   and **Remove selected** to drop one. With no roots, the
-   file tools refuse every call.
-4. Press **Apply server setup**. The app writes `listen`,
-   `listen_port`, and the `file_root` lines to `tether.conf`
-   (the token buttons write at once; they are not part of
-   Apply). The server reads `tether.conf` when it starts, so
-   the configuration applies on the next **Connect**; when a
-   local tether is connected and idle, the app reconnects it
-   at once so the server restarts on the new configuration.
-5. Press **Connect**. The STATUS panel then reads
+3. **File folder.** Press **Add folder...** and pick each
+   folder the server's file tools may touch (up to 8); select
+   a row and **Remove selected** to drop one. With no roots,
+   the file tools refuse every call.
+4. **Listener.** Toggle **Listener: on** and set the port
+   (default 8737), then press **Apply server setup**. Apply
+   writes `listen`, `listen_port`, and the `file_root` lines
+   to `tether.conf` (the token buttons write at once; they
+   are not part of Apply). The server reads `tether.conf`
+   when it starts, so the configuration applies on the next
+   **Connect**; when a local tether is connected and idle,
+   the app reconnects it at once so the server restarts on
+   the new configuration. The STATUS panel then reads
    `listener: listening` with the machine's tailnet address.
+5. **Permission mode.** A status line explaining the current
+   mode in one sentence: **ask-first** (every tool call asks
+   before it runs, unless that exact call was allowed
+   forever) or **always-allow**. The mode is switched in the
+   left rail, never from setup; it stays **ask-first** unless
+   you switch it (see Permissions below).
 
-The permission mode stays **ask-first** unless you switch it
-(see Permissions below); the setup surface never changes it.
 No step above needs a text editor or a hand-edited file.
 
 ### The manual path (advanced)
@@ -316,14 +327,16 @@ buttons:
 - **Allow once** writes a temporary grant, re-issues the command,
   and removes the grant the moment the call's result arrives (a
   leftover is swept at the next app start).
-- **Allow forever...** prefills the input box with the command so
-  the grant pattern can be edited first (end it with `*` for a
-  prefix); Enter writes it to `grants.txt` permanently. For a
-  shell command the app itself sent, the call is then re-issued
-  at once under the new grant, like Allow once (or the card says
-  why it was not, and that running it again is covered); for the
-  other tool classes and tailnet calls the caller retries under
-  the grant.
+- **Allow forever** writes the grant to `grants.txt`
+  permanently, in the act of clicking, for the command exactly
+  as the card shows it. For a shell command the app itself
+  sent, the call is then re-issued at once under the new
+  grant, like Allow once (or the card says why it was not, and
+  that running it again is covered); for the other tool
+  classes and tailnet calls the caller retries under the
+  grant. A wider pattern (end it with `*` for a prefix) is
+  still possible: edit the pattern line in `grants.txt` and
+  the gate reads it the same way.
 - **Deny** writes nothing.
 
 The rail also shows the current `permission_mode`, a **Switch
@@ -336,13 +349,15 @@ on purpose; delete the file by hand.
 
 ### Settings and first run
 
-The Settings view edits `repo_dir`, `agent_command`,
-`agent_args`, `agent_mode`, and the voice wake word (Tab moves
-between fields, Enter saves). Its **Server setup** section
-configures the server itself (pairing token, listener, file
-roots) in the same view; see Setting up the server above. Its permission row routes to the
-Chat permission cards; the mode itself is only ever written
-through the confirmed rail switch above. The **Sign in** button
+The Settings view opens with the **Set up Muse Tether**
+steps (see Setting up the server above): the setup wizard is
+the top of the page. Below it, under **Advanced**, the raw
+fields edit `repo_dir`, `agent_command`, `agent_args`,
+`agent_mode`, and the voice wake word (Tab moves between
+fields, Enter saves); they are functionally unchanged by the
+face pass. Its permission row routes to the Chat permission
+cards; the mode itself is only ever written through the
+confirmed rail switch above. The **Sign in** button
 opens the official Muse login in your browser: sign-in happens
 there, the app never sees or stores a password, and nothing
 returns to the app yet.
