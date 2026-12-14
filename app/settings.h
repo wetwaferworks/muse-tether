@@ -60,6 +60,10 @@ typedef struct {
     char remote_host[64];          /* this machine's tailnet IPv4 */
     char remote_port[8];           /* text; validated 1..65535 */
     char remote_chatd_command[MT_SETTINGS_PATH_MAX];
+    /* Phase 4 (F-12): selected browser profile name ("" = the
+     * browser's default profile), loaded and stored through
+     * app/browser_panel.h. */
+    char browser_profile[64];
     /* Display only: read from the server's tether.conf. Empty when
      * the file or key is absent; permission_mode_known is then 0 and
      * the server's documented default (ask-first) applies. */
@@ -279,7 +283,7 @@ int mt_signin_open(void);
 typedef enum {
     MT_ACTION_SEND = 0,       /* Ctrl+Enter */
     MT_ACTION_PUSH_TO_TALK,   /* Ctrl+Alt+Space (with Area B) */
-    MT_ACTION_SWITCH_VIEW,    /* Ctrl+1..6; view field is the target */
+    MT_ACTION_SWITCH_VIEW,    /* Ctrl+1..7; view field is the target */
     MT_ACTION_STOP_CANCEL     /* Esc (with Area A / armed shell) */
 } MtShortcutAction;
 
@@ -295,7 +299,10 @@ enum {
     MT_VIEW_JOURNAL = 3,
     MT_VIEW_ACTIVITY = 4,
     MT_VIEW_SETTINGS = 5,
-    MT_VIEW_COUNT = 6
+    /* Phase 4 (U-07): the Browser view, appended so every
+     * existing index keeps its meaning. */
+    MT_VIEW_BROWSER = 6,
+    MT_VIEW_COUNT = 7
 };
 
 typedef struct {
@@ -336,6 +343,10 @@ typedef enum {
     MT_FIELD_REMOTE_CHATD_COMMAND,
     MT_FIELD_REMOTE_TOKEN_REPLACE,
     MT_FIELD_PALETTE_FILE,
+    /* Phase 4 (F-12): the browser profile selection. Its value
+     * is stored through app/browser_panel.h, not as a plain
+     * settings field; the buffer mirrors the stored selection. */
+    MT_FIELD_BROWSER_PROFILE,
     MT_FIELD_COUNT
 } MtSettingsField;
 

@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 
 #include "config.h"
+#include "browser_panel.h"
 #include "palette.h"
 #include "palette_file.h"
 #include "keys.h"
@@ -271,6 +272,11 @@ int mt_settings_load(MtSettings *out) {
         copy_str(out->remote_port, sizeof out->remote_port, "8738");
     mt_config_get("remote_chatd_command", out->remote_chatd_command,
                   sizeof out->remote_chatd_command);
+    /* F-12: the profile selection lives in the browser panel
+     * module's config key; mirror it into the field buffer. */
+    if (!mt_browser_profile_get_selected(out->browser_profile,
+                                         sizeof out->browser_profile))
+        out->browser_profile[0] = '\0';
     out->permission_mode_known =
         mt_settings_read_permission_mode(out->permission_mode,
                                          sizeof out->permission_mode);
@@ -298,6 +304,9 @@ int mt_settings_save(const MtSettings *s) {
     if (!mt_config_set("remote_host", s->remote_host)) ok = 0;
     if (!mt_config_set("remote_port", s->remote_port)) ok = 0;
     if (!mt_config_set("remote_chatd_command", s->remote_chatd_command)) ok = 0;
+    /* F-12: stored through the panel module, which validates
+     * the name and refuses an invalid one (nothing written). */
+    if (!mt_browser_profile_set_selected(s->browser_profile)) ok = 0;
     return ok;
 }
 
@@ -660,6 +669,7 @@ static const MtShortcut k_shortcuts[] = {
     { "Ctrl+4",         "Switch to the Journal view",          MT_ACTION_SWITCH_VIEW, MT_VIEW_JOURNAL },
     { "Ctrl+5",         "Switch to the Activity view",         MT_ACTION_SWITCH_VIEW, MT_VIEW_ACTIVITY },
     { "Ctrl+6",         "Switch to the Settings view",         MT_ACTION_SWITCH_VIEW, MT_VIEW_SETTINGS },
+    { "Ctrl+7",         "Switch to the Browser view",          MT_ACTION_SWITCH_VIEW, MT_VIEW_BROWSER },
     { "Esc",            "Stop the running agent, or cancel the armed shell command",
       MT_ACTION_STOP_CANCEL, -1 },
 };
@@ -694,6 +704,7 @@ static const char *k_field_labels[MT_FIELD_COUNT] = {
     "Chat rendezvous path (remote_chatd_command; empty = tether-chatd.exe beside the app)",
     "Replace chat pairing token (paste a value, then press Replace token)",
     "Palette file (palette_file; empty = built-in palette)",
+    "Browser profile (empty = the browser's default profile)",
 };
 
 char *mt_settings_field_buffer(MtSettingsView *v, MtSettingsField f,
@@ -714,6 +725,7 @@ char *mt_settings_field_buffer(MtSettingsView *v, MtSettingsField f,
         case MT_FIELD_REMOTE_CHATD_COMMAND: buf = v->settings.remote_chatd_command; cap = sizeof v->settings.remote_chatd_command; break;
         case MT_FIELD_REMOTE_TOKEN_REPLACE: buf = v->token_replace;  cap = sizeof v->token_replace; break;
         case MT_FIELD_PALETTE_FILE:  buf = v->settings.palette_file;  cap = sizeof v->settings.palette_file; break;
+        case MT_FIELD_BROWSER_PROFILE: buf = v->settings.browser_profile; cap = sizeof v->settings.browser_profile; break;
         default: return NULL;
     }
     if (out_len) *out_len = cap;
@@ -820,6 +832,14 @@ static MtSettingsClick view_save(MtSettingsView *view) {
                      "Stop the running turn before switching transports");
             return MT_SETTINGS_CLICK_SAVE_FAILED;
         }
+    }
+    if (view->settings.browser_profile[0] &&
+        !mt_browser_profile_name_valid(view->settings.browser_profile)) {
+        copy_str(view->status, sizeof view->status,
+                 "Not saved: the browser profile name is not valid "
+                 "(letters, digits, '-', '_' and '.'; no leading "
+                 "or doubled '.').");
+        return MT_SETTINGS_CLICK_SAVE_FAILED;
     }
     if (mt_settings_save(&view->settings)) {
         /* Refresh the read-only permission display after a save. */

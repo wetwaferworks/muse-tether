@@ -141,7 +141,10 @@ typedef struct {
                                     * F-10) list_windows,
                                     * list_processes, process_start,
                                     * process_focus, process_stop,
-                                    * clipboard_read, clipboard_write.
+                                    * clipboard_read, clipboard_write,
+                                    * or (Phase 4, F-01) mouse_move,
+                                    * mouse_click, mouse_scroll,
+                                    * key_press, type_text.
                                     * Legacy lines are
                                     * shell_exec; a four-field subject
                                     * whose first token is none of the
@@ -182,7 +185,13 @@ int perms_parse_line(const char *line, MtPermEntry *out);
  * the subject names the path or process id, clipboard_read says a
  * clipboard read was requested, and clipboard_write states the
  * byte count recorded in its subject when it has the recorded
- * " (<n> bytes)" shape. The text also states plainly that the subject
+ * " (<n> bytes)" shape. The F-01 input classes get their own lines
+ * the same way: the mouse classes state what would happen and that
+ * the subject is the bare tool name (coordinates and amounts ride
+ * the server's journal summary, not the subject), key_press states
+ * the subject names a chord of named keys, and type_text states
+ * the character count recorded in its " (<n> chars)" subject and
+ * that the typed content itself is never recorded anywhere. The text also states plainly that the subject
  * is shown as recorded (collapsed to one line, capped at 511
  * characters) and, when the entry is at the cap, that it was
  * probably truncated. */

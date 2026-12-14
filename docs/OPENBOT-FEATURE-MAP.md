@@ -1277,3 +1277,51 @@ Honest limits, stated plainly:
 
 47 features: 7 ADOPT, 33 ADAPT, 7 DECLINE. UI: 18 elements
 (U-01 to U-18): 6 ADOPT, 11 ADAPT, 1 DECLINE.
+
+## Landed state (Phase 4 implementation, Dec 13, 2026)
+
+Annotated at campaign close, per Part 3's rule. All states are
+landed-and-bench-verified, PENDING JD'S CODE REVIEW, which
+walks this map ID by ID. Integration notes:
+docs/integration-phase4-server-hands.md (F-09, F-10),
+docs/integration-phase4-transfer.md (F-06),
+docs/integration-phase4-app-surfaces.md (F-38, F-43, U-13,
+U-15, U-16, U-10 classes), docs/integration-phase4-input.md
+and docs/integration-phase4-input-app.md (F-01),
+docs/integration-phase4-browser.md (F-11, F-12, F-13, U-07,
+U-11), docs/integration-phase4-operator-path.md (step 5).
+
+- Tier 1: F-09, F-10 landed (server tools; the product server
+  serves them). F-06.1 and F-06.2 landed; F-06.3 documented
+  only, as chartered. F-01 landed (five input tools +
+  input_status served; app announcement indicator and tray
+  panic stop landed). F-02, F-05, F-07, F-08, F-14 stood
+  already. F-03 not landed (conversation tier, Phase 3's
+  span). F-04 scoped only (its row already limits it to
+  surface and checks; no streaming built).
+- Browser cluster: F-13 landed. F-12 landed except its
+  Settings row, which the coordinator's wiring then landed.
+  F-11 landed as a scoped first landing: browser_open's
+  Windows launch implemented and compile-verified;
+  inspect/act's CDP layer NOT landed (no DevTools endpoint on
+  the bench to verify against; the tools run full gate and
+  takeover discipline and report not-landed). U-07 landed
+  (seventh rail view, Ctrl+7). U-11's takeover half landed.
+- App surfaces: F-38/U-16, F-43, U-13, U-15 landed; U-10
+  extended to every new gate class (F-09, F-10, F-01).
+- Not landed in this campaign, by the map's own order and
+  territory lines: the conversation tier (F-15 to F-22,
+  F-25 to F-27) belongs to Phase 3's span and is coordinated,
+  not duplicated; the long tail (F-28, F-29, F-30, F-32,
+  F-34, F-35, F-39, F-41 beyond the landed card classes,
+  F-42, F-44 beyond the landed surfaces) is sequenced after
+  the operator's hands and awaits its own crews; F-36 is
+  carried by the landed span (see the operator-path note).
+  Declined rows (F-23, F-24, F-31, F-33, F-37, F-45, F-46,
+  U-03) stand declined, reasons in their rows.
+- One defect found at integration, recorded for the review:
+  the F-01 tools fragment shipped three tool objects missing
+  their opening brace, malformed JSON no name-grepping smoke
+  could see. Fixed, and tests/test_tools_json.c now parses
+  every fragment with the in-house parser as a permanent
+  build-check guard.
