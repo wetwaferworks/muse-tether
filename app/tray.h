@@ -21,8 +21,89 @@
 enum {
     MT_TRAY_CMD_NONE = 0,
     MT_TRAY_CMD_TOGGLE_WINDOW = 1001,
-    MT_TRAY_CMD_QUIT = 1002
+    MT_TRAY_CMD_QUIT = 1002,
+    /* Phase 4 F-01 (U-13): the panic stop. The tray is its home:
+     * choosing it writes tether.stop in the data directory (the
+     * kill switch, via perms_engage_kill_switch in main.c). */
+    MT_TRAY_CMD_PANIC_STOP = 1003
 };
+
+/* ---------- Phase 4 F-01: the remote-input announcement ----------
+ *
+ * The server reports its announcement state through the read-only
+ * input_status tool (server/input.c), in this exact shape:
+ *   remote_input: idle | live (<tool> acting) |
+ *                 yielded to local input (a fresh gated call resumes)
+ *   last_tool: <name or none>
+ *   last_action_utc: <timestamp>   (only when last_tool is a name)
+ *   actions: <n>
+ *   local_input_detection: available (GetLastInputInfo) |
+ *                 unavailable on this machine (no Windows desktop)
+ *   kill_switch: clear | engaged
+ *
+ * The view-model below is pure and bench-tested: given an
+ * input_status payload, what shows. Honest state only: a payload
+ * that is missing, unreachable, or not exactly in this shape
+ * parses to MT_INPUT_UNKNOWN, and nothing in this module can
+ * produce MT_INPUT_LIVE from anything but the server's own
+ * "live (<tool> acting)" line. */
+enum {
+    MT_INPUT_UNKNOWN = 0, /* no trustworthy status: never "live" */
+    MT_INPUT_IDLE = 1,
+    MT_INPUT_LIVE = 2,
+    MT_INPUT_YIELDED = 3
+};
+
+typedef struct {
+    int state;              /* MT_INPUT_* */
+    char live_tool[64];     /* the acting tool, LIVE only */
+    char last_tool[64];     /* "" when the server said none */
+    char last_action_utc[32];
+    long actions;           /* -1 when the payload carried none */
+    int kill_engaged;       /* 1 engaged, 0 clear, -1 not reported */
+    int detection_available;/* 1 available, 0 unavailable, -1 not
+                             * reported */
+} MtInputStatus;
+
+/* The window indicator's view-model: what the persistent banner
+ * shows for a status.
+ *   level 0: absent (IDLE only: the map's wording is a persistent
+ *            indicator WHILE input acts, so idle shows nothing in
+ *            the window; the tray still labels the idle state)
+ *   level 1: quiet (UNKNOWN: a dim line saying the status is
+ *            unknown, claiming neither live nor idle)
+ *   level 2: live (LIVE: unmissable, names the acting tool)
+ *   level 3: yielded (YIELDED: remote input has yielded to the
+ *            local hands)
+ *   level 4: stopped (kill switch engaged, whatever the state:
+ *            the stop outranks the announcement) */
+typedef struct {
+    int visible;
+    int level;
+    char text[192];
+    char detail[192];
+} MtInputIndicator;
+
+/* Parse an input_status result text into *out. Returns 1 when the
+ * remote_input line was present and exactly recognized (out then
+ * holds IDLE / LIVE / YIELDED plus every other reported field);
+ * returns 0 otherwise and leaves *out at MT_INPUT_UNKNOWN with
+ * empty fields, so a caller can use *out unconditionally and can
+ * never be shown a live state the server did not state. Pure. */
+int mt_input_parse_status(const char *input_status_text,
+                          MtInputStatus *out);
+
+/* Derive the window indicator for a status. Pure. */
+void mt_input_indicator_model(const MtInputStatus *st,
+                              MtInputIndicator *out);
+
+/* The tray tooltip for a connection state plus an input status:
+ * the U-13 tooltip follows the announcement, so a live remote
+ * input is named in the tray even when the window is hidden. */
+void mt_tray_input_tooltip(int tstate, const MtInputStatus *st,
+                           char *out, unsigned long out_len);
+
+
 
 /* Window message the tray icon posts to (defined only on Windows;
  * the value matches WM_APP+40 by construction in tray.c). */
@@ -43,6 +124,16 @@ int mt_tray_menu_model(int tstate, int window_visible,
  * and friends; never claims a state the app does not hold). */
 void mt_tray_tooltip(int tstate, char *out, unsigned long out_len);
 
+/* The extended tray menu: the base menu (mt_tray_menu_model)
+ * plus, after the connection label, a remote-input label naming
+ * the announcement state, and the panic-stop item (enabled
+ * unless the kill switch is already engaged, when its label says
+ * so and it is disabled). st may be NULL (unknown). Returns the
+ * item count. Pure. */
+int mt_tray_menu_model_input(int tstate, int window_visible,
+                             const MtInputStatus *st,
+                             MtTrayMenuItem *items, int max);
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -54,6 +145,10 @@ int mt_tray_add(void *hwnd_handle);
 void mt_tray_remove(void);
 /* Refresh the icon tooltip from the current connection state. */
 void mt_tray_set_state(int tstate);
+/* Store the latest parsed input status: the tray tooltip and the
+ * tray menu (mt_tray_show_menu builds from the extended model)
+ * follow it. Passing NULL resets to unknown. */
+void mt_tray_set_input_status(const MtInputStatus *st);
 /* Show the tray menu at the cursor for hwnd. */
 void mt_tray_show_menu(void *hwnd_handle, int window_visible);
 #endif

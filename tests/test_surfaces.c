@@ -238,6 +238,114 @@ int main(void) {
     CHECK(strstr(buf, "not connected") != NULL);
     CHECK(MT_TRAY_MSG_ID_VALUE == 0x8000 + 40);
 
+    /* ---------- F-01: input_status view-model ---------- */
+    {
+        MtInputStatus st;
+        MtInputIndicator ind;
+        const char *live =
+            "remote_input: live (mouse_move acting)\n"
+            "last_tool: mouse_move\n"
+            "last_action_utc: 2026-12-13T19:20:00Z\n"
+            "actions: 3\n"
+            "local_input_detection: available (GetLastInputInfo)\n"
+            "kill_switch: clear\n";
+        CHECK(mt_input_parse_status(live, &st) == 1);
+        CHECK(st.state == MT_INPUT_LIVE);
+        CHECK(strcmp(st.live_tool, "mouse_move") == 0);
+        CHECK(strcmp(st.last_tool, "mouse_move") == 0);
+        CHECK(st.actions == 3 && st.kill_engaged == 0 &&
+              st.detection_available == 1);
+        mt_input_indicator_model(&st, &ind);
+        CHECK(ind.visible == 1 && ind.level == 2);
+        CHECK(strstr(ind.text, "REMOTE INPUT LIVE") != NULL &&
+              strstr(ind.text, "mouse_move") != NULL);
+
+        const char *idle =
+            "remote_input: idle\nlast_tool: none\nactions: 0\n"
+            "local_input_detection: unavailable on this machine "
+            "(no Windows desktop)\nkill_switch: clear\n";
+        CHECK(mt_input_parse_status(idle, &st) == 1);
+        CHECK(st.state == MT_INPUT_IDLE && st.last_tool[0] == '\0' &&
+              st.detection_available == 0);
+        mt_input_indicator_model(&st, &ind);
+        CHECK(ind.visible == 0 && ind.level == 0); /* idle: absent */
+
+        const char *yielded =
+            "remote_input: yielded to local input (a fresh gated "
+            "call resumes)\nlast_tool: type_text\n"
+            "last_action_utc: 2026-12-13T19:21:00Z\nactions: 5\n"
+            "kill_switch: clear\n";
+        CHECK(mt_input_parse_status(yielded, &st) == 1);
+        CHECK(st.state == MT_INPUT_YIELDED);
+        mt_input_indicator_model(&st, &ind);
+        CHECK(ind.visible == 1 && ind.level == 3);
+        CHECK(strstr(ind.text, "YIELDED") != NULL &&
+              strstr(ind.detail, "type_text") != NULL);
+
+        /* Kill switch engaged outranks the announcement. */
+        const char *stopped =
+            "remote_input: idle\nlast_tool: none\nactions: 0\n"
+            "kill_switch: engaged\n";
+        CHECK(mt_input_parse_status(stopped, &st) == 1);
+        CHECK(st.kill_engaged == 1);
+        mt_input_indicator_model(&st, &ind);
+        CHECK(ind.visible == 1 && ind.level == 4);
+        CHECK(strstr(ind.text, "STOPPED") != NULL);
+
+        /* Honest unknowns: nothing unparseable may claim live. */
+        CHECK(mt_input_parse_status(NULL, &st) == 0 &&
+              st.state == MT_INPUT_UNKNOWN);
+        CHECK(mt_input_parse_status("", &st) == 0 &&
+              st.state == MT_INPUT_UNKNOWN);
+        CHECK(mt_input_parse_status("remote_input: live\n", &st) == 0 &&
+              st.state == MT_INPUT_UNKNOWN);
+        CHECK(mt_input_parse_status(
+                  "remote_input: live (mouse move acting)\n", &st) == 0 &&
+              st.state == MT_INPUT_UNKNOWN);
+        CHECK(mt_input_parse_status(
+                  "remote_input: live (mouse_move)\n", &st) == 0 &&
+              st.state == MT_INPUT_UNKNOWN);
+        CHECK(mt_input_parse_status(
+                  "remote_input: busy\n", &st) == 0 &&
+              st.state == MT_INPUT_UNKNOWN);
+        CHECK(mt_input_parse_status(
+                  "error: tool not found\n", &st) == 0 &&
+              st.state == MT_INPUT_UNKNOWN);
+        mt_input_indicator_model(&st, &ind);
+        CHECK(ind.visible == 1 && ind.level == 1);
+        CHECK(strstr(ind.text, "unknown") != NULL &&
+              strstr(ind.text, "LIVE") == NULL);
+        mt_input_indicator_model(NULL, &ind);
+        CHECK(ind.level == 1);
+
+        /* Tray: tooltip and extended menu follow the status. */
+        CHECK(mt_input_parse_status(live, &st) == 1);
+        mt_tray_input_tooltip(2, &st, buf, sizeof buf);
+        CHECK(strstr(buf, "connected") != NULL &&
+              strstr(buf, "REMOTE INPUT LIVE") != NULL &&
+              strstr(buf, "mouse_move") != NULL);
+        MtTrayMenuItem xi[8];
+        int xn = mt_tray_menu_model_input(2, 1, &st, xi, 8);
+        CHECK(xn == 6);
+        CHECK(strstr(xi[1].text, "LIVE") != NULL &&
+              strstr(xi[1].text, "mouse_move") != NULL);
+        CHECK(xi[4].id == MT_TRAY_CMD_PANIC_STOP &&
+              xi[4].enabled == 1);
+        CHECK(strstr(xi[4].text, "Panic stop") != NULL);
+        CHECK(xi[5].id == MT_TRAY_CMD_QUIT);
+        /* Engaged: the panic item is a disabled label, not a button. */
+        CHECK(mt_input_parse_status(stopped, &st) == 1);
+        xn = mt_tray_menu_model_input(2, 1, &st, xi, 8);
+        CHECK(xn == 6 && xi[4].enabled == 0 && xi[4].id == 0);
+        CHECK(strstr(xi[1].text, "stopped") != NULL);
+        /* NULL status: unknown label, panic stop still offered. */
+        xn = mt_tray_menu_model_input(0, 0, NULL, xi, 8);
+        CHECK(xn == 6 && strstr(xi[1].text, "unknown") != NULL &&
+              xi[4].id == MT_TRAY_CMD_PANIC_STOP);
+        /* The base model is unchanged for its existing callers. */
+        CHECK(mt_tray_menu_model(0, 1, xi, 8) == 4);
+    }
+
     /* ---------- Settings integration: capture + appearance --- */
     {
         MtSettingsView view;
