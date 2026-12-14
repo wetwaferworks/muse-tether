@@ -31,7 +31,7 @@ mkdir -p build
 
 echo "== server, native =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/tether-server \
-        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/json.c server/dispatch.c server/listener.c; then
+        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/sha256.c server/json.c server/dispatch.c server/listener.c; then
     pass "server builds natively, warning-clean"
 else
     fail "server native build"
@@ -61,9 +61,38 @@ else
     fail "listener smoke test (see build/smoke-listener-latest.log)"
 fi
 
+echo "== transfer tools (Phase 4 F-06.1), native unit test =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/test_transfer \
+        tests/test_transfer.c server/transfer.c server/sha256.c \
+        server/core.c server/json.c \
+        && ./build/test_transfer > build/test-transfer-latest.log 2>&1; then
+    pass "transfer tools unit test ($(grep -c '^PASS' build/test-transfer-latest.log) checks)"
+else
+    fail "transfer tools unit test (see build/test-transfer-latest.log)"
+fi
+
+echo "== transfer client + wire smoke (Phase 4 F-06.2) =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/transfer_harness \
+        tests/transfer_harness.c server/listener.c server/dispatch.c \
+        server/transfer.c server/sha256.c server/core.c server/json.c -lpthread \
+        && gcc -std=c17 -Wall -Wextra -O2 -o build/tether-put \
+        client/tether-put.c server/json.c server/sha256.c \
+        && gcc -std=c17 -Wall -Wextra -O2 -o build/fake_connect_proxy \
+        tests/fake_connect_proxy.c -lpthread; then
+    pass "transfer harness, client, and proxy build natively, warning-clean"
+else
+    fail "transfer harness/client/proxy build"
+fi
+
+if ./tests/smoke-transfer.sh > build/smoke-transfer-latest.log 2>&1; then
+    pass "transfer wire smoke test ($(grep -c '^PASS' build/smoke-transfer-latest.log) checks)"
+else
+    fail "transfer wire smoke test (see build/smoke-transfer-latest.log)"
+fi
+
 echo "== server, Windows cross-compile =="
 if "$MG" -std=c17 -Wall -Wextra -O2 -o build/tether-server.exe \
-        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/json.c server/dispatch.c server/listener.c -lws2_32 -liphlpapi -lgdi32 -luser32; then
+        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/sha256.c server/json.c server/dispatch.c server/listener.c -lws2_32 -liphlpapi -lgdi32 -luser32; then
     pass "server cross-compiles for Windows, warning-clean"
 else
     fail "server Windows cross-compile"
