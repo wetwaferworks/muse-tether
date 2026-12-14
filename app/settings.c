@@ -81,6 +81,139 @@ int mt_settings_set_agent_mode(const char *value) {
     return mt_config_set("agent_mode", value);
 }
 
+/* ---------- Phase 3 Remote model (CHAT-SPAN 4.2) ---------- */
+
+int mt_settings_transport_valid(const char *value) {
+    if (!value) return 0;
+    return strcmp(value, "local") == 0 || strcmp(value, "remote") == 0;
+}
+
+int mt_settings_remote_port_valid(const char *value) {
+    if (!value || !*value) return 0;
+    long n = 0;
+    for (const char *p = value; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        n = n * 10 + (*p - '0');
+        if (n > 65535) return 0;
+    }
+    return n >= 1 && n <= 65535;
+}
+
+int mt_settings_get_agent_transport(char *out, size_t n) { return mt_config_get("agent_transport", out, n); }
+int mt_settings_get_remote_target(char *out, size_t n) { return mt_config_get("remote_target", out, n); }
+int mt_settings_set_remote_target(const char *v) { return mt_config_set("remote_target", v); }
+int mt_settings_get_remote_host(char *out, size_t n) { return mt_config_get("remote_host", out, n); }
+int mt_settings_set_remote_host(const char *v) { return mt_config_set("remote_host", v); }
+int mt_settings_get_remote_port(char *out, size_t n) { return mt_config_get("remote_port", out, n); }
+int mt_settings_get_remote_chatd_command(char *out, size_t n) { return mt_config_get("remote_chatd_command", out, n); }
+int mt_settings_set_remote_chatd_command(const char *v) { return mt_config_set("remote_chatd_command", v); }
+
+int mt_settings_set_agent_transport(const char *value) {
+    if (!mt_settings_transport_valid(value)) return 0;
+    return mt_config_set("agent_transport", value);
+}
+
+int mt_settings_set_remote_port(const char *value) {
+    if (!mt_settings_remote_port_valid(value)) return 0;
+    return mt_config_set("remote_port", value);
+}
+
+/* ---------- chat pairing token: presence and write paths -------
+ * Presence is the only read (remote.c computes it the same way).
+ * The value crosses this module only in the two write paths and
+ * in the view's show-once buffer; it is never written to
+ * tether-app.conf, app.journal, or any log. */
+
+int mt_settings_chat_token_set_in(const char *data_dir) {
+    if (!data_dir || !*data_dir) return 0;
+    char path[TETHER_PATH_MAX];
+    join_path(path, sizeof path, data_dir, "chat-token.txt");
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    int set = 0;
+    int c;
+    while ((c = fgetc(f)) != EOF) {
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n' &&
+            c != '\v' && c != '\f') {
+            set = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return set;
+}
+
+int mt_settings_chat_token_set(void) {
+    char dir[TETHER_PATH_MAX];
+    tether_data_dir(dir, sizeof dir);
+    return mt_settings_chat_token_set_in(dir);
+}
+
+/* The platform seam's CSPRNG (defined at the seam below). */
+static int platform_random_bytes(unsigned char *buf, size_t len);
+
+static int chat_token_write(const char *value) {
+    char dir[TETHER_PATH_MAX];
+    char path[TETHER_PATH_MAX];
+    tether_data_dir(dir, sizeof dir);
+    join_path(path, sizeof path, dir, "chat-token.txt");
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    int ok = fputs(value, f) >= 0 && fputc('\n', f) != EOF;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok) return 0;
+#ifndef _WIN32
+    /* Owner-only where the OS offers it. On Windows the data
+     * directory's own ACLs are the offer; nothing extra is set. */
+    chmod(path, 0600);
+#endif
+    return 1;
+}
+
+int mt_settings_mint_chat_token(char *out_hex, size_t out_len) {
+    if (!out_hex || out_len < 33) return 0;
+    unsigned char raw[16];
+    if (!platform_random_bytes(raw, sizeof raw)) return 0;
+    static const char hexd[] = "0123456789abcdef";
+    char hex[33];
+    for (int i = 0; i < 16; i++) {
+        hex[i * 2] = hexd[raw[i] >> 4];
+        hex[i * 2 + 1] = hexd[raw[i] & 0x0F];
+    }
+    hex[32] = '\0';
+    if (!chat_token_write(hex)) return 0;
+    copy_str(out_hex, out_len, hex);
+    return 1;
+}
+
+int mt_settings_replace_chat_token(const char *value) {
+    if (!value) return 0;
+    /* Trim surrounding whitespace; refuse anything empty,
+     * over-long, or carrying whitespace/control inside (a token
+     * is one line of one file). */
+    while (*value == ' ' || *value == '\t' || *value == '\r' ||
+           *value == '\n')
+        value++;
+    size_t n = strlen(value);
+    while (n > 0 && (value[n - 1] == ' ' || value[n - 1] == '\t' ||
+                     value[n - 1] == '\r' || value[n - 1] == '\n'))
+        n--;
+    if (n == 0 || n > 128) return 0;
+    char clean[129];
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)value[i];
+        if (c <= ' ' || c == 0x7F) return 0;
+        clean[i] = (char)c;
+    }
+    clean[n] = '\0';
+    return chat_token_write(clean);
+}
+
+const char MT_TOKEN_ONCE_TEXT[] =
+    "This is the chat pairing token. It will not be shown again. "
+    "Carry it to the bench by a channel you choose and put it in "
+    "the bridge config as chat_token.";
+
 int mt_settings_read_permission_mode_from(const char *conf_path,
                                           char *out, size_t out_len) {
     if (out && out_len) out[0] = '\0';
@@ -126,6 +259,18 @@ int mt_settings_load(MtSettings *out) {
     if (!mt_config_get("appearance", out->appearance, sizeof out->appearance))
         copy_str(out->appearance, sizeof out->appearance, "dark");
     mt_config_get("palette_file", out->palette_file, sizeof out->palette_file);
+    if (!mt_config_get("agent_transport", out->agent_transport,
+                       sizeof out->agent_transport))
+        copy_str(out->agent_transport, sizeof out->agent_transport, "local");
+    if (!mt_config_get("remote_target", out->remote_target,
+                       sizeof out->remote_target))
+        copy_str(out->remote_target, sizeof out->remote_target, "bench");
+    mt_config_get("remote_host", out->remote_host, sizeof out->remote_host);
+    if (!mt_config_get("remote_port", out->remote_port,
+                       sizeof out->remote_port))
+        copy_str(out->remote_port, sizeof out->remote_port, "8738");
+    mt_config_get("remote_chatd_command", out->remote_chatd_command,
+                  sizeof out->remote_chatd_command);
     out->permission_mode_known =
         mt_settings_read_permission_mode(out->permission_mode,
                                          sizeof out->permission_mode);
@@ -135,6 +280,10 @@ int mt_settings_load(MtSettings *out) {
 int mt_settings_save(const MtSettings *s) {
     if (!s) return 0;
     if (!mt_settings_agent_mode_valid(s->agent_mode)) return 0;
+    /* Refusals before any write, mirroring the agent_mode rule:
+     * an invalid transport or port writes nothing at all. */
+    if (!mt_settings_transport_valid(s->agent_transport)) return 0;
+    if (!mt_settings_remote_port_valid(s->remote_port)) return 0;
     int ok = 1;
     if (!mt_config_set("repo_dir", s->repo_dir)) ok = 0;
     if (!mt_config_set("agent_command", s->agent_command)) ok = 0;
@@ -144,6 +293,11 @@ int mt_settings_save(const MtSettings *s) {
     if (!mt_config_set("appearance",
                        s->appearance[0] ? s->appearance : "dark")) ok = 0;
     if (!mt_config_set("palette_file", s->palette_file)) ok = 0;
+    if (!mt_config_set("agent_transport", s->agent_transport)) ok = 0;
+    if (!mt_config_set("remote_target", s->remote_target)) ok = 0;
+    if (!mt_config_set("remote_host", s->remote_host)) ok = 0;
+    if (!mt_config_set("remote_port", s->remote_port)) ok = 0;
+    if (!mt_config_set("remote_chatd_command", s->remote_chatd_command)) ok = 0;
     return ok;
 }
 
@@ -233,6 +387,82 @@ void mt_check_eagle_ear(const MtFirstRunProbes *p, MtCheckResult *out) {
                detail, remedy);
 }
 
+/* ---------- Phase 3 Remote checks (CHAT-SPAN 4.5) ----------
+ * All three are reported, never blocking (blocking = 0), and
+ * mt_first_run_run adds them only when the transport is remote,
+ * so local mode never sees them. */
+
+void mt_check_remote_token(const MtFirstRunProbes *p, MtCheckResult *out) {
+    int ok = p && p->chat_token_set;
+    check_fill(out, MT_CHECK_REMOTE_TOKEN, ok, 0, "Chat pairing token",
+               ok ? "A chat pairing token is set."
+                  : "No chat pairing token is set yet.",
+               "Open the Remote section of Settings and use Generate "
+               "to mint a chat pairing token (or Replace to paste "
+               "one), then carry it to the bench by a channel you "
+               "choose.");
+}
+
+void mt_check_remote_chatd(const MtFirstRunProbes *p, MtCheckResult *out) {
+    int ok = p && p->chatd_exe_present;
+    check_fill(out, MT_CHECK_REMOTE_CHATD, ok, 0, "Chat rendezvous (chatd)",
+               ok ? "tether-chatd is in place."
+                  : "tether-chatd was not found.",
+               "Put tether-chatd.exe beside the app (it is part of "
+               "the build, next to muse-tether-app.exe), or set the "
+               "chatd path in the Remote section of Settings.");
+}
+
+/* Parse one dotted-quad component: 1-3 digits, value <= 255, and
+ * the whole component must be consumed. */
+static int parse_octet(const char **pp, int *out) {
+    const char *p = *pp;
+    if (*p < '0' || *p > '9') return 0;
+    int v = 0, digits = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10 + (*p - '0');
+        if (++digits > 3 || v > 255) return 0;
+        p++;
+    }
+    *pp = p;
+    *out = v;
+    return 1;
+}
+
+/* 1 when host parses as an IPv4 address inside 100.64.0.0/10
+ * (first octet 100, second octet 64..127). Format only. */
+static int ipv4_in_cgnat(const char *host) {
+    if (!host || !*host) return 0;
+    int oct[4];
+    const char *p = host;
+    for (int i = 0; i < 4; i++) {
+        if (!parse_octet(&p, &oct[i])) return 0;
+        if (i < 3) {
+            if (*p != '.') return 0;
+            p++;
+        }
+    }
+    if (*p != '\0') return 0;
+    return oct[0] == 100 && oct[1] >= 64 && oct[1] <= 127;
+}
+
+void mt_check_remote_host(const MtFirstRunProbes *p, MtCheckResult *out) {
+    const char *host = p ? p->remote_host : NULL;
+    int ok = ipv4_in_cgnat(host);
+    check_fill(out, MT_CHECK_REMOTE_HOST, ok, 0,
+               "Remote host format (format check only)",
+               ok ? "remote_host parses as an IPv4 address inside "
+                    "100.64.0.0/10. This is a format check only; "
+                    "it does not test whether the address answers."
+                  : "remote_host is not an IPv4 address inside "
+                    "100.64.0.0/10. This is a format check only; "
+                    "it does not test whether the address answers.",
+               "Set This machine's tailnet address in the Remote "
+               "section of Settings to the address Tailscale "
+               "reports for this machine (it starts with 100.), "
+               "then Save.");
+}
+
 int mt_first_run_run(const MtFirstRunProbes *p, MtCheckResult *out, int max) {
     if (!out || max <= 0) return 0;
     MtCheckResult all[MT_CHECK_COUNT];
@@ -241,7 +471,15 @@ int mt_first_run_run(const MtFirstRunProbes *p, MtCheckResult *out, int max) {
     mt_check_repo_dir(p, &all[2]);
     mt_check_tailscale(p, &all[3]);
     mt_check_eagle_ear(p, &all[4]);
-    int n = max < MT_CHECK_COUNT ? max : MT_CHECK_COUNT;
+    int total = 5;
+    if (p && p->agent_transport &&
+        strcmp(p->agent_transport, "remote") == 0) {
+        mt_check_remote_token(p, &all[5]);
+        mt_check_remote_chatd(p, &all[6]);
+        mt_check_remote_host(p, &all[7]);
+        total = MT_CHECK_COUNT;
+    }
+    int n = max < total ? max : total;
     memcpy(out, all, (size_t)n * sizeof *out);
     return n;
 }
@@ -266,6 +504,14 @@ int mt_first_run_all_pass(const MtCheckResult *r, int count) {
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h> /* ShellExecuteW */
+#include <bcrypt.h>   /* BCryptGenRandom: the token CSPRNG */
+
+/* 128-bit token minting draws from the OS CSPRNG. */
+static int platform_random_bytes(unsigned char *buf, size_t len) {
+    if (!buf || len == 0) return 0;
+    return BCryptGenRandom(NULL, buf, (ULONG)len,
+                           BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+}
 
 /* Tailscale is present when the CLI is on PATH or the Tailscale
  * service exists and is not stopped. */
@@ -307,6 +553,15 @@ int mt_signin_open(void) {
     /* Opening a browser is a Windows-app act; the bench build has
      * no browser to open. Reported honestly as not done. */
     return 0;
+}
+
+static int platform_random_bytes(unsigned char *buf, size_t len) {
+    if (!buf || len == 0) return 0;
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (!f) return 0;
+    size_t got = fread(buf, 1, len, f);
+    fclose(f);
+    return got == len;
 }
 #endif /* _WIN32 */
 
@@ -360,6 +615,29 @@ void mt_first_run_probe(MtFirstRunProbes *p, const char *app_dir,
         join_path(path, sizeof path, app_dir, "eagle-ear-model");
         p->eagle_model_present = mt_settings_path_exists(path);
     }
+
+    /* Phase 3 Remote probes: the transport and host strings point
+     * at the caller's settings (the snapshot is consumed while
+     * they live, like repo_buf/agent_buf above); token presence
+     * and the chatd location are computed here. */
+    if (settings) {
+        p->agent_transport = settings->agent_transport;
+        p->remote_host = settings->remote_host;
+        if (settings->remote_chatd_command[0]) {
+            p->chatd_exe_present =
+                mt_settings_path_exists(settings->remote_chatd_command);
+        } else {
+#ifdef _WIN32
+            join_path(path, sizeof path, app_dir, "tether-chatd.exe");
+#else
+            join_path(path, sizeof path, app_dir, "tether-chatd");
+            if (!mt_settings_path_exists(path))
+                join_path(path, sizeof path, app_dir, "tether-chatd.exe");
+#endif
+            p->chatd_exe_present = mt_settings_path_exists(path);
+        }
+    }
+    p->chat_token_set = mt_settings_chat_token_set();
 }
 
 /* ---------- sign-in text ---------- */
@@ -409,6 +687,12 @@ static const char *k_field_labels[MT_FIELD_COUNT] = {
     "Agent arguments (agent_args)",
     "Agent mode (agent_mode: oneshot or session)",
     "Voice wake phrase (voice_wake)",
+    "Transport (agent_transport: click to switch local / remote)",
+    "Remote target (remote_target)",
+    "This machine's tailnet address (remote_host)",
+    "Remote port (remote_port: 1 to 65535)",
+    "Chat rendezvous path (remote_chatd_command; empty = tether-chatd.exe beside the app)",
+    "Replace chat pairing token (paste a value, then press Replace token)",
     "Palette file (palette_file; empty = built-in palette)",
 };
 
@@ -423,6 +707,12 @@ char *mt_settings_field_buffer(MtSettingsView *v, MtSettingsField f,
         case MT_FIELD_AGENT_ARGS:    buf = v->settings.agent_args;    cap = sizeof v->settings.agent_args; break;
         case MT_FIELD_AGENT_MODE:    buf = v->settings.agent_mode;    cap = sizeof v->settings.agent_mode; break;
         case MT_FIELD_VOICE_WAKE:    buf = v->settings.voice_wake;    cap = sizeof v->settings.voice_wake; break;
+        case MT_FIELD_TRANSPORT:     buf = v->settings.agent_transport; cap = sizeof v->settings.agent_transport; break;
+        case MT_FIELD_REMOTE_TARGET: buf = v->settings.remote_target; cap = sizeof v->settings.remote_target; break;
+        case MT_FIELD_REMOTE_HOST:   buf = v->settings.remote_host;   cap = sizeof v->settings.remote_host; break;
+        case MT_FIELD_REMOTE_PORT:   buf = v->settings.remote_port;   cap = sizeof v->settings.remote_port; break;
+        case MT_FIELD_REMOTE_CHATD_COMMAND: buf = v->settings.remote_chatd_command; cap = sizeof v->settings.remote_chatd_command; break;
+        case MT_FIELD_REMOTE_TOKEN_REPLACE: buf = v->token_replace;  cap = sizeof v->token_replace; break;
         case MT_FIELD_PALETTE_FILE:  buf = v->settings.palette_file;  cap = sizeof v->settings.palette_file; break;
         default: return NULL;
     }
@@ -472,11 +762,64 @@ int mt_settings_char(MtSettingsView *view, int codepoint) {
     return 1;
 }
 
+void mt_settings_clear_token_once(MtSettingsView *view) {
+    if (!view) return;
+    memset(view->token_once, 0, sizeof view->token_once);
+    view->show_token_once = 0;
+}
+
+/* The Remote section's live status line, refreshed on every
+ * paint. On Windows the line is remote.c's current state,
+ * rendered by remote_get_status_info + remote_status_text
+ * (including the tools-leg sub-state, which is part of the
+ * TOOLS_DOWN text). Verified on this branch: remote.h declares
+ * remote_get_status_info only under _WIN32 (it lives in
+ * remote.c's Win32 transport half), so the native bench build,
+ * which has no remote transport running, says so plainly
+ * instead of inventing a state. */
+static void settings_remote_status_line(MtSettingsView *view) {
+#ifdef _WIN32
+    RemoteStatusInfo info;
+    remote_get_status_info(&info);
+    remote_status_text(info.status, &info, view->remote_status,
+                       sizeof view->remote_status);
+#else
+    copy_str(view->remote_status, sizeof view->remote_status,
+             "Live remote status appears in the Windows app; no "
+             "remote transport is running in this build.");
+#endif
+}
+
 static MtSettingsClick view_save(MtSettingsView *view) {
+    /* The show-once token never survives a save. */
+    mt_settings_clear_token_once(view);
     if (!mt_settings_agent_mode_valid(view->settings.agent_mode)) {
         copy_str(view->status, sizeof view->status,
                  "Not saved: Agent mode must be oneshot or session.");
         return MT_SETTINGS_CLICK_SAVE_FAILED;
+    }
+    if (!mt_settings_transport_valid(view->settings.agent_transport)) {
+        copy_str(view->status, sizeof view->status,
+                 "Not saved: Transport must be local or remote.");
+        return MT_SETTINGS_CLICK_SAVE_FAILED;
+    }
+    if (!mt_settings_remote_port_valid(view->settings.remote_port)) {
+        copy_str(view->status, sizeof view->status,
+                 "Not saved: Remote port must be a number from 1 to 65535.");
+        return MT_SETTINGS_CLICK_SAVE_FAILED;
+    }
+    /* Transport switch guard (CHAT-SPAN 4.2): a transport change
+     * while a turn is in flight writes nothing. turn_running is
+     * the view field main.c sets from g_agent_running. */
+    if (view->turn_running) {
+        char stored[16];
+        if (!mt_settings_get_agent_transport(stored, sizeof stored))
+            copy_str(stored, sizeof stored, "local");
+        if (strcmp(stored, view->settings.agent_transport) != 0) {
+            copy_str(view->status, sizeof view->status,
+                     "Stop the running turn before switching transports");
+            return MT_SETTINGS_CLICK_SAVE_FAILED;
+        }
     }
     if (mt_settings_save(&view->settings)) {
         /* Refresh the read-only permission display after a save. */
@@ -585,10 +928,57 @@ MtSettingsClick mt_settings_click(MtSettingsView *view, float px, float py) {
             return MT_SETTINGS_CLICK_KEYS;
         }
     }
+    /* Phase 3 Remote: Generate mints a token into chat-token.txt
+     * and shows it once; Replace writes the pasted value and
+     * clears the field immediately. Both click kinds are the
+     * signal main.c uses to restart the remote transport. */
+    if (view->tokgen_w > 0 &&
+        in_rect(px, py, view->tokgen_x, view->tokgen_y,
+                view->tokgen_w, view->tokgen_h)) {
+        char hex[64];
+        if (mt_settings_mint_chat_token(hex, sizeof hex)) {
+            copy_str(view->token_once, sizeof view->token_once, hex);
+            view->show_token_once = 1;
+            copy_str(view->status, sizeof view->status,
+                     "A new chat pairing token was generated and "
+                     "saved to chat-token.txt. It is shown once, "
+                     "below.");
+            return MT_SETTINGS_CLICK_TOKEN_GENERATED;
+        }
+        copy_str(view->status, sizeof view->status,
+                 "The chat pairing token could not be generated "
+                 "or written; nothing was changed.");
+        return MT_SETTINGS_CLICK_NONE;
+    }
+    if (view->tokrep_w > 0 &&
+        in_rect(px, py, view->tokrep_x, view->tokrep_y,
+                view->tokrep_w, view->tokrep_h)) {
+        if (mt_settings_replace_chat_token(view->token_replace)) {
+            memset(view->token_replace, 0, sizeof view->token_replace);
+            mt_settings_clear_token_once(view);
+            copy_str(view->status, sizeof view->status,
+                     "The chat pairing token was replaced in "
+                     "chat-token.txt.");
+            return MT_SETTINGS_CLICK_TOKEN_REPLACED;
+        }
+        copy_str(view->status, sizeof view->status,
+                 "Paste a token into the Replace field first; "
+                 "nothing was changed.");
+        return MT_SETTINGS_CLICK_NONE;
+    }
     for (int i = 0; i < MT_FIELD_COUNT; i++) {
         if (in_rect(px, py, view->field_x[i], view->field_y[i],
                     view->field_w[i], view->field_h[i])) {
             view->focus = i;
+            if (i == MT_FIELD_TRANSPORT) {
+                /* Two-state toggle: clicking switches the value;
+                 * typing into the field also works, and Save
+                 * validates through the model either way. */
+                copy_str(view->settings.agent_transport,
+                         sizeof view->settings.agent_transport,
+                         strcmp(view->settings.agent_transport,
+                                "remote") == 0 ? "local" : "remote");
+            }
             return MT_SETTINGS_CLICK_FIELD;
         }
     }
@@ -707,7 +1097,13 @@ float mt_settings_paint(MtDraw *d, MtSettingsView *view,
                  x, cy, w, 32.0f, 12.0f, MT_PAL_TEXT_DIM, 0);
     cy += 36.0f;
 
+    settings_remote_status_line(view);
     for (int i = 0; i < MT_FIELD_COUNT; i++) {
+        if (i == MT_FIELD_TRANSPORT) {
+            mt_draw_text(d, "REMOTE", x, cy, w, 16.0f, 11.0f,
+                         MT_PAL_TEXT_DIM, 1);
+            cy += 20.0f;
+        }
         mt_draw_text(d, k_field_labels[i], x, cy, w, ROW_LABEL_H, 12.0f,
                      MT_PAL_TEXT_DIM, 1);
         cy += ROW_LABEL_H;
@@ -734,6 +1130,73 @@ float mt_settings_paint(MtDraw *d, MtSettingsView *view,
         mt_draw_text(d, shown, x + 10.0f, cy + 7.0f, w - 20.0f, 18.0f,
                      13.0f, MT_PAL_TEXT, 0);
         cy += ROW_FIELD_H + ROW_GAP;
+        if (i == MT_FIELD_REMOTE_HOST) {
+            mt_draw_text(d, "use the address Tailscale reports",
+                         x, cy, w, 15.0f, 11.5f, MT_PAL_TEXT_DIM, 0);
+            cy += 19.0f;
+        }
+        if (i == MT_FIELD_REMOTE_CHATD_COMMAND) {
+            /* Chat pairing token: a masked row (set / not set
+             * only; the value is never drawn), the Generate
+             * button, and the show-once box after a Generate. */
+            mt_draw_text(d, mt_settings_chat_token_set()
+                             ? "Chat pairing token: set"
+                             : "Chat pairing token: not set",
+                         x, cy, w, ROW_LABEL_H, 12.0f,
+                         MT_PAL_TEXT_DIM, 1);
+            cy += ROW_LABEL_H + 2.0f;
+            view->tokgen_x = x; view->tokgen_y = cy;
+            view->tokgen_w = 190.0f; view->tokgen_h = 30.0f;
+            mt_draw_fill_round_rect(d, x, cy, 190.0f, 30.0f, 8.0f,
+                                    view->hover_tokgen ? MT_PAL_HOVER
+                                                       : MT_PAL_SURFACE);
+            mt_draw_stroke_round_rect(d, x, cy, 190.0f, 30.0f, 8.0f,
+                                      MT_PAL_BORDER, 1.0f);
+            mt_draw_text(d, "Generate new token", x + 16.0f, cy + 7.0f,
+                         170.0f, 16.0f, 12.5f, MT_PAL_TEXT, 0);
+            cy += 38.0f;
+            if (view->show_token_once) {
+                float ih = mt_measure_text(d, MT_TOKEN_ONCE_TEXT, w,
+                                           12.0f, 0);
+                if (ih < 15.0f) ih = 15.0f;
+                mt_draw_fill_round_rect(d, x, cy, w, 30.0f + ih + 10.0f,
+                                        8.0f, MT_PAL_FIELD);
+                mt_draw_stroke_round_rect(d, x, cy, w,
+                                          30.0f + ih + 10.0f, 8.0f,
+                                          MT_PAL_BORDER, 1.0f);
+                /* Read-only and copyable: the window's text
+                 * selection reads this same buffer. */
+                mt_draw_text(d, view->token_once, x + 10.0f, cy + 7.0f,
+                             w - 20.0f, 18.0f, 13.0f, MT_PAL_TEXT, 1);
+                mt_draw_text(d, MT_TOKEN_ONCE_TEXT, x + 10.0f,
+                             cy + 32.0f, w - 20.0f, ih + 2.0f, 12.0f,
+                             MT_PAL_TEXT_DIM, 0);
+                cy += 30.0f + ih + 10.0f + ROW_GAP;
+            }
+        }
+        if (i == MT_FIELD_REMOTE_TOKEN_REPLACE) {
+            view->tokrep_x = x; view->tokrep_y = cy;
+            view->tokrep_w = 150.0f; view->tokrep_h = 30.0f;
+            mt_draw_fill_round_rect(d, x, cy, 150.0f, 30.0f, 8.0f,
+                                    view->hover_tokrep ? MT_PAL_HOVER
+                                                       : MT_PAL_SURFACE);
+            mt_draw_stroke_round_rect(d, x, cy, 150.0f, 30.0f, 8.0f,
+                                      MT_PAL_BORDER, 1.0f);
+            mt_draw_text(d, "Replace token", x + 18.0f, cy + 7.0f,
+                         130.0f, 16.0f, 12.5f, MT_PAL_TEXT, 0);
+            cy += 38.0f;
+            /* Live status line: read-only, refreshed above on
+             * every paint from remote.c's status. */
+            mt_draw_text(d, "Remote status", x, cy, w, ROW_LABEL_H,
+                         12.0f, MT_PAL_TEXT_DIM, 1);
+            cy += ROW_LABEL_H;
+            float rh = mt_measure_text(d, view->remote_status, w,
+                                       12.0f, 0);
+            if (rh < 15.0f) rh = 15.0f;
+            mt_draw_text(d, view->remote_status, x, cy, w, rh + 2.0f,
+                         12.0f, MT_PAL_TEXT, 0);
+            cy += rh + ROW_GAP;
+        }
     }
 
     /* Permission mode: display only, with the route to Area E. */
