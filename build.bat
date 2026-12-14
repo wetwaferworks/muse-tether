@@ -9,6 +9,11 @@ cl /nologo /std:c17 /W4 /O2 /Fe:tether-server.exe ^
     server\main.c server\core.c server\tools.c server\filetools.c server\screen.c server\json.c server\dispatch.c server\listener.c ws2_32.lib iphlpapi.lib gdi32.lib user32.lib
 if errorlevel 1 goto :fail
 
+echo Building tether-chatd.exe ...
+cl /nologo /std:c17 /W4 /O2 /Fe:tether-chatd.exe ^
+    server\chatd_main.c server\chatd.c server\core.c server\json.c ws2_32.lib iphlpapi.lib
+if errorlevel 1 goto :fail
+
 echo Building muse-tether-app.exe ...
 cl /nologo /std:c17 /W4 /O2 /Fe:muse-tether-app.exe ^
     app\main.c app\tether.c app\update.c app\config.c app\agent.c app\session.c app\image.c app\panels.c app\perms.c app\voice.c app\voice_match.c app\settings.c app\draw_d2d.c ^
@@ -17,7 +22,7 @@ cl /nologo /std:c17 /W4 /O2 /Fe:muse-tether-app.exe ^
 if errorlevel 1 goto :fail
 
 echo.
-echo Built: tether-server.exe, muse-tether-app.exe
+echo Built: tether-server.exe, tether-chatd.exe, muse-tether-app.exe
 endlocal
 exit /b 0
 

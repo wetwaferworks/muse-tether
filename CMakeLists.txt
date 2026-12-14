@@ -20,6 +20,19 @@ if(WIN32)
     target_link_libraries(tether-server PRIVATE ws2_32 iphlpapi gdi32 user32)
 endif()
 
+# The chat rendezvous (Phase 3): pure C, spawned by the app over
+# stdio; binds the tailnet chat listener and relays chat/1 frames.
+add_executable(tether-chatd
+    server/chatd_main.c
+    server/chatd.c
+    server/core.c
+    server/json.c)
+if(WIN32)
+    target_link_libraries(tether-chatd PRIVATE ws2_32 iphlpapi)
+else()
+    target_link_libraries(tether-chatd PRIVATE pthread)
+endif()
+
 if(WIN32)
     # The Tether app: native Win32, Direct2D + DirectWrite through the
     # house draw layer (app/draw.h, app/draw_d2d.c).

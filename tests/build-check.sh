@@ -63,6 +63,25 @@ else
     fail "server Windows cross-compile"
 fi
 
+echo "== chatd rendezvous, native build, unit test, cross-compile =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/tether-chatd \
+        server/chatd_main.c server/chatd.c server/core.c server/json.c -lpthread \
+        && gcc -std=c17 -Wall -Wextra -O2 -o build/test_chatd \
+        tests/test_chatd.c server/chatd.c server/core.c server/json.c -lpthread \
+        && ./build/test_chatd > build/test-chatd-latest.log 2>&1; then
+    pass "chatd builds natively, warning-clean; unit test ($(grep -c '^PASS' build/test-chatd-latest.log) checks)"
+else
+    fail "chatd native build / unit test (see build/test-chatd-latest.log)"
+fi
+
+if "$MG" -std=c17 -Wall -Wextra -O2 -o build/tether-chatd.exe \
+        server/chatd_main.c server/chatd.c server/core.c server/json.c \
+        -lws2_32 -liphlpapi; then
+    pass "chatd cross-compiles for Windows, warning-clean"
+else
+    fail "chatd Windows cross-compile"
+fi
+
 echo "== session store, native unit test =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/test_session \
         tests/test_session.c app/session.c app/config.c \
