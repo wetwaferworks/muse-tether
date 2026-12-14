@@ -14,6 +14,7 @@
 #include "../app/keys.h"
 #include "../app/account.h"
 #include "../app/tray.h"
+#include "../app/settings.h"
 #include "../app/config.h"
 #include "../server/core.h"
 
@@ -236,6 +237,51 @@ int main(void) {
     mt_tray_tooltip(0, buf, sizeof buf);
     CHECK(strstr(buf, "not connected") != NULL);
     CHECK(MT_TRAY_MSG_ID_VALUE == 0x8000 + 40);
+
+    /* ---------- Settings integration: capture + appearance --- */
+    {
+        MtSettingsView view;
+        mt_settings_view_init(&view);
+        struct MtDraw stub2;
+        float need = mt_settings_paint((MtDraw *)&stub2, &view,
+                                       0.0f, 0.0f, 640.0f, 400.0f);
+        CHECK(need > 0.0f);
+        CHECK(view.keyrow_w > 0);
+        /* arm capture on the Files view row, then press Ctrl+Shift+F */
+        int row = MT_KEYACT_VIEW_FILES;
+        CHECK(mt_settings_click(&view, view.keyrow_x[row] + 4,
+                                view.keyrow_y[row] + 4)
+              == MT_SETTINGS_CLICK_KEYS);
+        CHECK(view.key_capture == row);
+        CHECK(mt_settings_capture_key(&view, 1, 0, 1, 'F')
+              == MT_SETTINGS_CLICK_KEYS);
+        CHECK(view.key_capture == -1);
+        MtKeyBindings live;
+        mt_keys_load(&live);
+        CHECK(mt_keys_find(&live, 1, 0, 1, 'F') == MT_KEYACT_VIEW_FILES);
+        /* conflict through capture: status names the holder, row stays */
+        CHECK(mt_settings_click(&view, view.keyrow_x[MT_KEYACT_VIEW_JOURNAL] + 4,
+                                view.keyrow_y[MT_KEYACT_VIEW_JOURNAL] + 4)
+              == MT_SETTINGS_CLICK_KEYS);
+        mt_settings_capture_key(&view, 1, 0, 0, '1');
+        CHECK(view.key_capture == MT_KEYACT_VIEW_JOURNAL); /* still armed */
+        CHECK(strstr(view.key_status, "already used") != NULL);
+        /* Esc cancels capture */
+        mt_settings_capture_key(&view, 0, 0, 0, 0x1B);
+        CHECK(view.key_capture == -1);
+        /* reset button restores defaults */
+        mt_settings_paint((MtDraw *)&stub2, &view, 0.0f, 0.0f, 640.0f, 400.0f);
+        CHECK(mt_settings_click(&view, view.keyreset_x + 4,
+                                view.keyreset_y + 4)
+              == MT_SETTINGS_CLICK_KEYS);
+        mt_keys_load(&live);
+        CHECK(mt_keys_find(&live, 1, 0, 0, '3') == MT_KEYACT_VIEW_FILES);
+        /* appearance button: Light persists through config */
+        mt_settings_paint((MtDraw *)&stub2, &view, 0.0f, 0.0f, 640.0f, 400.0f);
+        CHECK(mt_settings_click(&view, view.appr_x[1] + 4, view.appr_y + 4)
+              == MT_SETTINGS_CLICK_APPEARANCE);
+        CHECK(mt_palette_load_appearance() == MT_APPEARANCE_LIGHT);
+    }
 
     printf("test_surfaces: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

@@ -27,6 +27,7 @@
 #include <stddef.h>
 
 #include "draw.h"
+#include "keys.h"
 
 /* ---------- settings model ---------- */
 
@@ -43,6 +44,10 @@ typedef struct {
     char agent_args[MT_SETTINGS_ARGS_MAX];
     char agent_mode[MT_SETTINGS_MODE_MAX];   /* "oneshot" | "session" */
     char voice_wake[MT_SETTINGS_WAKE_MAX];
+    /* Phase 4 (F-38/U-16): appearance choice and palette file,
+     * persisted through the same config keys palette_file.h uses. */
+    char appearance[MT_SETTINGS_MODE_MAX]; /* dark | light | system */
+    char palette_file[MT_SETTINGS_PATH_MAX];
     /* Display only: read from the server's tether.conf. Empty when
      * the file or key is absent; permission_mode_known is then 0 and
      * the server's documented default (ask-first) applies. */
@@ -215,6 +220,7 @@ typedef enum {
     MT_FIELD_AGENT_ARGS,
     MT_FIELD_AGENT_MODE,
     MT_FIELD_VOICE_WAKE,
+    MT_FIELD_PALETTE_FILE,
     MT_FIELD_COUNT
 } MtSettingsField;
 
@@ -225,9 +231,13 @@ typedef enum {
     MT_SETTINGS_CLICK_SAVE_FAILED,  /* Save pressed; a write failed */
     MT_SETTINGS_CLICK_SIGNIN,       /* Sign in pressed (browser asked) */
     MT_SETTINGS_CLICK_SIGNIN_FAILED,
-    MT_SETTINGS_CLICK_PERMISSIONS   /* permission row pressed: the
+    MT_SETTINGS_CLICK_PERMISSIONS,  /* permission row pressed: the
                                        coordinator routes to Area E's
                                        surface; F never writes it */
+    MT_SETTINGS_CLICK_APPEARANCE,   /* appearance or palette changed:
+                                       the window re-applies its palette */
+    MT_SETTINGS_CLICK_KEYS          /* bindings changed or capture
+                                       state changed; already saved */
 } MtSettingsClick;
 
 typedef enum {
@@ -253,6 +263,17 @@ typedef struct {
     float signin_x, signin_y, signin_w, signin_h;
     float perm_x, perm_y, perm_w, perm_h;
     int hover_save, hover_signin, hover_perm;
+    /* Phase 4 surfaces (F-38 appearance/palette, F-43 keys). */
+    MtKeyBindings bindings;
+    int key_capture;         /* MT_KEYACT_* being rebound, or -1 */
+    char key_status[256];    /* last rebind outcome, plain words */
+    char palette_status[256];/* last palette load outcome, plain words */
+    float appr_x[3], appr_y, appr_w, appr_h; /* dark/light/system */
+    float palreload_x, palreload_y, palreload_w, palreload_h;
+    float keyrow_x[MT_KEYACT_COUNT], keyrow_y[MT_KEYACT_COUNT];
+    float keyrow_w, keyrow_h;
+    float keyreset_x, keyreset_y, keyreset_w, keyreset_h;
+    int hover_palreload, hover_keyreset, hover_appr;
 } MtSettingsView;
 
 void mt_settings_view_init(MtSettingsView *view); /* loads settings */
@@ -284,6 +305,21 @@ int mt_settings_char(MtSettingsView *view, int codepoint);
 /* A named key. Enter saves through mt_settings_save and updates
  * the status line, exactly like the Save button. */
 MtSettingsClick mt_settings_key(MtSettingsView *view, MtSettingsKey key);
+
+/* Phase 4 (F-43): feed a captured chord into the view while a
+ * keyboard row is armed (key_capture >= 0). ctrl/alt/shift are the
+ * modifier states, vk the Win32 virtual-key code. Esc with no
+ * modifiers cancels the capture; Delete with no modifiers sets
+ * the action to Off. Returns a MT_SETTINGS_CLICK_* value (KEYS
+ * when anything changed or was reported). */
+MtSettingsClick mt_settings_capture_key(MtSettingsView *view,
+                                        int ctrl, int alt, int shift,
+                                        int vk);
+/* Phase 4 (F-38): ask the window to reload the palette file now
+ * (the stated refresh action; the window also polls the file's
+ * mtime on its palette timer). Sets palette_status. */
+void mt_settings_note_palette_result(MtSettingsView *view,
+                                     const char *plain_text);
 
 /* The editable buffer behind a field (for tests and the window's
  * caret logic), or NULL for an out-of-range field. */

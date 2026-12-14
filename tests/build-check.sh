@@ -102,11 +102,22 @@ fi
 
 echo "== settings and first-run, native unit test =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/test_settings \
-        tests/test_settings.c app/settings.c app/config.c server/core.c \
+        tests/test_settings.c app/settings.c app/config.c app/palette_file.c app/keys.c server/core.c \
         && ./build/test_settings > build/test-settings-latest.log 2>&1; then
     pass "settings native test ($(tail -1 build/test-settings-latest.log))"
 else
     fail "settings native test (see build/test-settings-latest.log)"
+fi
+
+echo "== Phase 4 app surfaces, native unit test =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/test_surfaces \
+        tests/test_surfaces.c app/palette_file.c app/keys.c \
+        app/account.c app/tray.c app/settings.c app/config.c \
+        server/core.c \
+        && ./build/test_surfaces > build/test-surfaces-latest.log 2>&1; then
+    pass "Phase 4 app surfaces native test ($(tail -1 build/test-surfaces-latest.log))"
+else
+    fail "Phase 4 app surfaces native test (see build/test-surfaces-latest.log)"
 fi
 
 echo "== voice matcher, native unit test =="
@@ -124,8 +135,9 @@ if "$MG" -std=c17 -Wall -Wextra -O2 -mwindows -municode \
         app/main.c app/tether.c app/update.c app/config.c app/agent.c \
         app/session.c app/image.c app/panels.c app/perms.c \
         app/voice.c app/voice_match.c app/settings.c app/draw_d2d.c \
+        app/palette_file.c app/keys.c app/account.c app/tray.c \
         server/json.c server/core.c \
-        -ld2d1 -ldwrite -ldwmapi -lole32 -luser32 -lgdi32 -lwindowscodecs -lcomdlg32 -lshell32; then
+        -ld2d1 -ldwrite -ldwmapi -lole32 -luser32 -lgdi32 -lwindowscodecs -lcomdlg32 -lshell32 -ladvapi32; then
     pass "app cross-compiles for Windows, warning-clean"
 else
     fail "app Windows cross-compile"

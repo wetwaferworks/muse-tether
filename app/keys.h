@@ -24,7 +24,7 @@
 #define MUSE_TETHER_KEYS_H
 
 #include <stddef.h>
-#include "settings.h" /* MtShortcutAction, MT_VIEW_* */
+/* Self-contained: key codes are plain ints (Win32 vk values). */
 
 enum {
     MT_KEYACT_SEND = 0,
