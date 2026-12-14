@@ -27,37 +27,80 @@ scaling alike.
 
 ## Build on Windows (the workstation)
 
-From a Developer Command Prompt for VS, at the repository root:
+CMake is the build; there is no other build system to keep in
+step. You need two things installed:
+
+1. **CMake** (https://cmake.org/download/, or
+   `winget install -e --id Kitware.CMake`).
+2. **A C compiler.** Either works; the build files prefer
+   neither:
+   - **MinGW-w64**, no Visual Studio needed, for example
+     `winget install -e --id BrechtSanders.WinLibs.POSIX.UCRT`,
+     which puts `gcc` and `mingw32-make` on PATH; or
+   - the **Visual Studio** C compiler, used from a Developer
+     Command Prompt for VS.
+
+Then, at the repository root:
 
 ```
 build.bat
 ```
 
-That produces `tether-server.exe`, `tether-chatd.exe`, and
-`muse-tether-app.exe`.
+build.bat is a thin driver over CMake: it picks the generator
+that matches the compiler on PATH (MinGW Makefiles, or CMake's
+default Visual Studio generator under a Developer Command
+Prompt), configures into `build\`, builds, and copies
+`tether-server.exe`, `tether-chatd.exe`, and
+`muse-tether-app.exe` beside itself, which is the layout the
+app expects (it starts the server from beside its own
+executable, and the self-update looks for the rebuilt app in
+the checkout root).
 
-Or with CMake (any generator):
+Or drive CMake yourself; the same build without the copy step.
+The executables land together in the build directory's root,
+whichever generator you use:
 
 ```
-cmake -S . -B build
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ```
 
-## Build the server on Linux
+With MinGW that configure line names its generator:
+`cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release`.
+If a configure complains the generator does not match an
+earlier configure, delete the `build` folder and run it again:
+CMake caches the generator choice in it.
+
+Cross-compiling for Windows from a Linux or macOS host with
+MinGW-w64 works through the toolchain file in the repo (the
+bench build check proves this path on every run):
 
 ```
-gcc -std=c17 -Wall -Wextra -O2 -o tether-server \
-    server/main.c server/core.c server/tools.c server/json.c
-tests/smoke.sh ./tether-server
+cmake -S . -B build-win -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-toolchain.cmake -DCMAKE_BUILD_TYPE=Release
+cmake --build build-win
 ```
 
-The smoke test drives the server over stdio and checks the handshake,
-the tool list, machine status, the permission model in both modes,
-the journal, and the kill switch.
+## Build on Linux (the bench)
 
-From the bench, `tests/build-check.sh` runs the whole verification
-in one go: the native server build and smoke test, plus warning-clean
-MinGW cross-compiles of both the server and the app for Windows.
+```
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+tests/smoke.sh ./build/tether-server
+```
+
+CMake puts every executable it builds in the build directory's
+root: on Linux that is `tether-server`, `tether-chatd`, and
+`tether-put` (the bench transfer client, Phase 4 F-06.2; it is
+POSIX-sockets tooling and not a Windows deliverable). The smoke
+test drives the server over stdio and checks the handshake,
+the tool list, machine status, the permission model in both
+modes, the journal, and the kill switch.
+
+From the bench, `tests/build-check.sh` runs the whole
+verification in one go: the native builds and smoke tests, the
+unit suites, warning-clean MinGW cross-compiles of the server
+and the app, and the CMake build itself, configured and built
+natively and cross-compiled through the toolchain file.
 
 ## Running the server
 
@@ -289,10 +332,12 @@ reported in the window and journaled to `app.journal`:
    anything changes, in both phases.
 4. The running executable is renamed aside (a running program
    cannot be overwritten, but it can be renamed), `build.bat`
-   runs with its output landing in the folder the app runs from,
-   and on success the new binary is started and this window
-   exits. If `cl.exe` is not on PATH, it retries once through the
-   Visual Studio 2022 Build Tools environment.
+   runs (it drives CMake; see the build section above) with its
+   output landing in the folder the app runs from, and on
+   success the new binary is started and this window exits. If
+   the build does not finish, it retries once through the
+   Visual Studio 2022 Build Tools environment, which gives the
+   retry the Visual Studio generator and `cl.exe` on PATH.
 5. If the build fails, the previous executable is put back and
    this version keeps running, with the end of the build output
    shown, and the window reconnects in place. You are never left

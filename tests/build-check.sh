@@ -273,6 +273,39 @@ else
     fail "app Windows cross-compile"
 fi
 
+echo "== CMake build path (workstation-readiness Defect 1) =="
+# The workstation builds with CMake and nothing else, so the
+# CMake build itself is under test: configured and built fresh,
+# natively (server, chatd, and the bench client together in the
+# build root) and cross-compiled for Windows through the repo's
+# toolchain file (the three Windows deliverables together).
+mkdir -p build
+rm -rf build/cmake-native build/cmake-mingw
+if cmake -S . -B build/cmake-native -DCMAKE_BUILD_TYPE=Release \
+        > build/cmake-native.log 2>&1 \
+        && cmake --build build/cmake-native -j4 \
+        >> build/cmake-native.log 2>&1 \
+        && [ -x build/cmake-native/tether-server ] \
+        && [ -x build/cmake-native/tether-chatd ] \
+        && [ -x build/cmake-native/tether-put ]; then
+    pass "CMake native build (server, chatd, tether-put in one directory)"
+else
+    fail "CMake native build (see build/cmake-native.log)"
+fi
+if cmake -S . -B build/cmake-mingw \
+        -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-toolchain.cmake \
+        -DCMAKE_C_COMPILER="$MG" -DCMAKE_BUILD_TYPE=Release \
+        > build/cmake-mingw.log 2>&1 \
+        && cmake --build build/cmake-mingw -j4 \
+        >> build/cmake-mingw.log 2>&1 \
+        && [ -f build/cmake-mingw/tether-server.exe ] \
+        && [ -f build/cmake-mingw/tether-chatd.exe ] \
+        && [ -f build/cmake-mingw/muse-tether-app.exe ]; then
+    pass "CMake MinGW cross build (server, chatd, app in one directory)"
+else
+    fail "CMake MinGW cross build (see build/cmake-mingw.log)"
+fi
+
 echo "---"
 if [ "$FAILURES" -eq 0 ]; then
     echo "BUILD CHECK: all passed"

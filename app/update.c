@@ -453,10 +453,11 @@ static int apply_main(void) {
     step("Rebuilding (build.bat)...");
     rc = run(out, 256 * 1024, 600000, "cd /d \"%s\" && build.bat", repo);
     if (rc != 0) {
-        /* build.bat needs cl.exe on PATH. If this window was not
-         * started from a Developer Command Prompt, try once more
+        /* If the plain build did not finish, try once more
          * through the VS 2022 Build Tools environment, via a small
-         * script so the quoting survives cmd.exe. */
+         * script so the quoting survives cmd.exe: build.bat drives
+         * CMake, and the vcvars environment gives that retry the
+         * Visual Studio generator and cl.exe on PATH. */
         const wchar_t *vcvars =
             L"C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\"
             L"BuildTools\\VC\\Auxiliary\\Build\\vcvarsall.bat";
