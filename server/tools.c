@@ -21,6 +21,7 @@
 #include "listener.h"
 #include "screen.h"
 #include "systools.h"
+#include "transfer.h"
 
 const char TETHER_TOOLS_JSON[] =
     "["
@@ -282,6 +283,15 @@ int tether_tool_call(TetherConfig *cfg, const char *origin,
     if (strcmp(name, "clipboard_write") == 0) {
         return tether_tool_clipboard_write(cfg, origin, args, text_out,
                                            summary, summary_len);
+    }
+    /* Phase 4 F-06: the transfer tools route to transfer.c,
+     * which carries their confine/gate/journal behavior in the
+     * same shapes filetools.c uses. */
+    {
+        int trc = tether_transfer_tool_call(cfg, origin, name, args,
+                                            text_out, summary,
+                                            summary_len);
+        if (trc != -1) return trc;
     }
     return -1;
 }
