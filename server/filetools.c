@@ -9,10 +9,13 @@
 #define _POSIX_C_SOURCE 200809L /* strdup, dirent under -std=c17 */
 #endif
 #include "filetools.h"
+#include "sha256.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -459,3 +462,1325 @@ int tether_tool_run_build(TetherConfig *cfg, const char *origin,
     free(buf);
     return code != 0;
 }
+
+/* ---------------- file senses (Operator's Toolkit wave) --------
+ *
+ * The eight tools below share the Phase 2 discipline: confine
+ * first, gate second, then act. Tree walks never follow a
+ * symlinked (reparse-point) directory, and search_files
+ * re-confines every file before reading it, so a link planted
+ * inside the roots cannot carry a read outside them. Every
+ * result is hard-capped; when a cap cuts a result the output
+ * says so and names the cap. There is no delete here: the only
+ * removals are this suite's own staging siblings (the write_file
+ * discipline) and move_file's cross-volume fallback removing
+ * the original after its copy verifies, which is the second
+ * half of the move itself. */
+
+#define SEARCH_FILES_CAP 2000       /* search: files scanned */
+#define SEARCH_VISIT_CAP 10000      /* search: entries visited */
+#define SEARCH_HITS_CAP 100         /* search: hits returned */
+#define SEARCH_EXCERPT_CAP 160      /* search: chars per excerpt */
+#define SEARCH_FILE_CAP (1024 * 1024) /* search: per-file scan cap */
+#define FIND_VISIT_CAP 20000        /* find: entries visited */
+#define FIND_HITS_CAP 500           /* find: matches returned */
+#define WALK_DEPTH_CAP 32           /* both walks: depth */
+#define TAIL_LINES_MAX 500          /* tail: lines per call */
+#define TAIL_LINE_CAP 2048          /* tail: chars shown per line */
+#define COPY_CHUNK (64 * 1024)      /* copy/hash streaming chunk */
+
+static int json_get_bool(const Json *args, const char *key, int fallback) {
+    const Json *v = json_get(args, key);
+    if (v && v->type == JSON_BOOL) return v->boolean;
+    return fallback;
+}
+
+/* Confine the path in args[key]. Same two refusals as
+ * confine_or_explain, worded for a named argument. */
+static int confine_named_or_explain(TetherConfig *cfg, const Json *args,
+                                    const char *key, const char *tool,
+                                    StrBuf *out,
+                                    char *canon, size_t canon_len) {
+    const char *path = json_get_string(args, key, NULL);
+    if (!path || !*path) {
+        sb_printf(out, "%s: missing required argument '%s'.", tool, key);
+        return 0;
+    }
+    if (cfg->file_root_count == 0) {
+        sb_printf(out,
+                  "%s: no file roots are configured on this machine, so the "
+                  "file tools refuse every call. The owner can add file_root "
+                  "lines to tether.conf in the Muse Tether data directory.",
+                  tool);
+        return 0;
+    }
+    if (!tether_confine_path(cfg, path, canon, canon_len)) {
+        sb_printf(out,
+                  "%s: '%s' (argument '%s') is outside the configured file "
+                  "roots. The file tools may only touch paths inside a "
+                  "file_root from tether.conf.", tool, path, key);
+        return 0;
+    }
+    return 1;
+}
+
+/* One stat for both platforms. lstat semantics: a symlink is
+ * reported as a link, never as its target. */
+typedef struct {
+    int exists;
+    int is_dir;
+    int is_reg;
+    int is_link;
+    long long size;
+    long long mtime; /* epoch seconds */
+} FsInfo;
+
+static void fs_info(const char *path, FsInfo *fi) {
+    memset(fi, 0, sizeof *fi);
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) return;
+    fi->exists = 1;
+    fi->is_link = (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    fi->is_dir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    fi->is_reg = !fi->is_dir && !fi->is_link;
+    fi->size = ((long long)fad.nFileSizeHigh << 32) |
+               (long long)fad.nFileSizeLow;
+    ULARGE_INTEGER t;
+    t.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+    t.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+    fi->mtime = (long long)((t.QuadPart - 116444736000000000ULL) /
+                            10000000ULL);
+#else
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    fi->exists = 1;
+    fi->is_link = S_ISLNK(st.st_mode);
+    fi->is_dir = S_ISDIR(st.st_mode);
+    fi->is_reg = S_ISREG(st.st_mode);
+    fi->size = (long long)st.st_size;
+    fi->mtime = (long long)st.st_mtime;
+#endif
+}
+
+static void format_utc(long long epoch, char *buf, size_t len) {
+    time_t t = (time_t)epoch;
+    struct tm tmv;
+    memset(&tmv, 0, sizeof tmv);
+#ifdef _WIN32
+    gmtime_s(&tmv, &t);
+#else
+    gmtime_r(&t, &tmv);
+#endif
+    if (len && strftime(buf, len, "%Y-%m-%d %H:%M:%S UTC", &tmv) == 0)
+        snprintf(buf, len, "(unknown)");
+}
+
+/* ---------------- glob + substring (pure, unit-tested) ---------------- */
+
+static int ch_eq(char a, char b, int ci) {
+    if (ci)
+        return tolower((unsigned char)a) == tolower((unsigned char)b);
+    return a == b;
+}
+
+int tether_glob_match(const char *pattern, const char *text,
+                      int full, int ci) {
+    if (!pattern || !text) return 0;
+    const char *star_p = NULL, *star_t = NULL;
+    const char *p = pattern, *t = text;
+    while (*t) {
+        if (*p == '*') {
+            star_p = ++p;
+            star_t = t;
+        } else if (*p == '?' || (*p && ch_eq(*p, *t, ci))) {
+            p++;
+            t++;
+        } else if (*p == '\0' && !full) {
+            return 1; /* prefix mode: the pattern matched */
+        } else if (star_p) {
+            /* Includes the full-mode *p == '\0' case: the star
+             * may still have text to give back so the pattern's
+             * tail can land exactly on the end. */
+            p = star_p;
+            t = ++star_t;
+        } else {
+            return 0;
+        }
+    }
+    while (*p == '*') p++;
+    return *p == '\0';
+}
+
+int tether_text_contains(const char *haystack, const char *needle,
+                         int ci) {
+    if (!haystack || !needle || !*needle) return 0;
+    if (!ci) return strstr(haystack, needle) != NULL;
+    size_t nl = strlen(needle);
+    for (const char *s = haystack; *s; s++) {
+        size_t i = 0;
+        while (i < nl && s[i] && ch_eq(s[i], needle[i], 1)) i++;
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+
+static int line_matches(const char *line, const char *query,
+                        int glob, int ci) {
+    if (!glob) return tether_text_contains(line, query, ci);
+    /* A glob search hits when the pattern matches starting at
+     * some offset in the line (prefix-anchored at that offset). */
+    for (const char *s = line;; s++) {
+        if (tether_glob_match(query, s, 0, ci)) return 1;
+        if (*s == '\0') return 0;
+    }
+}
+
+/* ---------------- bounded tree walk ----------------
+ * Visits entries under a confined directory. Symlinked
+ * directories are reported but never descended into, so the
+ * walk cannot loop or leave the roots through a link. */
+
+typedef struct {
+    int visited;
+    int visit_cap;
+    int capped; /* the visit cap stopped the walk */
+    int stop;   /* the callback asked to stop (a result cap) */
+} WalkState;
+
+typedef void (*WalkFn)(const char *path, const char *name,
+                       const FsInfo *info, void *ctx);
+
+static void walk_rec(WalkState *ws, const char *dir, int depth,
+                     WalkFn fn, void *ctx) {
+    if (depth > WALK_DEPTH_CAP || ws->capped || ws->stop) return;
+#ifdef _WIN32
+    const char sep = '\\';
+    char pattern[TETHER_PATH_MAX + 4];
+    snprintf(pattern, sizeof pattern, "%s\\*", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 ||
+            strcmp(fd.cFileName, "..") == 0)
+            continue;
+        if (ws->visited >= ws->visit_cap) { ws->capped = 1; break; }
+        ws->visited++;
+        char child[TETHER_PATH_MAX + 512];
+        if (snprintf(child, sizeof child, "%s%c%s", dir, sep,
+                     fd.cFileName) >= (int)sizeof child)
+            continue;
+        FsInfo fi;
+        fi.exists = 1;
+        fi.is_link =
+            (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        fi.is_dir =
+            (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        fi.is_reg = !fi.is_dir && !fi.is_link;
+        fi.size = ((long long)fd.nFileSizeHigh << 32) |
+                  (long long)fd.nFileSizeLow;
+        fi.mtime = 0;
+        fn(child, fd.cFileName, &fi, ctx);
+        if (fi.is_dir && !fi.is_link)
+            walk_rec(ws, child, depth + 1, fn, ctx);
+    } while (!ws->capped && !ws->stop && FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    const char sep = '/';
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        if (ws->visited >= ws->visit_cap) { ws->capped = 1; break; }
+        if (ws->stop) break;
+        ws->visited++;
+        char child[TETHER_PATH_MAX + 512];
+        if (snprintf(child, sizeof child, "%s%c%s", dir, sep,
+                     de->d_name) >= (int)sizeof child)
+            continue;
+        FsInfo fi;
+        fs_info(child, &fi);
+        if (!fi.exists) continue;
+        fn(child, de->d_name, &fi, ctx);
+        if (fi.is_dir && !fi.is_link)
+            walk_rec(ws, child, depth + 1, fn, ctx);
+    }
+    closedir(d);
+#endif
+    (void)sep;
+}
+
+/* ---------------- search_files ---------------- */
+
+typedef struct {
+    TetherConfig *cfg;
+    WalkState *ws;
+    StrBuf *out;
+    const char *query;
+    int glob, ci;
+    int files_scanned, hits, files_with_hits;
+    int skipped_binary, skipped_oversize, skipped_escape;
+    int skipped_unreadable;
+} SearchCtx;
+
+static void search_cb(const char *path, const char *name,
+                      const FsInfo *fi, void *vctx) {
+    SearchCtx *c = (SearchCtx *)vctx;
+    (void)name;
+    if (!fi->is_reg) return;
+    if (c->files_scanned >= SEARCH_FILES_CAP) {
+        c->ws->stop = 1;
+        return;
+    }
+    if (fi->size > SEARCH_FILE_CAP) {
+        c->skipped_oversize++;
+        return;
+    }
+    /* The walk starts inside the roots, but a file here can be a
+     * link whose target is outside them: re-confine before any
+     * read, so the target's bytes never cross. */
+    char canon[TETHER_PATH_MAX];
+    if (!tether_confine_path(c->cfg, path, canon, sizeof canon)) {
+        c->skipped_escape++;
+        return;
+    }
+    FILE *f = fopen(canon, "rb");
+    if (!f) {
+        c->skipped_unreadable++;
+        return;
+    }
+    char *buf = (char *)malloc(SEARCH_FILE_CAP + 1);
+    if (!buf) {
+        fclose(f);
+        c->skipped_unreadable++;
+        return;
+    }
+    size_t got = fread(buf, 1, SEARCH_FILE_CAP + 1, f);
+    fclose(f);
+    c->files_scanned++;
+    if (memchr(buf, '\0', got) != NULL) {
+        c->skipped_binary++;
+        free(buf);
+        return;
+    }
+    buf[got] = '\0';
+    int file_hit = 0;
+    long lineno = 0;
+    char *p = buf;
+    for (;;) {
+        if (p > buf && *(p - 1) == '\n' && *p == '\0') break;
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        lineno++;
+        size_t ll = strlen(p);
+        if (ll && p[ll - 1] == '\r') p[ll - 1] = '\0';
+        if (line_matches(p, c->query, c->glob, c->ci)) {
+            c->hits++;
+            if (!file_hit) {
+                file_hit = 1;
+                c->files_with_hits++;
+            }
+            if (strlen(p) > SEARCH_EXCERPT_CAP)
+                sb_printf(c->out, "%s:%ld: %.*s...\n", canon, lineno,
+                          SEARCH_EXCERPT_CAP, p);
+            else
+                sb_printf(c->out, "%s:%ld: %s\n", canon, lineno, p);
+            if (c->hits >= SEARCH_HITS_CAP) {
+                c->ws->stop = 1;
+                free(buf);
+                return;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    free(buf);
+}
+
+int tether_tool_search_files(TetherConfig *cfg, const char *origin,
+                             const Json *args, StrBuf *out,
+                             char *summary, size_t summary_len) {
+    const char *query = json_get_string(args, "query", NULL);
+    if (!query || !*query) {
+        sb_puts(out, "search_files: missing required argument 'query'.");
+        return 1;
+    }
+    char canon[TETHER_PATH_MAX];
+    if (!confine_named_or_explain(cfg, args, "path", "search_files",
+                                  out, canon, sizeof canon))
+        return 1;
+    if (summary) tether_oneline(summary, summary_len, canon, 160);
+    char subject[TETHER_PATH_MAX + 32];
+    snprintf(subject, sizeof subject, "search_files %s", canon);
+    if (!gate_or_explain(cfg, origin, subject, out)) return 1;
+    FsInfo root_fi;
+    fs_info(canon, &root_fi);
+    if (!root_fi.exists || !root_fi.is_dir) {
+        sb_printf(out, "search_files: '%s' is not a readable directory.",
+                  canon);
+        return 1;
+    }
+    SearchCtx c;
+    memset(&c, 0, sizeof c);
+    c.cfg = cfg;
+    c.out = out;
+    c.query = query;
+    c.glob = json_get_bool(args, "glob", 0);
+    c.ci = !json_get_bool(args, "case_sensitive", 0);
+    WalkState ws;
+    memset(&ws, 0, sizeof ws);
+    ws.visit_cap = SEARCH_VISIT_CAP;
+    c.ws = &ws;
+    sb_printf(out, "search_files: query '%s' under %s\n", query, canon);
+    walk_rec(&ws, canon, 0, search_cb, &c);
+    sb_printf(out,
+              "search_files: %d hit(s) in %d file(s); %d file(s) scanned\n",
+              c.hits, c.files_with_hits, c.files_scanned);
+    if (c.skipped_binary || c.skipped_oversize || c.skipped_escape ||
+        c.skipped_unreadable)
+        sb_printf(out,
+                  "[skipped: %d binary, %d over the 1 MiB scan cap, "
+                  "%d escaping the roots, %d unreadable]\n",
+                  c.skipped_binary, c.skipped_oversize, c.skipped_escape,
+                  c.skipped_unreadable);
+    if (c.hits >= SEARCH_HITS_CAP)
+        sb_printf(out, "[results capped at %d hits]\n", SEARCH_HITS_CAP);
+    if (c.files_scanned >= SEARCH_FILES_CAP)
+        sb_printf(out, "[scan capped at %d files]\n", SEARCH_FILES_CAP);
+    if (ws.capped)
+        sb_printf(out, "[scan capped at %d entries visited]\n",
+                  SEARCH_VISIT_CAP);
+    return 0;
+}
+
+/* ---------------- find_files ---------------- */
+
+typedef struct {
+    WalkState *ws;
+    StrBuf *out;
+    const char *pattern;
+    int ci;
+    int matches;
+} FindCtx;
+
+static void find_cb(const char *path, const char *name,
+                    const FsInfo *fi, void *vctx) {
+    FindCtx *c = (FindCtx *)vctx;
+    if (!tether_glob_match(c->pattern, name, 1, c->ci)) return;
+    if (c->matches >= FIND_HITS_CAP) {
+        c->ws->stop = 1;
+        return;
+    }
+    c->matches++;
+    if (fi->is_dir)
+        sb_printf(c->out, "dir\t%s\n", path);
+    else if (fi->is_reg)
+        sb_printf(c->out, "file\t%lld\t%s\n", fi->size, path);
+    else
+        sb_printf(c->out, "other\t%s\n", path);
+}
+
+int tether_tool_find_files(TetherConfig *cfg, const char *origin,
+                           const Json *args, StrBuf *out,
+                           char *summary, size_t summary_len) {
+    const char *pattern = json_get_string(args, "pattern", "*");
+    if (!pattern || !*pattern) pattern = "*";
+    char canon[TETHER_PATH_MAX];
+    if (!confine_named_or_explain(cfg, args, "path", "find_files",
+                                  out, canon, sizeof canon))
+        return 1;
+    if (summary) tether_oneline(summary, summary_len, canon, 160);
+    char subject[TETHER_PATH_MAX + 32];
+    snprintf(subject, sizeof subject, "find_files %s", canon);
+    if (!gate_or_explain(cfg, origin, subject, out)) return 1;
+    FsInfo root_fi;
+    fs_info(canon, &root_fi);
+    if (!root_fi.exists || !root_fi.is_dir) {
+        sb_printf(out, "find_files: '%s' is not a readable directory.",
+                  canon);
+        return 1;
+    }
+    FindCtx c;
+    memset(&c, 0, sizeof c);
+    c.out = out;
+    c.pattern = pattern;
+    c.ci = !json_get_bool(args, "case_sensitive", 0);
+    WalkState ws;
+    memset(&ws, 0, sizeof ws);
+    ws.visit_cap = FIND_VISIT_CAP;
+    c.ws = &ws;
+    sb_printf(out, "path: %s\npattern: %s\n", canon, pattern);
+    walk_rec(&ws, canon, 0, find_cb, &c);
+    sb_printf(out, "matches: %d\n", c.matches);
+    if (c.matches >= FIND_HITS_CAP)
+        sb_printf(out, "[results capped at %d matches]\n", FIND_HITS_CAP);
+    if (ws.capped)
+        sb_printf(out, "[scan capped at %d entries visited]\n",
+                  FIND_VISIT_CAP);
+    return 0;
+}
+
+/* ---------------- tail_file ---------------- */
+
+static int seek_to(FILE *f, long long off) {
+#ifdef _WIN32
+    return _fseeki64(f, off, SEEK_SET) == 0;
+#else
+    return fseeko(f, (off_t)off, SEEK_SET) == 0;
+#endif
+}
+
+static long long stream_size(FILE *f) {
+#ifdef _WIN32
+    if (_fseeki64(f, 0, SEEK_END) != 0) return -1;
+    return _ftelli64(f);
+#else
+    if (fseeko(f, 0, SEEK_END) != 0) return -1;
+    return (long long)ftello(f);
+#endif
+}
+
+/* Read one line (newline stripped) into a fresh malloc'd buffer;
+ * NULL at EOF with nothing read. Long lines are read whole here
+ * and capped at display time. */
+static char *read_line_dyn(FILE *f, size_t *len_out) {
+    size_t cap = 256, len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return NULL;
+    int ch, any = 0;
+    while ((ch = fgetc(f)) != EOF) {
+        any = 1;
+        if (ch == '\n') break;
+        if (len + 1 >= cap) {
+            cap *= 2;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) {
+                free(buf);
+                return NULL;
+            }
+            buf = nb;
+        }
+        buf[len++] = (char)ch;
+    }
+    if (!any) {
+        free(buf);
+        return NULL;
+    }
+    buf[len] = '\0';
+    if (len_out) *len_out = len;
+    return buf;
+}
+
+static void emit_line(StrBuf *out, const char *line, size_t len) {
+    if (len && line[len - 1] == '\r') len--;
+    if (len > TAIL_LINE_CAP) {
+        sb_putn(out, line, TAIL_LINE_CAP);
+        sb_puts(out, " [line truncated at 2048 chars]\n");
+    } else {
+        sb_putn(out, line, len);
+        sb_putc(out, '\n');
+    }
+}
+
+int tether_tool_tail_file(TetherConfig *cfg, const char *origin,
+                          const Json *args, StrBuf *out,
+                          char *summary, size_t summary_len) {
+    char canon[TETHER_PATH_MAX];
+    if (!confine_named_or_explain(cfg, args, "path", "tail_file",
+                                  out, canon, sizeof canon))
+        return 1;
+    if (summary) tether_oneline(summary, summary_len, canon, 160);
+    char subject[TETHER_PATH_MAX + 32];
+    snprintf(subject, sizeof subject, "tail_file %s", canon);
+    if (!gate_or_explain(cfg, origin, subject, out)) return 1;
+    FsInfo fi;
+    fs_info(canon, &fi);
+    if (!fi.exists || !fi.is_reg) {
+        sb_printf(out, "tail_file: '%s' is not a readable file.", canon);
+        return 1;
+    }
+    double lines_d = json_get_number(args, "lines", 50);
+    int want = (int)lines_d;
+    if (want < 1) want = 1;
+    if (want > TAIL_LINES_MAX) want = TAIL_LINES_MAX;
+    double from_d = json_get_number(args, "from_line", 0);
+    FILE *f = fopen(canon, "rb");
+    if (!f) {
+        sb_printf(out, "tail_file: '%s' could not be opened.", canon);
+        return 1;
+    }
+    if (from_d >= 1) {
+        long long from = (long long)from_d;
+        sb_printf(out, "tail_file: %s from line %lld (up to %d lines)\n",
+                  canon, from, want);
+        long long lineno = 0;
+        int shown = 0, eof = 0;
+        for (;;) {
+            size_t len = 0;
+            char *line = read_line_dyn(f, &len);
+            if (!line) {
+                eof = 1;
+                break;
+            }
+            lineno++;
+            if (lineno >= from) {
+                emit_line(out, line, len);
+                shown++;
+                free(line);
+                if (shown >= want) break;
+            } else {
+                free(line);
+            }
+        }
+        fclose(f);
+        if (eof) sb_puts(out, "[end of file]\n");
+        return 0;
+    }
+    /* Last-N: one streaming pass collecting the offsets of the
+     * last want+1 line starts in a ring; the file's bytes are
+     * never all in memory, however large it is. */
+    long long size = stream_size(f);
+    if (size < 0 || !seek_to(f, 0)) {
+        fclose(f);
+        sb_printf(out, "tail_file: '%s' could not be measured.", canon);
+        return 1;
+    }
+    long long slots = (long long)want + 1;
+    long long *ring = (long long *)malloc(sizeof(long long) * (size_t)slots);
+    if (!ring) {
+        fclose(f);
+        sb_puts(out, "tail_file: out of memory.");
+        return 1;
+    }
+    long long starts = 0; /* line-start records seen (line 1 + per \n) */
+    long long cur = 0;
+    int last = -1;
+    if (size > 0) {
+        ring[0] = 0;
+        starts = 1;
+    }
+    char chunk[8192];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof chunk, f)) > 0) {
+        for (size_t i = 0; i < n; i++) {
+            if (chunk[i] == '\n') {
+                ring[starts % slots] = cur + (long long)i + 1;
+                starts++;
+            }
+            last = (unsigned char)chunk[i];
+        }
+        cur += (long long)n;
+    }
+    long long lines_total;
+    if (size == 0)
+        lines_total = 0;
+    else if (last == '\n')
+        lines_total = starts - 1; /* the last record is a phantom */
+    else
+        lines_total = starts;
+    long long shown = lines_total < want ? lines_total : want;
+    sb_printf(out, "tail_file: last %lld of %lld line(s) in %s "
+                   "(%lld bytes)\n",
+              shown, lines_total, canon, size);
+    if (lines_total > 0) {
+        long long rec = lines_total - shown; /* record index of line 1 shown */
+        long long off = ring[rec % slots];
+        if (!seek_to(f, off)) {
+            free(ring);
+            fclose(f);
+            sb_printf(out, "tail_file: '%s' could not be re-read.", canon);
+            return 1;
+        }
+        for (long long i = 0; i < shown; i++) {
+            size_t len = 0;
+            char *line = read_line_dyn(f, &len);
+            if (!line) break;
+            emit_line(out, line, len);
+            free(line);
+        }
+    }
+    free(ring);
+    fclose(f);
+    return 0;
+}
+
+/* ---------------- file_hash ---------------- */
+
+int tether_tool_file_hash(TetherConfig *cfg, const char *origin,
+                          const Json *args, StrBuf *out,
+                          char *summary, size_t summary_len) {
+    char canon[TETHER_PATH_MAX];
+    if (!confine_named_or_explain(cfg, args, "path", "file_hash",
+                                  out, canon, sizeof canon))
+        return 1;
+    if (summary) tether_oneline(summary, summary_len, canon, 160);
+    char subject[TETHER_PATH_MAX + 32];
+    snprintf(subject, sizeof subject, "file_hash %s", canon);
+    if (!gate_or_explain(cfg, origin, subject, out)) return 1;
+    FsInfo fi;
+    fs_info(canon, &fi);
+    if (!fi.exists || !fi.is_reg) {
+        sb_printf(out, "file_hash: '%s' is not a readable file.", canon);
+        return 1;
+    }
+    FILE *f = fopen(canon, "rb");
+    if (!f) {
+        sb_printf(out, "file_hash: '%s' could not be opened.", canon);
+        return 1;
+    }
+    TetherSha256 ctx;
+    tether_sha256_init(&ctx);
+    unsigned char block[COPY_CHUNK];
+    size_t n;
+    long long total = 0;
+    while ((n = fread(block, 1, sizeof block, f)) > 0) {
+        tether_sha256_update(&ctx, block, n);
+        total += (long long)n;
+    }
+    int read_err = ferror(f) != 0;
+    fclose(f);
+    if (read_err) {
+        sb_printf(out, "file_hash: '%s' could not be read to the end.",
+                  canon);
+        return 1;
+    }
+    unsigned char digest[32];
+    tether_sha256_final(&ctx, digest);
+    char hex[65];
+    tether_hex_encode(digest, 32, hex);
+    sb_printf(out, "path: %s\nsize: %lld\nsha256: %s\n", canon, total, hex);
+    return 0;
+}
+
+/* ---------------- file_info ---------------- */
+
+/* Boundary-aware prefix test, mirroring core.c's path_within. */
+static const char *root_containing(TetherConfig *cfg, const char *canon) {
+#ifdef _WIN32
+    const char sep = '\\';
+#else
+    const char sep = '/';
+#endif
+    for (int i = 0; i < cfg->file_root_count; i++) {
+        const char *root = cfg->file_roots[i];
+        size_t rl = strlen(root);
+        if (rl == 0) continue;
+        if (strcmp(canon, root) == 0) return root;
+        if (root[rl - 1] == sep) {
+            if (strncmp(canon, root, rl) == 0) return root;
+        } else if (strncmp(canon, root, rl) == 0 && canon[rl] == sep) {
+            return root;
+        }
+    }
+    return NULL;
+}
+
+int tether_tool_file_info(TetherConfig *cfg, const char *origin,
+                          const Json *args, StrBuf *out,
+                          char *summary, size_t summary_len) {
+    char canon[TETHER_PATH_MAX];
+    if (!confine_named_or_explain(cfg, args, "path", "file_info",
+                                  out, canon, sizeof canon))
+        return 1;
+    if (summary) tether_oneline(summary, summary_len, canon, 160);
+    char subject[TETHER_PATH_MAX + 32];
+    snprintf(subject, sizeof subject, "file_info %s", canon);
+    if (!gate_or_explain(cfg, origin, subject, out)) return 1;
+    FsInfo fi;
+    fs_info(canon, &fi);
+    if (!fi.exists) {
+        sb_printf(out, "file_info: '%s' does not exist.", canon);
+        return 1;
+    }
+    char when[64];
+    format_utc(fi.mtime, when, sizeof when);
+    sb_printf(out, "path: %s\n", canon);
+    sb_printf(out, "type: %s\n",
+              fi.is_dir ? "directory" : fi.is_reg ? "file" : "other");
+    if (fi.is_reg) sb_printf(out, "size: %lld\n", fi.size);
+    sb_printf(out, "modified: %s\n", when);
+    const char *root = root_containing(cfg, canon);
+    if (root)
+        sb_printf(out, "inside_file_root: yes (root: %s)\n", root);
+    else
+        sb_puts(out, "inside_file_root: no\n");
+    return 0;
+}
+
+/* ---------------- copy_file / move_file ---------------- */
+
+/* Stream src into a staging sibling of dst, then rename over
+ * dst: the destination appears whole or not at all (the
+ * write_file discipline). A planted link at the staging path
+ * fails the copy, never redirects it. */
+static int do_copy(const char *tool, const char *src, const char *dst,
+                   int overwrite, StrBuf *out, long long *bytes_out) {
+    char tmp[TETHER_PATH_MAX + 64];
+    if (snprintf(tmp, sizeof tmp, "%s.tether-tmp", dst) >= (int)sizeof tmp) {
+        sb_printf(out, "%s: destination path too long.", tool);
+        return 1;
+    }
+    FILE *in = fopen(src, "rb");
+    if (!in) {
+        sb_printf(out, "%s: source '%s' could not be opened.", tool, src);
+        return 1;
+    }
+#ifdef _WIN32
+    DWORD tmp_attrs = GetFileAttributesA(tmp);
+    if (tmp_attrs != INVALID_FILE_ATTRIBUTES &&
+        (tmp_attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        fclose(in);
+        sb_printf(out,
+                  "%s: the staging file beside '%s' is a link (reparse "
+                  "point); refusing to follow it, since it could point "
+                  "outside the file roots. Remove the link and retry.",
+                  tool, dst);
+        return 1;
+    }
+    HANDLE h = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        fclose(in);
+        sb_printf(out,
+                  "%s: could not create a staging file beside '%s' (the "
+                  "parent directory must exist and be inside a root).",
+                  tool, dst);
+        return 1;
+    }
+    unsigned char *block = (unsigned char *)malloc(COPY_CHUNK);
+    if (!block) {
+        CloseHandle(h);
+        DeleteFileA(tmp);
+        fclose(in);
+        sb_printf(out, "%s: out of memory.", tool);
+        return 1;
+    }
+    long long total = 0;
+    int ok = 1;
+    size_t n;
+    while ((n = fread(block, 1, COPY_CHUNK, in)) > 0) {
+        size_t off = 0;
+        while (off < n) {
+            DWORD wrote = 0;
+            if (!WriteFile(h, block + off, (DWORD)(n - off), &wrote, NULL) ||
+                wrote == 0) {
+                ok = 0;
+                break;
+            }
+            off += wrote;
+        }
+        if (!ok) break;
+        total += (long long)n;
+    }
+    if (ferror(in)) ok = 0;
+    free(block);
+    fclose(in);
+    CloseHandle(h);
+    if (!ok || !MoveFileExA(tmp, dst,
+                            MOVEFILE_WRITE_THROUGH |
+                                (overwrite ? MOVEFILE_REPLACE_EXISTING : 0))) {
+        DeleteFileA(tmp);
+        sb_printf(out, "%s: failed copying '%s' to '%s'.", tool, src, dst);
+        return 1;
+    }
+#else
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
+                       O_NONBLOCK, 0600);
+    if (fd < 0) {
+        fclose(in);
+        if (errno == ELOOP) {
+            sb_printf(out,
+                      "%s: the staging file beside '%s' is a symbolic "
+                      "link; refusing to follow it, since it could point "
+                      "outside the file roots. Remove the link and retry.",
+                      tool, dst);
+        } else {
+            sb_printf(out,
+                      "%s: could not create a staging file beside '%s' "
+                      "(the parent directory must exist and be inside a "
+                      "root).", tool, dst);
+        }
+        return 1;
+    }
+    struct stat staging_st;
+    if (fstat(fd, &staging_st) != 0 || !S_ISREG(staging_st.st_mode)) {
+        close(fd);
+        unlink(tmp);
+        fclose(in);
+        sb_printf(out,
+                  "%s: the staging path beside '%s' is not a regular "
+                  "file; refusing to write through it.", tool, dst);
+        return 1;
+    }
+    unsigned char *block = (unsigned char *)malloc(COPY_CHUNK);
+    if (!block) {
+        close(fd);
+        unlink(tmp);
+        fclose(in);
+        sb_printf(out, "%s: out of memory.", tool);
+        return 1;
+    }
+    long long total = 0;
+    int ok = 1;
+    size_t n;
+    while ((n = fread(block, 1, COPY_CHUNK, in)) > 0) {
+        size_t off = 0;
+        while (off < n) {
+            ssize_t w = write(fd, block + off, n - off);
+            if (w <= 0) {
+                ok = 0;
+                break;
+            }
+            off += (size_t)w;
+        }
+        if (!ok) break;
+        total += (long long)n;
+    }
+    if (ferror(in)) ok = 0;
+    free(block);
+    fclose(in);
+    if (close(fd) != 0) ok = 0;
+    /* POSIX rename replaces unconditionally; the no-overwrite
+     * refusal already happened in confine_pair_or_explain, and
+     * the staging rename is the write_file discipline. */
+    (void)overwrite;
+    if (!ok || rename(tmp, dst) != 0) {
+        unlink(tmp);
+        sb_printf(out, "%s: failed copying '%s' to '%s'.", tool, src, dst);
+        return 1;
+    }
+#endif
+    if (bytes_out) *bytes_out = total;
+    return 0;
+}
+
+/* Confine and validate both endpoints of a copy/move. On success
+ * src and dst hold canonical paths and 1 is returned. */
+static int confine_pair_or_explain(TetherConfig *cfg, const Json *args,
+                                   const char *tool, StrBuf *out,
+                                   char *src, size_t src_len,
+                                   char *dst, size_t dst_len,
+                                   int *overwrite_out) {
+    if (!confine_named_or_explain(cfg, args, "path", tool, out,
+                                  src, src_len))
+        return 0;
+    if (!confine_named_or_explain(cfg, args, "destination", tool, out,
+                                  dst, dst_len))
+        return 0;
+    *overwrite_out = json_get_bool(args, "overwrite", 0);
+    if (strcmp(src, dst) == 0) {
+        sb_printf(out, "%s: source and destination are the same path "
+                       "('%s').", tool, src);
+        return 0;
+    }
+    FsInfo dfi;
+    fs_info(dst, &dfi);
+    if (dfi.exists && dfi.is_dir) {
+        sb_printf(out, "%s: destination '%s' is a directory.", tool, dst);
+        return 0;
+    }
+    if (dfi.exists && !*overwrite_out) {
+        sb_printf(out,
+                  "%s: destination '%s' already exists. Pass "
+                  "\"overwrite\": true to replace it.", tool, dst);
+        return 0;
+    }
+    return 1;
+}
+
+int tether_tool_copy_file(TetherConfig *cfg, const char *origin,
+                          const Json *args, StrBuf *out,
+                          char *summary, size_t summary_len) {
+    char src[TETHER_PATH_MAX], dst[TETHER_PATH_MAX];
+    int overwrite = 0;
+    if (!confine_pair_or_explain(cfg, args, "copy_file", out,
+                                 src, sizeof src, dst, sizeof dst,
+                                 &overwrite))
+        return 1;
+    if (summary)
+        snprintf(summary, summary_len, "copy_file %s -> %s", src, dst);
+    char subject[TETHER_PATH_MAX * 2 + 32];
+    snprintf(subject, sizeof subject, "copy_file %s -> %s", src, dst);
+    if (!gate_or_explain(cfg, origin, subject, out)) return 1;
+    FsInfo sfi;
+    fs_info(src, &sfi);
+    if (!sfi.exists) {
+        sb_printf(out, "copy_file: source '%s' does not exist.", src);
+        return 1;
+    }
+    if (!sfi.is_reg) {
+        sb_printf(out,
+                  "copy_file: source '%s' is not a regular file; "
+                  "directories are not copied.", src);
+        return 1;
+    }
+    long long bytes = 0;
+    if (do_copy("copy_file", src, dst, overwrite, out, &bytes) != 0)
+        return 1;
+    sb_printf(out, "copy_file: copied %lld bytes from %s to %s\n",
+              bytes, src, dst);
+    return 0;
+}
+
+int tether_tool_move_file(TetherConfig *cfg, const char *origin,
+                          const Json *args, StrBuf *out,
+                          char *summary, size_t summary_len) {
+    char src[TETHER_PATH_MAX], dst[TETHER_PATH_MAX];
+    int overwrite = 0;
+    if (!confine_pair_or_explain(cfg, args, "move_file", out,
+                                 src, sizeof src, dst, sizeof dst,
+                                 &overwrite))
+        return 1;
+    if (summary)
+        snprintf(summary, summary_len, "move_file %s -> %s", src, dst);
+    char subject[TETHER_PATH_MAX * 2 + 32];
+    snprintf(subject, sizeof subject, "move_file %s -> %s", src, dst);
+    if (!gate_or_explain(cfg, origin, subject, out)) return 1;
+    FsInfo sfi;
+    fs_info(src, &sfi);
+    if (!sfi.exists) {
+        sb_printf(out, "move_file: source '%s' does not exist.", src);
+        return 1;
+    }
+    if (!sfi.is_reg && !sfi.is_dir) {
+        sb_printf(out, "move_file: source '%s' is not a file or "
+                       "directory.", src);
+        return 1;
+    }
+    if (sfi.is_dir) {
+        /* A directory may never be moved into its own subtree. */
+#ifdef _WIN32
+        const char sep = '\\';
+#else
+        const char sep = '/';
+#endif
+        size_t sl = strlen(src);
+        if (strncmp(dst, src, sl) == 0 && dst[sl] == sep) {
+            sb_printf(out,
+                      "move_file: destination '%s' is inside the "
+                      "directory being moved ('%s').", dst, src);
+            return 1;
+        }
+    }
+    int renamed;
+    int cross_device = 0;
+#ifdef _WIN32
+    renamed = MoveFileExA(src, dst,
+                          MOVEFILE_WRITE_THROUGH |
+                              (overwrite ? MOVEFILE_REPLACE_EXISTING : 0)) != 0;
+    if (!renamed) {
+        DWORD err = GetLastError();
+        cross_device = (err == ERROR_NOT_SAME_DEVICE);
+    }
+#else
+    renamed = rename(src, dst) == 0;
+    if (!renamed) cross_device = (errno == EXDEV);
+#endif
+    if (renamed) {
+        sb_printf(out, "move_file: moved %s to %s\n", src, dst);
+        return 0;
+    }
+    if (!cross_device) {
+        sb_printf(out, "move_file: could not move '%s' to '%s'.", src, dst);
+        return 1;
+    }
+    /* Cross-volume fallback: copy whole, then remove the
+     * original. Both paths are confined, and the removal is the
+     * second half of the move, never a standalone delete. */
+    if (sfi.is_dir) {
+        sb_printf(out,
+                  "move_file: '%s' is a directory on another volume; "
+                  "directories are not moved across volumes.", src);
+        return 1;
+    }
+    long long bytes = 0;
+    if (do_copy("move_file", src, dst, overwrite, out, &bytes) != 0)
+        return 1;
+#ifdef _WIN32
+    int removed = DeleteFileA(src) != 0;
+#else
+    int removed = unlink(src) == 0;
+#endif
+    if (!removed) {
+        sb_printf(out,
+                  "move_file: copied %lld bytes to '%s', but the "
+                  "original at '%s' could not be removed; both copies "
+                  "now exist.", bytes, dst, src);
+        return 1;
+    }
+    sb_printf(out,
+              "move_file: moved %s to %s (%lld bytes; cross-volume, so "
+              "the copy was made first and the original removed)\n",
+              src, dst, bytes);
+    return 0;
+}
+
+/* ---------------- make_dir ---------------- */
+
+/* Confinement for a path whose tail may not exist yet (make_dir
+ * with parents): tether_confine_path canonicalizes through the
+ * parent, so it cannot speak for a chain of missing directories.
+ * This variant canonicalizes the longest EXISTING ancestor,
+ * confines that, and re-joins the remaining components
+ * lexically. A "." or ".." component in the non-existing tail
+ * is refused outright: the tail may only descend from the
+ * confined ancestor, never climb out of it. The existing part
+ * is fully canonicalized, so no link in it is followed either. */
+static int confine_for_create_or_explain(TetherConfig *cfg,
+                                         const char *path,
+                                         const char *tool, StrBuf *out,
+                                         char *canon, size_t canon_len) {
+    if (!path || !*path) {
+        sb_printf(out, "%s: missing required argument 'path'.", tool);
+        return 0;
+    }
+    if (cfg->file_root_count == 0) {
+        sb_printf(out,
+                  "%s: no file roots are configured on this machine, so the "
+                  "file tools refuse every call. The owner can add file_root "
+                  "lines to tether.conf in the Muse Tether data directory.",
+                  tool);
+        return 0;
+    }
+#ifdef _WIN32
+    const char sep = '\\';
+#else
+    const char sep = '/';
+#endif
+    char work[TETHER_PATH_MAX];
+    char tail[TETHER_PATH_MAX];
+    tail[0] = '\0';
+    if (snprintf(work, sizeof work, "%s", path) >= (int)sizeof work) {
+        sb_printf(out, "%s: '%s' is too long to confine.", tool, path);
+        return 0;
+    }
+    char acanon[TETHER_PATH_MAX];
+    for (;;) {
+        if (tether_canonicalize(work, acanon, sizeof acanon)) break;
+        const char *slash = strrchr(work, sep);
+#ifdef _WIN32
+        if (!slash) slash = strrchr(work, '/');
+#endif
+        if (!slash || slash == work) {
+            sb_printf(out,
+                      "%s: '%s' is outside the configured file roots. "
+                      "The file tools may only touch paths inside a "
+                      "file_root from tether.conf.", tool, path);
+            return 0;
+        }
+        const char *comp = slash + 1;
+        if (strcmp(comp, "..") == 0 || strcmp(comp, ".") == 0) {
+            sb_printf(out,
+                      "%s: '%s' climbs through '%s' in a part of the "
+                      "path that does not exist yet; refusing to "
+                      "resolve it.", tool, path, comp);
+            return 0;
+        }
+        char ntail[TETHER_PATH_MAX];
+        if (tail[0]) {
+            if (snprintf(ntail, sizeof ntail, "%s%c%s", comp, sep, tail) >=
+                (int)sizeof ntail)
+                return 0;
+        } else {
+            if (snprintf(ntail, sizeof ntail, "%s", comp) >=
+                (int)sizeof ntail)
+                return 0;
+        }
+        snprintf(tail, sizeof tail, "%s", ntail);
+        size_t cut = (size_t)(slash - work);
+        if (cut == 0) cut = 1; /* "/leaf": the ancestor is "/" */
+        work[cut] = '\0';
+    }
+    if (!root_containing(cfg, acanon)) {
+        sb_printf(out,
+                  "%s: '%s' is outside the configured file roots. The "
+                  "file tools may only touch paths inside a file_root "
+                  "from tether.conf.", tool, path);
+        return 0;
+    }
+    if (tail[0]) {
+        if (snprintf(canon, canon_len, "%s%c%s", acanon, sep, tail) >=
+            (int)canon_len)
+            return 0;
+    } else {
+        if (snprintf(canon, canon_len, "%s", acanon) >= (int)canon_len)
+            return 0;
+    }
+    return 1;
+}
+
+static int mkdir_one(const char *path) {
+#ifdef _WIN32
+    if (CreateDirectoryA(path, NULL)) return 0;
+    return GetLastError() == ERROR_ALREADY_EXISTS ? 1 : -1;
+#else
+    if (mkdir(path, 0777) == 0) return 0;
+    return errno == EEXIST ? 1 : -1;
+#endif
+}
+
+int tether_tool_make_dir(TetherConfig *cfg, const char *origin,
+                         const Json *args, StrBuf *out,
+                         char *summary, size_t summary_len) {
+    int parents = json_get_bool(args, "parents", 0);
+    char canon[TETHER_PATH_MAX];
+    if (parents) {
+        const char *path = json_get_string(args, "path", NULL);
+        if (!confine_for_create_or_explain(cfg, path, "make_dir", out,
+                                           canon, sizeof canon))
+            return 1;
+    } else {
+        if (!confine_named_or_explain(cfg, args, "path", "make_dir",
+                                      out, canon, sizeof canon))
+            return 1;
+    }
+    if (summary) tether_oneline(summary, summary_len, canon, 160);
+    char subject[TETHER_PATH_MAX + 32];
+    snprintf(subject, sizeof subject, "make_dir %s", canon);
+    if (!gate_or_explain(cfg, origin, subject, out)) return 1;
+    FsInfo fi;
+    fs_info(canon, &fi);
+    if (fi.exists && fi.is_dir) {
+        sb_printf(out, "make_dir: '%s' already exists as a directory.\n",
+                  canon);
+        return 0;
+    }
+    if (fi.exists) {
+        sb_printf(out, "make_dir: '%s' exists and is not a directory.",
+                  canon);
+        return 1;
+    }
+    if (parents) {
+        /* Create each prefix of the (already confined, already
+         * canonical) path in turn. */
+        char buf[TETHER_PATH_MAX];
+        snprintf(buf, sizeof buf, "%s", canon);
+#ifdef _WIN32
+        const char sep = '\\';
+        size_t start = (buf[0] && buf[1] == ':') ? 3 : 0;
+#else
+        const char sep = '/';
+        size_t start = 1; /* past the leading '/' */
+#endif
+        for (size_t i = start; buf[i]; i++) {
+            if (buf[i] == sep) {
+                buf[i] = '\0';
+                int rc = mkdir_one(buf);
+                if (rc < 0) {
+                    sb_printf(out,
+                              "make_dir: could not create '%s' on the "
+                              "way to '%s'.", buf, canon);
+                    buf[i] = sep;
+                    return 1;
+                }
+                buf[i] = sep;
+            }
+        }
+    }
+    int rc = mkdir_one(canon);
+    if (rc < 0) {
+        sb_printf(out,
+                  "make_dir: could not create '%s'%s.", canon,
+                  parents ? "" :
+                            " (the parent directory must exist; pass "
+                            "\"parents\": true to create the chain)");
+        return 1;
+    }
+    sb_printf(out, "make_dir: created directory %s\n", canon);
+    return 0;
+}
+
+/* ---------------- fragment: registration + dispatch ---------------- */
+
+int tether_file_register(void) { return 8; }
+
+int tether_file_tool_call(TetherConfig *cfg, const char *origin,
+                          const char *name, const Json *args,
+                          StrBuf *out,
+                          char *summary, size_t summary_len) {
+    if (!name) return -1;
+    if (strcmp(name, "search_files") == 0)
+        return tether_tool_search_files(cfg, origin, args, out,
+                                        summary, summary_len);
+    if (strcmp(name, "find_files") == 0)
+        return tether_tool_find_files(cfg, origin, args, out,
+                                      summary, summary_len);
+    if (strcmp(name, "tail_file") == 0)
+        return tether_tool_tail_file(cfg, origin, args, out,
+                                     summary, summary_len);
+    if (strcmp(name, "file_hash") == 0)
+        return tether_tool_file_hash(cfg, origin, args, out,
+                                     summary, summary_len);
+    if (strcmp(name, "file_info") == 0)
+        return tether_tool_file_info(cfg, origin, args, out,
+                                     summary, summary_len);
+    if (strcmp(name, "copy_file") == 0)
+        return tether_tool_copy_file(cfg, origin, args, out,
+                                     summary, summary_len);
+    if (strcmp(name, "move_file") == 0)
+        return tether_tool_move_file(cfg, origin, args, out,
+                                     summary, summary_len);
+    if (strcmp(name, "make_dir") == 0)
+        return tether_tool_make_dir(cfg, origin, args, out,
+                                    summary, summary_len);
+    return -1;
+}
+
+const char TETHER_FILE_TOOLS_JSON[] =
+    "["
+    "{\"name\":\"search_files\","
+    "\"description\":\"Search the text files under a directory inside a configured file root for a substring (default, case-insensitive) or, with glob true, a glob pattern (* and ?). Returns path:line: excerpt hits. Binary files, files over 1 MiB, and files escaping the roots are skipped and counted. Results are capped at 100 hits over at most 2000 files scanned; a cap that cuts the result is stated in the output. Governed by the permission model (gate subject 'search_files <path>') and confined to the file_root entries in tether.conf.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+    "\"path\":{\"type\":\"string\",\"description\":\"Directory to search under, inside a configured file root.\"},"
+    "\"query\":{\"type\":\"string\",\"description\":\"Substring to find, or a glob pattern when glob is true.\"},"
+    "\"glob\":{\"type\":\"boolean\",\"description\":\"Treat query as a glob pattern (default false).\"},"
+    "\"case_sensitive\":{\"type\":\"boolean\",\"description\":\"Match case exactly (default false).\"}"
+    "},\"required\":[\"path\",\"query\"]}},"
+    "{\"name\":\"find_files\","
+    "\"description\":\"Find files and directories by name glob (* and ?) under a directory inside a configured file root. Returns matching paths with sizes, capped at 500 matches over at most 20000 entries visited; a cap that cuts the result is stated in the output. Governed by the permission model (gate subject 'find_files <path>') and confined to the file roots.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+    "\"path\":{\"type\":\"string\",\"description\":\"Directory to search under, inside a configured file root.\"},"
+    "\"pattern\":{\"type\":\"string\",\"description\":\"Name glob (default '*').\"},"
+    "\"case_sensitive\":{\"type\":\"boolean\",\"description\":\"Match case exactly (default false).\"}"
+    "},\"required\":[\"path\"]}},"
+    "{\"name\":\"tail_file\","
+    "\"description\":\"Read the end of a text file inside a configured file root: the last N lines (default 50, max 500), located by a streaming offset pass so a huge file is never loaded whole; or, with from_line, up to N lines starting at that 1-based line. Lines are shown to at most 2048 chars each, marked when truncated. Governed by the permission model (gate subject 'tail_file <path>') and confined to the file roots.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+    "\"path\":{\"type\":\"string\",\"description\":\"File to read, inside a configured file root.\"},"
+    "\"lines\":{\"type\":\"number\",\"description\":\"Number of lines (default 50, range 1..500).\"},"
+    "\"from_line\":{\"type\":\"number\",\"description\":\"Start at this 1-based line instead of the end of the file.\"}"
+    "},\"required\":[\"path\"]}},"
+    "{\"name\":\"file_hash\","
+    "\"description\":\"SHA-256 of a file inside a configured file root, streamed in 64 KiB chunks so files of any size hash without being loaded whole. Returns the path, byte size, and lowercase hex digest. Governed by the permission model (gate subject 'file_hash <path>') and confined to the file roots.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+    "\"path\":{\"type\":\"string\",\"description\":\"File to hash, inside a configured file root.\"}"
+    "},\"required\":[\"path\"]}},"
+    "{\"name\":\"file_info\","
+    "\"description\":\"Facts about one path inside a configured file root: its canonical path, type (file, directory, or other), size in bytes for a file, modified time in UTC, and the file root it lies inside. Governed by the permission model (gate subject 'file_info <path>') and confined to the file roots.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+    "\"path\":{\"type\":\"string\",\"description\":\"Path to describe, inside a configured file root.\"}"
+    "},\"required\":[\"path\"]}},"
+    "{\"name\":\"copy_file\","
+    "\"description\":\"Copy one regular file between two paths, both inside the configured file roots. The copy lands whole via a staging sibling and a rename, never torn. An existing destination is refused unless overwrite is true. Governed by the permission model (gate subject 'copy_file <source> -> <destination>') and confined to the file roots. There is no delete operation.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+    "\"path\":{\"type\":\"string\",\"description\":\"Source file, inside a configured file root.\"},"
+    "\"destination\":{\"type\":\"string\",\"description\":\"Destination path, inside a configured file root.\"},"
+    "\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace an existing destination (default false).\"}"
+    "},\"required\":[\"path\",\"destination\"]}},"
+    "{\"name\":\"move_file\","
+    "\"description\":\"Move a file or directory between two paths, both inside the configured file roots. An existing destination is refused unless overwrite is true. A cross-volume move falls back to copying whole and then removing the original, and says so; directories are not moved across volumes. Governed by the permission model (gate subject 'move_file <source> -> <destination>') and confined to the file roots. There is no delete operation; the fallback removal is the second half of the move itself.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+    "\"path\":{\"type\":\"string\",\"description\":\"Source path, inside a configured file root.\"},"
+    "\"destination\":{\"type\":\"string\",\"description\":\"Destination path, inside a configured file root.\"},"
+    "\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace an existing destination (default false).\"}"
+    "},\"required\":[\"path\",\"destination\"]}},"
+    "{\"name\":\"make_dir\","
+    "\"description\":\"Create a directory inside a configured file root. With parents true, the whole missing chain is created; without it, the parent must already exist. An existing directory is reported, not an error. Governed by the permission model (gate subject 'make_dir <path>') and confined to the file roots.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+    "\"path\":{\"type\":\"string\",\"description\":\"Directory to create, inside a configured file root.\"},"
+    "\"parents\":{\"type\":\"boolean\",\"description\":\"Create missing parent directories too (default false).\"}"
+    "},\"required\":[\"path\"]}}"
+    "]";

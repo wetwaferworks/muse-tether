@@ -101,6 +101,16 @@ else
     fail "transfer tools unit test (see build/test-transfer-latest.log)"
 fi
 
+echo "== file senses (Operator's Toolkit, Scout), native unit test =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/test_filetools \
+        tests/test_filetools.c server/filetools.c server/sha256.c \
+        server/core.c server/json.c \
+        && ./build/test_filetools > build/test-filetools-latest.log 2>&1; then
+    pass "file senses unit test ($(grep -c '^PASS' build/test-filetools-latest.log) checks)"
+else
+    fail "file senses unit test (see build/test-filetools-latest.log)"
+fi
+
 echo "== transfer client + wire smoke (Phase 4 F-06.2) =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/transfer_harness \
         tests/transfer_harness.c server/listener.c server/dispatch.c \
