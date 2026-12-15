@@ -16,14 +16,19 @@
  * explicit (the gated resume only).
  *
  * Honest scope, stated in the header so no caller over-reads it:
- * browser_open's Windows launch is implemented (direct argv
- * process creation, no shell) but cannot be exercised on the
- * bench (no Windows desktop), and answers honestly unavailable
- * elsewhere. browser_inspect / browser_act's DevTools (CDP)
- * actuation layer is NOT landed: after gate and takeover checks
- * they answer plainly that it is not available, on every
- * platform. Nothing here fabricates a page, a title, or a
- * result.
+ * actuation is the Chrome DevTools Protocol over a hand-rolled
+ * WebSocket client in browser.c (RFC 6455 + FIPS 180-1 SHA-1,
+ * written from the public specs). The endpoint is a
+ * Chromium-family browser on the same machine: one the Tether
+ * launched (browser_open's Windows launch is a direct argv
+ * process creation, no shell, and now carries
+ * --remote-debugging-port plus the profile's --user-data-dir)
+ * or one the owner started with --remote-debugging-port.
+ * browser_inspect reads the live page (title, final URL, text
+ * excerpt, interactive elements); browser_act navigates, clicks
+ * a selector, and types into a focused element. When no
+ * endpoint answers, every tool says so plainly and takes no
+ * action. Nothing here fabricates a page, a title, or a result.
  *
  * Wiring: this file deliberately does NOT edit server/tools.c.
  * tether_browser_register() and TETHER_BROWSER_TOOLS_JSON are
@@ -74,6 +79,20 @@ int tether_browser_profiles_share_dir(const TetherConfig *cfg);
  * characters (it reaches a process command line, never a shell,
  * and these characters have no place in one). */
 int tether_browser_url_valid(const char *url);
+
+/* ---------- CDP helpers (natively unit-tested) ---------- */
+
+/* Sec-WebSocket-Accept for a client key: base64 of SHA-1(key +
+ * the RFC 6455 GUID), written into out (needs >= 29 bytes).
+ * Returns 1 on success. The RFC's worked example is the unit
+ * test's vector. */
+int tether_browser_ws_accept(const char *key_b64,
+                             char *out, size_t out_len);
+
+/* Resolve the DevTools endpoint the CDP layer dials: default
+ * 127.0.0.1:9222, overridden by MUSE_TETHER_CDP_PORT and then
+ * MUSE_TETHER_CDP_ADDR ("host:port" or a bare host). */
+void tether_browser_cdp_addr(char *host, size_t host_len, int *port);
 
 /* Takeover state (U-11): 1 while a user takeover pauses agent
  * browser control. Set/cleared only through the gated
