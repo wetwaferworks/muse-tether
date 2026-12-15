@@ -281,7 +281,7 @@ echo "== console tools, harness + live smoke =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/console_harness \
         tests/console_harness.c server/dispatch.c server/console.c \
         server/transfer.c server/sha256.c server/input.c \
-        server/browser.c server/core.c server/json.c; then
+        server/browser.c server/filetools.c server/telemetry.c server/core.c server/json.c; then
     pass "console harness builds natively, warning-clean"
 else
     fail "console harness build"
