@@ -641,8 +641,15 @@ static char *ws_recv_message(int timeout_ms) {
                 memset(g_fr.mask, 0, 4);
             }
             if (len > WS_MSG_MAX && g_fr.opcode != 0x9 &&
-                g_fr.opcode != 0xA && g_fr.opcode != 0x8)
-                return NULL; /* an absurd frame: the stream is lost */
+                g_fr.opcode != 0xA && g_fr.opcode != 0x8) {
+                /* An absurd frame: the stream is lost, so say
+                 * so. Without the dead flag, every later call
+                 * re-parsed this same header and failed again
+                 * instantly, the caller spun until its deadline,
+                 * and the session was never closed. */
+                g_ws_dead = 1;
+                return NULL;
+            }
             g_fr.pay_left = len;
             g_fr.pay_pos = 0;
             g_fr.ctl_len = 0;
