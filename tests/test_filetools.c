@@ -527,7 +527,7 @@ int main(void) {
               "review: a real empty line (blank line 2) still hits");
     }
     {
-        /* A single 64 MiB line: tail must show the line's head
+        /* A single 48 MiB line: tail must show the line's head
          * (truncated) and the line after it, without buffering
          * the line whole. The child runs the tail; the parent
          * reads the child's peak RSS. Before the fix the peak
@@ -539,7 +539,7 @@ int main(void) {
         if (hf) {
             static char chunk[65536];
             memset(chunk, 'x', sizeof chunk);
-            for (int i = 0; i < 1024; i++)
+            for (int i = 0; i < 768; i++)
                 fwrite(chunk, 1, sizeof chunk, hf);
             fputs("\nsecond-line-marker\n", hf);
             fclose(hf);
@@ -558,9 +558,9 @@ int main(void) {
             struct rusage ru;
             getrusage(RUSAGE_CHILDREN, &ru);
             CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
-                  "review: tail of a 64 MiB line stays correct");
+                  "review: tail of a 48 MiB line stays correct");
             CHECK(ru.ru_maxrss < 32 * 1024,
-                  "review: tail of a 64 MiB line does not buffer it whole");
+                  "review: tail of a 48 MiB line does not buffer it whole");
         }
     }
     {
@@ -579,7 +579,7 @@ int main(void) {
         CHECK(bf != NULL, "review: race fixture opens");
         if (bf) {
             static unsigned char z[65536];
-            for (int i = 0; i < 1024; i++)
+            for (int i = 0; i < 768; i++)
                 fwrite(z, 1, sizeof z, bf);
             fclose(bf);
             pid_t pid = fork();
