@@ -258,6 +258,17 @@ else
     fail "browser tools native test (see build/test-browser-latest.log)"
 fi
 
+echo "== browser CDP live smoke (F-11/F-13 against a real Chromium) =="
+if ./tests/smoke-cdp.sh ./build/tether-server > build/smoke-cdp-latest.log 2>&1; then
+    if grep -q '^SKIP' build/smoke-cdp-latest.log; then
+        pass "browser CDP live smoke skipped (no Chromium on this bench)"
+    else
+        pass "browser CDP live smoke test ($(grep -c '^PASS' build/smoke-cdp-latest.log) checks)"
+    fi
+else
+    fail "browser CDP live smoke test (see build/smoke-cdp-latest.log)"
+fi
+
 echo "== voice matcher, native unit test =="
 if gcc -std=c17 -Wall -Wextra -O2 -I app -o build/test_voice \
         tests/test_voice.c app/voice_match.c \

@@ -1307,6 +1307,16 @@ U-11), docs/integration-phase4-operator-path.md (step 5).
   the bench to verify against; the tools run full gate and
   takeover discipline and report not-landed). U-07 landed
   (seventh rail view, Ctrl+7). U-11's takeover half landed.
+  **Addendum (2026-12-14, crew/browser-cdp): the CDP layer
+  has since LANDED and been bench-verified against a real
+  Chromium (158) on the bench: a hand-rolled WebSocket/CDP
+  client in server/browser.c drives the endpoint (attach,
+  navigate, inspect, click, type), downloads are directed
+  into the F-13 root and tracked to completion in
+  browser_status, and browser_open's Windows launch now
+  requests --remote-debugging-port so the launched instance
+  is the driven one. See docs/integration-phase4-browser.md
+  section 7.**
 - App surfaces: F-38/U-16, F-43, U-13, U-15 landed; U-10
   extended to every new gate class (F-09, F-10, F-01).
 - Not landed in this campaign, by the map's own order and

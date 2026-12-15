@@ -55,6 +55,10 @@ int mt_browser_state_parse(const char *status_text, MtBrowserState *st) {
                 char v[32];
                 copy_line_value(v, sizeof v, val);
                 st->takeover = strcmp(v, "active") == 0;
+            } else if (strcmp(line, "cdp_connected") == 0) {
+                char v[32];
+                copy_line_value(v, sizeof v, val);
+                st->cdp_connected = strcmp(v, "yes") == 0;
             } else if (strcmp(line, "downloads_root") == 0) {
                 copy_line_value(st->downloads_root,
                                 sizeof st->downloads_root, val);
@@ -95,6 +99,10 @@ int mt_browser_format_lines(const MtBrowserState *st,
         snprintf(lines[n++], MT_BROWSER_LINE_MAX, "Control: %s",
                  st->takeover ? "user (takeover: agent paused)"
                               : "agent");
+    if (n < max)
+        snprintf(lines[n++], MT_BROWSER_LINE_MAX, "DevTools: %s",
+                 st->cdp_connected ? "connected (CDP)"
+                                   : "not connected");
     if (n < max)
         snprintf(lines[n++], MT_BROWSER_LINE_MAX, "Downloads: %s%s",
                  st->downloads_root[0] ? dl_disp
