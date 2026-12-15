@@ -1360,11 +1360,35 @@ static int do_copy(const char *tool, const char *src, const char *dst,
     free(block);
     fclose(in);
     if (close(fd) != 0) ok = 0;
-    /* POSIX rename replaces unconditionally; the no-overwrite
-     * refusal already happened in confine_pair_or_explain, and
-     * the staging rename is the write_file discipline. */
-    (void)overwrite;
-    if (!ok || rename(tmp, dst) != 0) {
+    if (!ok) {
+        unlink(tmp);
+        sb_printf(out, "%s: failed copying '%s' to '%s'.", tool, src, dst);
+        return 1;
+    }
+    if (!overwrite) {
+        /* The no-overwrite refusal was checked before the copy
+         * began, and POSIX rename() replaces unconditionally: a
+         * destination created during the copy (the window is the
+         * whole copy) would be silently destroyed. link() fails
+         * with EEXIST instead, atomically, so the refusal holds
+         * at the moment of arrival too; the staging name is then
+         * unlinked. (Windows needs no such guard: MoveFileExA
+         * without REPLACE_EXISTING already fails.) */
+        if (link(tmp, dst) != 0) {
+            int e = errno;
+            unlink(tmp);
+            if (e == EEXIST)
+                sb_printf(out,
+                          "%s: destination '%s' already exists. Pass "
+                          "\"overwrite\": true to replace it.",
+                          tool, dst);
+            else
+                sb_printf(out, "%s: failed copying '%s' to '%s'.",
+                          tool, src, dst);
+            return 1;
+        }
+        unlink(tmp);
+    } else if (rename(tmp, dst) != 0) {
         unlink(tmp);
         sb_printf(out, "%s: failed copying '%s' to '%s'.", tool, src, dst);
         return 1;
