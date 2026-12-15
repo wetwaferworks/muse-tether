@@ -170,6 +170,20 @@ int main(void) {
         n = tether_telemetry_parse_nvidia_smi(
             "Too, Many, Fields, Here, 5\n", g, 4);
         check(n == 0, "gpu parse: five fields is not the query shape");
+
+        /* Server review regression: a numeric field too large
+         * to represent used to wrap into a plausible-looking
+         * wrong figure (10^25-1 parsed as 1590897978359414783)
+         * and be printed as fact. It now fails the field, so
+         * the line is skipped whole like any other bad line. */
+        n = tether_telemetry_parse_nvidia_smi(
+            "NVIDIA Fake, 9999999999999999999999999, 100, 42\n", g, 4);
+        check(n == 0,
+              "gpu parse: an overflowing field skips the line, never wraps");
+        n = tether_telemetry_parse_nvidia_smi(
+            "NVIDIA Big, 9000000000000000000, 100, 42\n", g, 4);
+        check(n == 1 && g[0].vram_total_mb == 9000000000000000000LL,
+              "gpu parse: a large but representable field still parses");
     }
 
     /* ---- /proc stat parser fixtures ---- */
