@@ -25,6 +25,7 @@
 #include "input.h"
 #include "browser.h"
 #include "telemetry.h"
+#include "console.h"
 
 const char TETHER_TOOLS_JSON[] =
     "["
@@ -441,6 +442,28 @@ int tether_tool_call(TetherConfig *cfg, const char *origin,
             rsum_mirror(result_summary, result_summary_len,
                         text_out);
             return tlc;
+        }
+    }
+    /* Operator's Toolkit: the console tools route to
+     * console.c, which carries their gate subjects,
+     * confinement, ownership, and kill-switch behavior.
+     * shell_read and job_output results are command output
+     * (arbitrary content), so the journal records fact +
+     * size, as it does for shell_exec; the other seven
+     * results are designed fact lines and mirror. */
+    {
+        int crc = tether_console_tool_call(cfg, origin, name, args,
+                                           text_out, summary,
+                                           summary_len);
+        if (crc != -1) {
+            if (strcmp(name, "shell_read") == 0 ||
+                strcmp(name, "job_output") == 0)
+                rsum_fact_size(result_summary, result_summary_len,
+                               name, text_out);
+            else
+                rsum_mirror(result_summary, result_summary_len,
+                            text_out);
+            return crc;
         }
     }
     return -1;

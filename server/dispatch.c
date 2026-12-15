@@ -15,6 +15,7 @@
 #include "browser.h"
 #include "filetools.h"
 #include "telemetry.h"
+#include "console.h"
 
 #define TETHER_SERVER_NAME "muse-tether"
 #define TETHER_SERVER_VERSION "0.2.0"
@@ -154,6 +155,7 @@ int tether_dispatch_line(TetherConfig *cfg, const char *origin,
                          const char *line, TetherEmitFn emit,
                          void *emit_ctx) {
     if (tether_kill_switch_engaged(cfg)) {
+        tether_console_stop_all();
         tether_journal(cfg, "server", "kill switch",
                        "tether.stop present; closing connection");
         return 1;
@@ -220,12 +222,18 @@ int tether_dispatch_line(TetherConfig *cfg, const char *origin,
             if (n && result.buf[n - 1] == ']') result.len--;
             sb_putc(&result, ',');
             sb_puts(&result, TETHER_FILE_TOOLS_JSON + 1);
-            /* Operator's Toolkit (telemetry area): the
-             * telemetry fragment ends the served array. */
+            /* Operator's Toolkit (telemetry area): splice
+             * the telemetry fragment the same way. */
             n = result.len;
             if (n && result.buf[n - 1] == ']') result.len--;
             sb_putc(&result, ',');
             sb_puts(&result, TETHER_TELEMETRY_TOOLS_JSON + 1);
+            /* Operator's Toolkit: the console fragment ends
+             * the served array. */
+            n = result.len;
+            if (n && result.buf[n - 1] == ']') result.len--;
+            sb_putc(&result, ',');
+            sb_puts(&result, TETHER_CONSOLE_TOOLS_JSON + 1);
         }
         sb_putc(&result, '}');
         reply_result(emit, emit_ctx, id, result.buf);
