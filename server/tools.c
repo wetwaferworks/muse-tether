@@ -403,5 +403,28 @@ int tether_tool_call(TetherConfig *cfg, const char *origin,
             return brc;
         }
     }
+    /* Operator's Toolkit (Scout): the file senses route to
+     * filetools.c's fragment, which carries their confine/gate
+     * behavior in the same shapes as the tools above. Journal
+     * discipline differs per tool: search_files excerpts and
+     * tail_file lines are file content, so those two results are
+     * journaled as fact + size only, never mirrored; the other
+     * six return audited fact lines (paths, sizes, hashes,
+     * counts) and mirror like list_dir. */
+    {
+        int frc = tether_file_tool_call(cfg, origin, name, args,
+                                        text_out, summary,
+                                        summary_len);
+        if (frc != -1) {
+            if (strcmp(name, "search_files") == 0 ||
+                strcmp(name, "tail_file") == 0)
+                rsum_fact_size(result_summary, result_summary_len,
+                               name, text_out);
+            else
+                rsum_mirror(result_summary, result_summary_len,
+                            text_out);
+            return frc;
+        }
+    }
     return -1;
 }

@@ -13,6 +13,7 @@
 #include "transfer.h"
 #include "input.h"
 #include "browser.h"
+#include "filetools.h"
 
 #define TETHER_SERVER_NAME "muse-tether"
 #define TETHER_SERVER_VERSION "0.2.0"
@@ -206,12 +207,18 @@ int tether_dispatch_line(TetherConfig *cfg, const char *origin,
             if (n && result.buf[n - 1] == ']') result.len--;
             sb_putc(&result, ',');
             sb_puts(&result, TETHER_INPUT_TOOLS_JSON + 1);
-            /* Phase 4 F-11: the browser fragment ends the
-             * served array. */
+            /* Phase 4 F-11: splice the browser fragment the
+             * same way. */
             n = result.len;
             if (n && result.buf[n - 1] == ']') result.len--;
             sb_putc(&result, ',');
             sb_puts(&result, TETHER_BROWSER_TOOLS_JSON + 1);
+            /* Operator's Toolkit (Scout): the file-senses
+             * fragment ends the served array. */
+            n = result.len;
+            if (n && result.buf[n - 1] == ']') result.len--;
+            sb_putc(&result, ',');
+            sb_puts(&result, TETHER_FILE_TOOLS_JSON + 1);
         }
         sb_putc(&result, '}');
         reply_result(emit, emit_ctx, id, result.buf);
