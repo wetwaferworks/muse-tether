@@ -606,6 +606,164 @@ int main(void) {
          * (tv.remote_status was non-empty). */
     }
 
+    /* --- Dictation toggle labels (wiring pass, item 3) --- */
+    {
+        /* The control is a click toggle, so neither user-visible
+         * name may say push-to-talk: the shortcut table's
+         * Ctrl+Alt+Space row and the keyboard section's row
+         * name (keys.c) both read "Dictation toggle". */
+        const MtShortcut *ptt = NULL;
+        for (int i = 0; i < mt_shortcuts_count(); i++)
+            if (mt_shortcuts()[i].action == MT_ACTION_PUSH_TO_TALK)
+                ptt = &mt_shortcuts()[i];
+        CHECK(ptt != NULL);
+        CHECK(ptt && strcmp(ptt->action_text,
+                            "Dictation toggle (voice dictation)")
+                     == 0);
+        CHECK(strcmp(mt_keyact_name(MT_KEYACT_TALK),
+                     "Dictation toggle") == 0);
+    }
+
+    /* --- Eagle Ear model probe: the loader's rules (wiring
+     * pass, items 1 and 2) --- */
+    {
+        /* Fixture: <dir>/appdir/models/parakeet-tdt-0.6b-v2, the
+         * engine's default model location beside the app. */
+        char appdir[1200], models[1200], mdir[1200];
+        char wts[1200], tok[1200], fake[1200];
+        snprintf(appdir, sizeof appdir, "%s/appdir", dir);
+        mkdir(appdir, 0700);
+        snprintf(models, sizeof models, "%s/models", appdir);
+        mkdir(models, 0700);
+        snprintf(mdir, sizeof mdir, "%s/parakeet-tdt-0.6b-v2",
+                 models);
+        mkdir(mdir, 0700);
+
+        MtSettings ps2;
+        CHECK(mt_settings_load(&ps2) == 1);
+        char rb2[1024], ab2[512];
+        MtFirstRunProbes fp2;
+
+        /* An empty model folder is not a model, by either the
+         * fallback (NULL dir) or the explicit dir the window
+         * hands in from voice_model_dir(). */
+        mt_first_run_probe(&fp2, appdir, &ps2, NULL,
+                           rb2, sizeof rb2, ab2, sizeof ab2);
+        CHECK(fp2.eagle_model_present == 0);
+        mt_first_run_probe(&fp2, appdir, &ps2, mdir,
+                           rb2, sizeof rb2, ab2, sizeof ab2);
+        CHECK(fp2.eagle_model_present == 0);
+
+        /* Weights alone: the loader also requires a tokenizer. */
+        snprintf(wts, sizeof wts, "%s/model_weights.safetensors",
+                 mdir);
+        CHECK(write_text_file(wts, "x") == 1);
+        mt_first_run_probe(&fp2, appdir, &ps2, NULL,
+                           rb2, sizeof rb2, ab2, sizeof ab2);
+        CHECK(fp2.eagle_model_present == 0);
+
+        /* A tokenizer file whose name ENDS in tokenizer.model
+         * completes the folder (the loader's suffix rule), in
+         * both the fallback and the explicit-dir probe. */
+        snprintf(tok, sizeof tok, "%s/parakeet-tokenizer.model",
+                 mdir);
+        CHECK(write_text_file(tok, "x") == 1);
+        mt_first_run_probe(&fp2, appdir, &ps2, NULL,
+                           rb2, sizeof rb2, ab2, sizeof ab2);
+        CHECK(fp2.eagle_model_present == 1);
+        mt_first_run_probe(&fp2, appdir, &ps2, mdir,
+                           rb2, sizeof rb2, ab2, sizeof ab2);
+        CHECK(fp2.eagle_model_present == 1);
+
+        /* Any *.safetensors name is weights, not only
+         * model_weights.safetensors. */
+        remove(wts);
+        snprintf(wts, sizeof wts, "%s/shard-0001.safetensors",
+                 mdir);
+        CHECK(write_text_file(wts, "x") == 1);
+        mt_first_run_probe(&fp2, appdir, &ps2, NULL,
+                           rb2, sizeof rb2, ab2, sizeof ab2);
+        CHECK(fp2.eagle_model_present == 1);
+
+        /* A DIRECTORY named like a weights file is not a file. */
+        remove(wts);
+        snprintf(fake, sizeof fake, "%s/fake.safetensors", mdir);
+        mkdir(fake, 0700);
+        mt_first_run_probe(&fp2, appdir, &ps2, NULL,
+                           rb2, sizeof rb2, ab2, sizeof ab2);
+        CHECK(fp2.eagle_model_present == 0);
+        rmdir(fake);
+        remove(tok);
+    }
+
+    /* --- minimize_to_tray: parse, normalize, toggle (wiring
+     * pass, item 5) --- */
+    {
+        char raw[16];
+        MtSettings ms;
+        /* An absent key loads as off. */
+        CHECK(mt_config_set("minimize_to_tray", "") == 1);
+        CHECK(mt_settings_load(&ms) == 1);
+        CHECK(strcmp(ms.minimize_to_tray, "off") == 0);
+        /* Every on-spelling loads as "on" (mt_tray_flag_on). */
+        static const char *const on_words[] = {
+            "on", "1", "true", "yes", "ON", "Yes"
+        };
+        for (size_t i = 0; i < sizeof on_words / sizeof on_words[0];
+             i++) {
+            CHECK(mt_config_set("minimize_to_tray",
+                                on_words[i]) == 1);
+            CHECK(mt_settings_load(&ms) == 1);
+            CHECK(strcmp(ms.minimize_to_tray, "on") == 0);
+        }
+        /* Anything else is off. */
+        CHECK(mt_config_set("minimize_to_tray", "banana") == 1);
+        CHECK(mt_settings_load(&ms) == 1);
+        CHECK(strcmp(ms.minimize_to_tray, "off") == 0);
+        /* Save stores the normalized spelling, whatever the
+         * struct was left holding. */
+        snprintf(ms.minimize_to_tray, sizeof ms.minimize_to_tray,
+                 "yes");
+        CHECK(mt_settings_save(&ms) == 1);
+        CHECK(mt_config_get("minimize_to_tray", raw,
+                            sizeof raw) == 1);
+        CHECK(strcmp(raw, "on") == 0);
+        snprintf(ms.minimize_to_tray, sizeof ms.minimize_to_tray,
+                 "off");
+        CHECK(mt_settings_save(&ms) == 1);
+        CHECK(mt_config_get("minimize_to_tray", raw,
+                            sizeof raw) == 1);
+        CHECK(strcmp(raw, "off") == 0);
+
+        /* The view: the field is backed by the settings value,
+         * a click toggles it, and Save writes the toggled value
+         * through (the window re-reads the key on save). */
+        MtSettingsView mv2;
+        mt_settings_view_init(&mv2);
+        CHECK(strcmp(mv2.settings.minimize_to_tray, "off") == 0);
+        char *mb = mt_settings_field_buffer(
+            &mv2, MT_FIELD_MINIMIZE_TO_TRAY, NULL);
+        CHECK(mb != NULL);
+        CHECK(mb == mv2.settings.minimize_to_tray);
+        struct MtDraw stub3;
+        mt_settings_paint((MtDraw *)&stub3, &mv2, 0.0f, 0.0f,
+                          600.0f, 400.0f);
+        CHECK(mv2.field_w[MT_FIELD_MINIMIZE_TO_TRAY] > 0.0f);
+        CHECK(mt_settings_click(
+                  &mv2,
+                  mv2.field_x[MT_FIELD_MINIMIZE_TO_TRAY] + 4.0f,
+                  mv2.field_y[MT_FIELD_MINIMIZE_TO_TRAY] + 4.0f)
+              == MT_SETTINGS_CLICK_FIELD);
+        CHECK(strcmp(mv2.settings.minimize_to_tray, "on") == 0);
+        CHECK(mt_settings_key(&mv2, MT_SETTINGS_KEY_ENTER)
+              == MT_SETTINGS_CLICK_SAVED);
+        CHECK(mt_config_get("minimize_to_tray", raw,
+                            sizeof raw) == 1);
+        CHECK(strcmp(raw, "on") == 0);
+        /* Leave the key off for the sections below. */
+        CHECK(mt_config_set("minimize_to_tray", "off") == 1);
+    }
+
     /* --- Server setup section (in-app setup) --- */
     {
         char conf[1200];
