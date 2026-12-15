@@ -268,6 +268,15 @@ else
     fail "browser tools native test (see build/test-browser-latest.log)"
 fi
 
+echo "== browser WebSocket layer (CDP transport), native unit test =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/test_browser_ws \
+        tests/test_browser_ws.c server/core.c server/json.c -lpthread \
+        && ./build/test_browser_ws > build/test-browser-ws-latest.log 2>&1; then
+    pass "browser websocket layer test ($(grep -c '^PASS' build/test-browser-ws-latest.log) checks)"
+else
+    fail "browser websocket layer test (see build/test-browser-ws-latest.log)"
+fi
+
 echo "== console tools (Operator's Toolkit), native unit test =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/test_console \
         tests/test_console.c server/console.c server/core.c server/json.c \
