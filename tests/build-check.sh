@@ -114,7 +114,7 @@ fi
 echo "== transfer client + wire smoke (Phase 4 F-06.2) =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/transfer_harness \
         tests/transfer_harness.c server/listener.c server/dispatch.c \
-        server/transfer.c server/sha256.c server/input.c server/browser.c server/core.c server/json.c -lpthread \
+        server/transfer.c server/sha256.c server/input.c server/browser.c server/filetools.c server/telemetry.c server/core.c server/json.c -lpthread \
         && gcc -std=c17 -Wall -Wextra -O2 -o build/tether-put \
         client/tether-put.c server/json.c server/sha256.c \
         && gcc -std=c17 -Wall -Wextra -O2 -o build/fake_connect_proxy \
@@ -133,7 +133,7 @@ fi
 echo "== input tools (Phase 4 F-01), harness + smoke =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/input_harness \
         tests/input_harness.c server/dispatch.c server/input.c \
-        server/transfer.c server/sha256.c server/browser.c server/core.c server/json.c; then
+        server/transfer.c server/sha256.c server/browser.c server/filetools.c server/telemetry.c server/core.c server/json.c; then
     pass "input harness builds natively, warning-clean"
 else
     fail "input harness build"
