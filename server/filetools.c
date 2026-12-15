@@ -770,9 +770,16 @@ static void search_cb(const char *path, const char *name,
     int file_hit = 0;
     long lineno = 0;
     char *p = buf;
-    for (;;) {
-        if (p > buf && *(p - 1) == '\n' && *p == '\0') break;
-        char *nl = strchr(p, '\n');
+    char *buf_end = buf + got;
+    /* Lines are bounded by the buffer end. (An earlier version
+     * tested the byte before the cursor for '\n' to detect the
+     * end, but the previous pass had already overwritten that
+     * '\n' with '\0', so the guard never fired: every file got
+     * a phantom final empty line, and an empty file a phantom
+     * line 1, which glob patterns that match "" turned into
+     * phantom hits with invented line numbers.) */
+    while (p < buf_end) {
+        char *nl = memchr(p, '\n', (size_t)(buf_end - p));
         if (nl) *nl = '\0';
         lineno++;
         size_t ll = strlen(p);
