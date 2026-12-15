@@ -169,6 +169,8 @@ typedef struct {
     int in_wr;
     int out_rd;
     int reaped;
+    int exit_code; /* valid once exit_known is set */
+    int exit_known;
 #endif
     int started;
 } ConsoleProc;
@@ -419,17 +421,28 @@ static void proc_pump(ConsoleProc *p, TetherConsoleRing *ring) {
     }
 }
 
+static void proc_note_status(ConsoleProc *p, int status) {
+    if (WIFEXITED(status)) p->exit_code = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) p->exit_code = 128 + WTERMSIG(status);
+    else p->exit_code = -1;
+    p->exit_known = 1;
+}
+
 static int proc_poll_exit(ConsoleProc *p, int *exit_code) {
-    if (p->reaped) return 1;
+    if (p->reaped) {
+        /* Already reaped (by proc_kill, typically): the status
+         * it died with was remembered there. Reporting the
+         * caller-initialized placeholder instead would put a
+         * fabricated exit code in the record. */
+        if (exit_code && p->exit_known) *exit_code = p->exit_code;
+        return p->exit_known;
+    }
     int status = 0;
     pid_t w = waitpid(p->pid, &status, WNOHANG);
     if (w != p->pid) return 0;
     p->reaped = 1;
-    if (exit_code) {
-        if (WIFEXITED(status)) *exit_code = WEXITSTATUS(status);
-        else if (WIFSIGNALED(status)) *exit_code = 128 + WTERMSIG(status);
-        else *exit_code = -1;
-    }
+    proc_note_status(p, status);
+    if (exit_code) *exit_code = p->exit_code;
     return 1;
 }
 
@@ -443,6 +456,7 @@ static void proc_kill(ConsoleProc *p) {
     while (waitpid(p->pid, &status, 0) < 0 && errno == EINTR) {
     }
     p->reaped = 1;
+    proc_note_status(p, status);
 }
 
 static void proc_close(ConsoleProc *p) {
