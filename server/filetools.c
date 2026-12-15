@@ -950,9 +950,18 @@ static long long stream_size(FILE *f) {
 #endif
 }
 
+/* Stored bytes per line. A line is consumed to its newline
+ * however long it is, but past this cap the bytes are dropped,
+ * not buffered: display truncates at TAIL_LINE_CAP anyway, and
+ * without a store cap a one-line file of any size (a minified
+ * bundle, a base64 blob) would be buffered whole, breaking the
+ * streaming promise tail_file's last-N pass makes. */
+#define TAIL_LINE_STORE_CAP (1024 * 1024)
+
 /* Read one line (newline stripped) into a fresh malloc'd buffer;
- * NULL at EOF with nothing read. Long lines are read whole here
- * and capped at display time. */
+ * NULL at EOF with nothing read. At most TAIL_LINE_STORE_CAP
+ * bytes of the line are stored; len_out reports the stored
+ * length, which is all emit_line ever needs. */
 static char *read_line_dyn(FILE *f, size_t *len_out) {
     size_t cap = 256, len = 0;
     char *buf = (char *)malloc(cap);
@@ -961,6 +970,7 @@ static char *read_line_dyn(FILE *f, size_t *len_out) {
     while ((ch = fgetc(f)) != EOF) {
         any = 1;
         if (ch == '\n') break;
+        if (len >= TAIL_LINE_STORE_CAP) continue; /* consume, don't store */
         if (len + 1 >= cap) {
             cap *= 2;
             char *nb = (char *)realloc(buf, cap);
