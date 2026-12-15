@@ -830,7 +830,14 @@ static int ws_connect(const char *host, int port, const char *path) {
              "Sec-WebSocket-Version: 13\r\n\r\n",
              path, host, port, key);
     if (sock_send_all(g_ws, req, strlen(req)) < 0) goto fail;
-    /* Read to the end of the response headers. */
+    /* Read to the end of the response headers. One byte of the
+     * buffer is reserved for the NUL the scan writes: a peer
+     * that sends a bufferful of header bytes with no terminator
+     * (any non-CDP service on the port, or a hostile endpoint)
+     * must fail the handshake. Filling every byte would write
+     * the NUL one past the allocation, and with the take at 0
+     * the loop would spin there forever, never reaching the
+     * deadline check on the fill path. */
     {
         size_t cap = 16384, len = 0;
         char *buf = malloc(cap);
@@ -839,7 +846,8 @@ static int ws_connect(const char *host, int port, const char *path) {
         char *end = NULL;
         while (!end) {
             if (g_rx_len > 0) {
-                size_t take = g_rx_len < cap - len ? g_rx_len : cap - len;
+                size_t room = (cap - 1) - len;
+                size_t take = g_rx_len < room ? g_rx_len : room;
                 memcpy(buf + len, g_rx, take);
                 memmove(g_rx, g_rx + take, g_rx_len - take);
                 g_rx_len -= take;
@@ -853,6 +861,12 @@ static int ws_connect(const char *host, int port, const char *path) {
             }
             buf[len] = '\0';
             end = strstr(buf, "\r\n\r\n");
+            if (!end && len >= cap - 1) {
+                /* Headers that do not fit are a failed
+                 * handshake, answered by closing it. */
+                free(buf);
+                goto fail;
+            }
         }
         buf[len] = '\0';
         int ok = strstr(buf, " 101 ") != NULL;
