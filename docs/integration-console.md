@@ -167,11 +167,27 @@ POSIX shell over a pipe prints no prompt.
   recorded subjects; exact-subject grants passing exactly
   the granted calls and refusing the ungranted line; the
   kill switch closing the connection with no session opened.
-- `tests/build-check.sh` on this branch: **all passed**
-  (the console files are not in its lists yet — see the
-  wiring — so this proves the branch disturbs nothing the
-  check already covers; the console sections join it via
-  the wiring below).
+- `tests/build-check.sh` on this branch, run to completion
+  twice (logs under the bench's tether-bench folder): the
+  final run is **"BUILD CHECK: all passed"**, 31 PASS
+  sections, exit 0. The first run showed one failure in a
+  section this branch does not touch — the browser CDP
+  live smoke's Chromium endpoint did not come up — and
+  that smoke passed in full both on an isolated re-run and
+  inside the final complete run; recorded here as the
+  bench flake it proved to be, not hidden. (The console
+  files are not in the check's lists yet — see the wiring —
+  so this proves the branch disturbs nothing the check
+  already covers; the console sections join it via the
+  wiring below.)
+- **The wiring itself was dry-run verified** in a scratch
+  copy of this branch (never committed): with section
+  "The wiring" below applied verbatim, the real
+  `tether-server` binary builds warning-clean (both the
+  direct gcc line and the CMake path) and passes
+  `tests/smoke-console.sh` (32 checks), `tests/smoke.sh`,
+  and `tests/smoke-tools.sh` against it. The coordinator's
+  application of the same text should behave identically.
 - console.c cross-compiles for Windows warning-clean under
   the build check's MinGW invocation (verified standalone:
   `x86_64-w64-mingw32-gcc -std=c17 -Wall -Wextra`).
