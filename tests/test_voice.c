@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "voice_match.h"
+#include "voice_text.h"
 
 static int failures = 0;
 static int total = 0;
@@ -54,6 +55,107 @@ static void expect_dictation_wake(const char *phrase, const char *wake) {
 
 static void expect_dictation(const char *phrase) {
     expect_dictation_wake(phrase, NULL);
+}
+
+/* ---- voice_text.h: the failure lines must say what was looked
+ * for, where, and the remedy, and the stages must not blur. ---- */
+
+static void expect_detail(const char *what, const char *line,
+                          const char *must_contain,
+                          const char *must_not_contain) {
+    total++;
+    if (!line || !*line || !strstr(line, must_contain) ||
+        (must_not_contain && strstr(line, must_not_contain))) {
+        failures++;
+        printf("FAIL detail %s: line=\"%s\", want contains \"%s\""
+               "%s%s%s\n",
+               what, line ? line : "(null)", must_contain,
+               must_not_contain ? ", want absent \"" : "",
+               must_not_contain ? must_not_contain : "",
+               must_not_contain ? "\"" : "");
+    }
+}
+
+static void test_dll_details(void) {
+    char buf[1400];
+
+    /* Not found: names the checked path and the remedy. */
+    expect_detail("dll not found",
+                  voice_text_dll_detail(VOICE_DLL_NOT_FOUND,
+                                        "C:\\Apps\\Tether\\"
+                                        "eagle_ear.dll",
+                                        NULL, 0, buf, sizeof buf),
+                  "was not found (looked for "
+                  "C:\\Apps\\Tether\\eagle_ear.dll)",
+                  "could not load it");
+
+    /* Present but unloadable: a different problem, a different
+     * line, carrying the Windows error. */
+    expect_detail("dll load failed",
+                  voice_text_dll_detail(VOICE_DLL_LOAD_FAILED,
+                                        "C:\\Apps\\Tether\\"
+                                        "eagle_ear.dll",
+                                        NULL, 193, buf, sizeof buf),
+                  "could not load it (error 193)",
+                  "was not found");
+
+    /* Loaded but wrong: names the missing export. */
+    expect_detail("dll incomplete",
+                  voice_text_dll_detail(VOICE_DLL_INCOMPLETE,
+                                        "C:\\Apps\\Tether\\"
+                                        "eagle_ear.dll",
+                                        "ee_dictation_new", 0,
+                                        buf, sizeof buf),
+                  "does not export ee_dictation_new",
+                  "was not found");
+}
+
+static void test_model_details(void) {
+    char buf[1400];
+
+    /* A configured folder missing only the tokenizer is a
+     * wrong-path report, and must not claim the weights are
+     * missing too. */
+    expect_detail("model configured, tokenizer missing",
+                  voice_text_model_detail(1, "D:\\models\\mine",
+                                          0, 1, buf, sizeof buf),
+                  "voice_model in tether-app.conf, "
+                  "D:\\models\\mine, does not hold a complete",
+                  "model_weights");
+    expect_detail("model configured, tokenizer named",
+                  voice_text_model_detail(1, "D:\\models\\mine",
+                                          0, 1, buf, sizeof buf),
+                  "missing tokenizer.model", NULL);
+
+    /* The default placement, both files missing: names the
+     * folder beside the app and both files. */
+    expect_detail("model default, both missing",
+                  voice_text_model_detail(0,
+                                          "C:\\Apps\\Tether\\"
+                                          "models\\"
+                                          "parakeet-tdt-0.6b-v2",
+                                          1, 1, buf, sizeof buf),
+                  "missing model_weights.safetensors and "
+                  "tokenizer.model",
+                  NULL);
+    expect_detail("model default, remedy",
+                  voice_text_model_detail(0,
+                                          "C:\\Apps\\Tether\\"
+                                          "models\\"
+                                          "parakeet-tdt-0.6b-v2",
+                                          1, 1, buf, sizeof buf),
+                  "models\\parakeet-tdt-0.6b-v2 beside the app",
+                  NULL);
+
+    /* Weights only: the tokenizer must not be blamed. */
+    expect_detail("model default, weights missing",
+                  voice_text_model_detail(0,
+                                          "C:\\Apps\\Tether\\"
+                                          "models\\"
+                                          "parakeet-tdt-0.6b-v2",
+                                          1, 0, buf, sizeof buf),
+                  "missing model_weights.safetensors.",
+                  "and tokenizer.model");
 }
 
 int main(void) {
@@ -134,6 +236,10 @@ int main(void) {
                       "run", "repo_status");
     expect_dictation_wake("tether connect", "computer");
     expect_dictation_wake("computer says connect", "computer");
+
+    /* The status detail lines (voice_text.h). */
+    test_dll_details();
+    test_model_details();
 
     printf("test_voice: %d/%d passed\n", total - failures, total);
     return failures ? 1 : 0;
