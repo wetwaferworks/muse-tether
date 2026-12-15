@@ -323,6 +323,37 @@ else
     fail "voice matcher unit test (see build/test-voice-latest.log)"
 fi
 
+echo "== voice probe (Eagle Ear model folder), Windows cross-compile + Wine =="
+# app/voice.c is Windows-only, so its model-folder probe and DLL
+# staging are exercised by a test that includes it, cross-compiled
+# here and run under Wine where the bench has one (the toolroot
+# loader directly: the wine-stable wrapper misreads the toolroot
+# layout). No Wine: the run is skipped, the compile still counts.
+if "$MG" -std=c17 -Wall -Wextra -O2 -I app -o build/test_voice_probe.exe \
+        tests/test_voice_probe.c app/voice_match.c; then
+    pass "voice probe test cross-compiles for Windows, warning-clean"
+else
+    fail "voice probe test Windows cross-compile"
+fi
+WINEBIN=""
+if [ -x "$HOME/winetest/toolroot/usr/lib/wine/wine64" ]; then
+    WINEBIN="$HOME/winetest/toolroot/usr/lib/wine/wine64"
+elif command -v wine64 >/dev/null 2>&1; then
+    WINEBIN="wine64"
+elif command -v wine >/dev/null 2>&1; then
+    WINEBIN="wine"
+fi
+if [ -n "$WINEBIN" ]; then
+    if WINEDEBUG=-all "$WINEBIN" build/test_voice_probe.exe \
+            > build/test-voice-probe-latest.log 2>&1; then
+        pass "voice probe test under Wine ($(grep -c '^PASS' build/test-voice-probe-latest.log) checks)"
+    else
+        fail "voice probe test under Wine (see build/test-voice-probe-latest.log)"
+    fi
+else
+    pass "voice probe test under Wine skipped (no Wine on this bench)"
+fi
+
 echo "== app, Windows cross-compile =="
 # The application icon resource (app/app.rc) compiles in with
 # windres, the toolroot flavor beside the MinGW driver when there
