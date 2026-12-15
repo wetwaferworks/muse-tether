@@ -168,10 +168,12 @@ static void test_fragment_flood(void) {
           "ws: assembly never grows past the message cap");
     check(took < 3500,
           "ws: the flood is cut off, not waited out to the deadline");
-    close(sv[0]);
-    close(sv[1]);
+    /* Stop the writer before closing anything: it is blocked
+     * writing to a socket whose peer is about to vanish. */
     pthread_cancel(th);
     pthread_join(th, NULL);
+    close(sv[0]);
+    close(sv[1]);
 }
 
 /* ---- case 3: a handshake peer with no header terminator ---- */
@@ -333,6 +335,11 @@ static void test_good_handshake(void) {
 
 int main(void) {
     signal(SIGALRM, on_alarm);
+    /* The flood case ends with a writer thread pushing on a
+     * socket whose peer has gone away; the product ignores
+     * SIGPIPE for the same reason (a dead peer is an error
+     * return, not a process death). */
+    signal(SIGPIPE, SIG_IGN);
     alarm(30);
     test_oversize_frame();
     test_fragment_flood();
