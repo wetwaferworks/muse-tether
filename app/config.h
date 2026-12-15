@@ -11,7 +11,9 @@
  * Keys in use (docs/BUILD-OUT.md section 8):
  *   repo_dir, agent_command, agent_args, agent_mode,
  *   agent_turn_marker, agent_idle_ms, active_session, voice_wake,
- *   update_restore_connect
+ *   update_restore_connect, minimize_to_tray (on/1/true/yes sends
+ *   minimize to the system tray instead of the taskbar; absent or
+ *   anything else is the plain taskbar minimize)
  * Phase 3 remote transport keys (docs/CHAT-SPAN.md section 4.2):
  *   agent_transport, remote_target, remote_host, remote_port,
  *   remote_chatd_command
