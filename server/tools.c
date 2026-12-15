@@ -24,6 +24,7 @@
 #include "transfer.h"
 #include "input.h"
 #include "browser.h"
+#include "telemetry.h"
 
 const char TETHER_TOOLS_JSON[] =
     "["
@@ -424,6 +425,22 @@ int tether_tool_call(TetherConfig *cfg, const char *origin,
                 rsum_mirror(result_summary, result_summary_len,
                             text_out);
             return frc;
+        }
+    }
+    /* Operator's Toolkit (telemetry area): the statistics
+     * and census tools route to telemetry.c, which carries
+     * their gate subjects and, for disk_usage, the file-root
+     * confinement. Their result texts are audited fact lines
+     * (figures read from the OS, resolved paths, counts), so
+     * mirroring the one-lined result is safe. */
+    {
+        int tlc = tether_telemetry_tool_call(cfg, origin, name,
+                                             args, text_out,
+                                             summary, summary_len);
+        if (tlc != -1) {
+            rsum_mirror(result_summary, result_summary_len,
+                        text_out);
+            return tlc;
         }
     }
     return -1;
