@@ -33,6 +33,7 @@
 #include <string.h>
 #include <time.h>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <unistd.h>
 #else
 #include <windows.h>
@@ -486,6 +487,102 @@ static void test_flows(void) {
           "flow: a >256 KiB flood reports its dropped bytes in a marker");
     tether_console_stop_all();
 }
+
+/* Regressions from the Dec 14 server review of this file. Each
+ * one was proven against the pre-fix code before it was fixed:
+ * a killed job reported exit_code 1 (a placeholder, not the
+ * status it died with), a shell_write to a session whose
+ * foreground program never reads stdin blocked the server
+ * forever, and spawned children inherited the server's open
+ * files. */
+static void test_review_regressions(void) {
+    TetherConfig cfg;
+    make_cfg(&cfg, PERM_ALWAYS_ALLOW);
+    char *out = NULL;
+    char summary[192];
+    int rc;
+
+    /* A killed job reports the status it actually died with:
+     * SIGKILL is 128 + 9 = 137, the convention proc_poll_exit
+     * uses for every other signal death. */
+    tether_console_reset_state();
+    call(&cfg, "stdio", "job_start", "{\"command\":\"sleep 30\"}",
+         &out, summary, sizeof summary);
+    free(out);
+    sleep_ms(200);
+    rc = call(&cfg, "stdio", "job_kill", "{\"job\":\"j1\"}",
+              &out, summary, sizeof summary);
+    check(rc == 0 && contains(out, "exit_code: 137"),
+          "review: job_kill reports the SIGKILL status (137)");
+    free(out);
+    rc = call(&cfg, "stdio", "job_status", "{\"job\":\"j1\"}",
+              &out, summary, sizeof summary);
+    check(rc == 0 && contains(out, "exit_code: 137"),
+          "review: the killed job's recorded exit code is 137");
+    free(out);
+
+    /* A write to a session whose foreground program never reads
+     * stdin is refused once the pipe fills and the write
+     * deadline passes; it must never park the caller. (Against
+     * the pre-fix code this test hangs: the sixth maximum-size
+     * write never returned.) */
+    tether_console_reset_state();
+    call(&cfg, "stdio", "shell_open", "{}", &out, summary, sizeof summary);
+    free(out);
+    call(&cfg, "stdio", "shell_write",
+         "{\"session\":\"s1\",\"text\":\"sleep 10\"}",
+         &out, summary, sizeof summary);
+    free(out);
+    sleep_ms(300);
+    char *big = (char *)malloc(8300);
+    char *args = (char *)malloc(9000);
+    check(big && args, "review: write-refusal fixtures allocate");
+    if (big && args) {
+        memset(big, 'x', 8192);
+        big[8192] = '\0';
+        snprintf(args, 9000, "{\"session\":\"s1\",\"text\":\"%s\"}", big);
+        int refused = 0;
+        for (int i = 0; i < 24 && !refused; i++) {
+            rc = call(&cfg, "stdio", "shell_write", args,
+                      &out, summary, sizeof summary);
+            if (rc == 1 && contains(out, "failed")) refused = 1;
+            free(out);
+        }
+        check(refused,
+              "review: a write the child never reads is refused, not hung");
+    }
+    free(big);
+    free(args);
+    call(&cfg, "stdio", "shell_close", "{\"session\":\"s1\"}",
+         &out, summary, sizeof summary);
+    free(out);
+
+    /* A spawned child sees only its own stdio: a file the test
+     * process happens to hold open must not appear in the
+     * child's /proc/self/fd listing. */
+    tether_console_reset_state();
+    char sentinel[600];
+    snprintf(sentinel, sizeof sentinel, "%s/sentinel.txt", g_home);
+    int sfd = open(sentinel, O_CREAT | O_RDWR, 0600);
+    check(sfd >= 0, "review: sentinel file opens");
+    call(&cfg, "stdio", "job_start",
+         "{\"command\":\"ls -l /proc/self/fd\"}",
+         &out, summary, sizeof summary);
+    free(out);
+    const char *got = drain_until(&cfg, "job_status", "job", "j1",
+                                  "state: exited", 40);
+    check(contains(got, "state: exited"),
+          "review: the fd-listing job exits");
+    rc = call(&cfg, "stdio", "job_output", "{\"job\":\"j1\"}",
+              &out, summary, sizeof summary);
+    check(rc == 0 && contains(out, " -> "),
+          "review: the fd listing was collected");
+    check(rc == 0 && !contains(out, "sentinel.txt"),
+          "review: the server's open files do not leak into children");
+    free(out);
+    if (sfd >= 0) close(sfd);
+    tether_console_stop_all();
+}
 #endif /* !_WIN32 */
 
 int main(void) {
@@ -516,6 +613,7 @@ int main(void) {
     test_kill_switch();
 #ifndef _WIN32
     test_flows();
+    test_review_regressions();
 #endif
 
     tether_console_stop_all();

@@ -19,6 +19,7 @@
 #endif
 #include "telemetry.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -130,13 +131,18 @@ static char *trim(char *s) {
 
 /* Parse a whole field as a non-negative integer: every character
  * must be a digit (after the caller's trim). Returns 1 and the
- * value on success; "[N/A]" and anything else fails. */
+ * value on success; "[N/A]" and anything else fails. A field
+ * too large for the value fails too, rather than wrapping into
+ * a plausible-looking wrong figure the caller would print as
+ * fact. */
 static int parse_uint_field(const char *s, long long *out) {
     if (!s || !*s) return 0;
     long long v = 0;
     for (const char *p = s; *p; p++) {
         if (*p < '0' || *p > '9') return 0;
-        v = v * 10 + (*p - '0');
+        int d = *p - '0';
+        if (v > (LLONG_MAX - d) / 10) return 0; /* would overflow */
+        v = v * 10 + d;
     }
     *out = v;
     return 1;

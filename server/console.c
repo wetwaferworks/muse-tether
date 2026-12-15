@@ -31,6 +31,7 @@
 #else
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -168,6 +169,8 @@ typedef struct {
     int in_wr;
     int out_rd;
     int reaped;
+    int exit_code; /* valid once exit_known is set */
+    int exit_known;
 #endif
     int started;
 } ConsoleProc;
@@ -337,6 +340,17 @@ static int proc_spawn(ConsoleProc *p, int is_shell,
         dup2(out_pipe[1], STDERR_FILENO);
         close(out_pipe[0]); close(out_pipe[1]);
         close(in_pipe[0]); close(in_pipe[1]);
+        /* Nothing else the server holds is the child's
+         * business: the listener socket, the journal, and every
+         * other session's and job's pipes would otherwise leak
+         * into the child (visible in its /proc/self/fd, and an
+         * inherited pipe write end would hold that pipe open
+         * past its owner's death). Close everything past
+         * stderr; spawn is human-paced, so the sweep's cost is
+         * noise. */
+        long maxfd = sysconf(_SC_OPEN_MAX);
+        if (maxfd < 0 || maxfd > 65536) maxfd = 65536;
+        for (long fd = 3; fd < maxfd; fd++) close((int)fd);
         if (cwd && *cwd && chdir(cwd) != 0) _exit(127);
         if (is_shell)
             execl("/bin/sh", "sh", (char *)NULL);
@@ -348,6 +362,11 @@ static int proc_spawn(ConsoleProc *p, int is_shell,
     close(in_pipe[0]);
     int flags = fcntl(out_pipe[0], F_GETFL, 0);
     fcntl(out_pipe[0], F_SETFL, flags | O_NONBLOCK);
+    /* The stdin fd is nonblocking too: proc_write paces itself
+     * with poll(), and a blocking write larger than the pipe's
+     * free space would park mid-write (see proc_write). */
+    flags = fcntl(in_pipe[1], F_GETFL, 0);
+    fcntl(in_pipe[1], F_SETFL, flags | O_NONBLOCK);
     p->pid = pid;
     p->in_wr = in_pipe[1];
     p->out_rd = out_pipe[0];
@@ -355,12 +374,43 @@ static int proc_spawn(ConsoleProc *p, int is_shell,
     return 1;
 }
 
+/* How long one proc_write waits for the child to take input
+ * before the write is refused. Input is interactive typing or a
+ * command line; a child that has not read for this long is busy
+ * (or stuck), and the honest answer is a failed write, never a
+ * parked server. */
+#define PROC_WRITE_DEADLINE_MS 2000
+
 static int proc_write(ConsoleProc *p, const char *bytes, size_t n) {
+    /* A session busy running a long foreground command does not
+     * read its stdin, so a stream of writes fills the pipe (a
+     * handful of maximum-size shell_write calls) and the input
+     * has nowhere to go. Two halves keep that from parking the
+     * server: the fd is nonblocking (set at spawn), so write()
+     * itself can never park, not even mid-write when the free
+     * space is smaller than the chunk; and poll() paces the
+     * retries against a deadline, so what the child has not
+     * taken in time is refused and the tool call fails plainly.
+     * (poll() alone is not enough: it promises some room, and a
+     * blocking write larger than that room still parks.) */
+    long long deadline = console_now_ms() + PROC_WRITE_DEADLINE_MS;
     size_t sent = 0;
     while (sent < n) {
+        long long left = deadline - console_now_ms();
+        if (left <= 0) return 0;
+        struct pollfd pfd;
+        pfd.fd = p->in_wr;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, (int)left);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (pr == 0) return 0; /* deadline: the child is not reading */
         ssize_t w = write(p->in_wr, bytes + sent, n - sent);
         if (w < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN) continue;
             return 0;
         }
         if (w == 0) return 0;
@@ -382,17 +432,28 @@ static void proc_pump(ConsoleProc *p, TetherConsoleRing *ring) {
     }
 }
 
+static void proc_note_status(ConsoleProc *p, int status) {
+    if (WIFEXITED(status)) p->exit_code = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) p->exit_code = 128 + WTERMSIG(status);
+    else p->exit_code = -1;
+    p->exit_known = 1;
+}
+
 static int proc_poll_exit(ConsoleProc *p, int *exit_code) {
-    if (p->reaped) return 1;
+    if (p->reaped) {
+        /* Already reaped (by proc_kill, typically): the status
+         * it died with was remembered there. Reporting the
+         * caller-initialized placeholder instead would put a
+         * fabricated exit code in the record. */
+        if (exit_code && p->exit_known) *exit_code = p->exit_code;
+        return p->exit_known;
+    }
     int status = 0;
     pid_t w = waitpid(p->pid, &status, WNOHANG);
     if (w != p->pid) return 0;
     p->reaped = 1;
-    if (exit_code) {
-        if (WIFEXITED(status)) *exit_code = WEXITSTATUS(status);
-        else if (WIFSIGNALED(status)) *exit_code = 128 + WTERMSIG(status);
-        else *exit_code = -1;
-    }
+    proc_note_status(p, status);
+    if (exit_code) *exit_code = p->exit_code;
     return 1;
 }
 
@@ -406,6 +467,7 @@ static void proc_kill(ConsoleProc *p) {
     while (waitpid(p->pid, &status, 0) < 0 && errno == EINTR) {
     }
     p->reaped = 1;
+    proc_note_status(p, status);
 }
 
 static void proc_close(ConsoleProc *p) {

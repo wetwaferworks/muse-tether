@@ -770,9 +770,16 @@ static void search_cb(const char *path, const char *name,
     int file_hit = 0;
     long lineno = 0;
     char *p = buf;
-    for (;;) {
-        if (p > buf && *(p - 1) == '\n' && *p == '\0') break;
-        char *nl = strchr(p, '\n');
+    char *buf_end = buf + got;
+    /* Lines are bounded by the buffer end. (An earlier version
+     * tested the byte before the cursor for '\n' to detect the
+     * end, but the previous pass had already overwritten that
+     * '\n' with '\0', so the guard never fired: every file got
+     * a phantom final empty line, and an empty file a phantom
+     * line 1, which glob patterns that match "" turned into
+     * phantom hits with invented line numbers.) */
+    while (p < buf_end) {
+        char *nl = memchr(p, '\n', (size_t)(buf_end - p));
         if (nl) *nl = '\0';
         lineno++;
         size_t ll = strlen(p);
@@ -943,9 +950,18 @@ static long long stream_size(FILE *f) {
 #endif
 }
 
+/* Stored bytes per line. A line is consumed to its newline
+ * however long it is, but past this cap the bytes are dropped,
+ * not buffered: display truncates at TAIL_LINE_CAP anyway, and
+ * without a store cap a one-line file of any size (a minified
+ * bundle, a base64 blob) would be buffered whole, breaking the
+ * streaming promise tail_file's last-N pass makes. */
+#define TAIL_LINE_STORE_CAP (1024 * 1024)
+
 /* Read one line (newline stripped) into a fresh malloc'd buffer;
- * NULL at EOF with nothing read. Long lines are read whole here
- * and capped at display time. */
+ * NULL at EOF with nothing read. At most TAIL_LINE_STORE_CAP
+ * bytes of the line are stored; len_out reports the stored
+ * length, which is all emit_line ever needs. */
 static char *read_line_dyn(FILE *f, size_t *len_out) {
     size_t cap = 256, len = 0;
     char *buf = (char *)malloc(cap);
@@ -954,6 +970,7 @@ static char *read_line_dyn(FILE *f, size_t *len_out) {
     while ((ch = fgetc(f)) != EOF) {
         any = 1;
         if (ch == '\n') break;
+        if (len >= TAIL_LINE_STORE_CAP) continue; /* consume, don't store */
         if (len + 1 >= cap) {
             cap *= 2;
             char *nb = (char *)realloc(buf, cap);
@@ -1343,11 +1360,35 @@ static int do_copy(const char *tool, const char *src, const char *dst,
     free(block);
     fclose(in);
     if (close(fd) != 0) ok = 0;
-    /* POSIX rename replaces unconditionally; the no-overwrite
-     * refusal already happened in confine_pair_or_explain, and
-     * the staging rename is the write_file discipline. */
-    (void)overwrite;
-    if (!ok || rename(tmp, dst) != 0) {
+    if (!ok) {
+        unlink(tmp);
+        sb_printf(out, "%s: failed copying '%s' to '%s'.", tool, src, dst);
+        return 1;
+    }
+    if (!overwrite) {
+        /* The no-overwrite refusal was checked before the copy
+         * began, and POSIX rename() replaces unconditionally: a
+         * destination created during the copy (the window is the
+         * whole copy) would be silently destroyed. link() fails
+         * with EEXIST instead, atomically, so the refusal holds
+         * at the moment of arrival too; the staging name is then
+         * unlinked. (Windows needs no such guard: MoveFileExA
+         * without REPLACE_EXISTING already fails.) */
+        if (link(tmp, dst) != 0) {
+            int e = errno;
+            unlink(tmp);
+            if (e == EEXIST)
+                sb_printf(out,
+                          "%s: destination '%s' already exists. Pass "
+                          "\"overwrite\": true to replace it.",
+                          tool, dst);
+            else
+                sb_printf(out, "%s: failed copying '%s' to '%s'.",
+                          tool, src, dst);
+            return 1;
+        }
+        unlink(tmp);
+    } else if (rename(tmp, dst) != 0) {
         unlink(tmp);
         sb_printf(out, "%s: failed copying '%s' to '%s'.", tool, src, dst);
         return 1;
