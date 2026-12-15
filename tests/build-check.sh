@@ -31,7 +31,7 @@ mkdir -p build
 
 echo "== server, native =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/tether-server \
-        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/browser.c server/sha256.c server/input.c server/json.c server/dispatch.c server/listener.c; then
+        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/browser.c server/telemetry.c server/sha256.c server/input.c server/json.c server/dispatch.c server/listener.c; then
     pass "server builds natively, warning-clean"
 else
     fail "server native build"
@@ -59,7 +59,7 @@ echo "== tool-list fragments parse (Phase 4 coordinator regression) =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/test_tools_json \
         tests/test_tools_json.c server/tools.c server/filetools.c \
         server/screen.c server/systools.c server/transfer.c \
-        server/sha256.c server/input.c server/browser.c server/listener.c \
+        server/sha256.c server/input.c server/browser.c server/telemetry.c server/listener.c \
         server/dispatch.c server/core.c server/json.c -lpthread \
         && ./build/test_tools_json > build/test-tools-json-latest.log 2>&1; then
     pass "tool-list fragments parse ($(grep -c '^PASS' build/test-tools-json-latest.log) fragment checks)"
@@ -137,7 +137,7 @@ fi
 
 echo "== server, Windows cross-compile =="
 if "$MG" -std=c17 -Wall -Wextra -O2 -o build/tether-server.exe \
-        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/browser.c server/sha256.c server/input.c server/json.c server/dispatch.c server/listener.c -lws2_32 -liphlpapi -lgdi32 -luser32; then
+        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/browser.c server/telemetry.c server/sha256.c server/input.c server/json.c server/dispatch.c server/listener.c -lws2_32 -liphlpapi -lgdi32 -luser32 -ladvapi32; then
     pass "server cross-compiles for Windows, warning-clean"
 else
     fail "server Windows cross-compile"
@@ -256,6 +256,16 @@ if gcc -std=c17 -Wall -Wextra -O2 -Iapp -o build/test_browser \
     pass "browser tools native test ($(grep -c '^PASS' build/test-browser-latest.log) checks)"
 else
     fail "browser tools native test (see build/test-browser-latest.log)"
+fi
+
+echo "== telemetry tools (Operator's Toolkit), native unit test =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/test_telemetry \
+        tests/test_telemetry.c server/telemetry.c \
+        server/core.c server/json.c \
+        && ./build/test_telemetry > build/test-telemetry-latest.log 2>&1; then
+    pass "telemetry tools native test ($(grep -c '^PASS' build/test-telemetry-latest.log) checks)"
+else
+    fail "telemetry tools native test (see build/test-telemetry-latest.log)"
 fi
 
 echo "== browser CDP live smoke (F-11/F-13 against a real Chromium) =="
