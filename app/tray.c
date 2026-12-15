@@ -11,6 +11,31 @@
 
 const int MT_TRAY_MSG_ID_VALUE = 0x8000 + 40; /* WM_APP + 40 */
 
+int mt_tray_click_action(int window_visible, int window_iconic) {
+    if (!window_visible) return MT_TRAY_ACT_RESTORE;
+    if (window_iconic) return MT_TRAY_ACT_RESTORE;
+    return MT_TRAY_ACT_HIDE;
+}
+
+int mt_tray_flag_on(const char *value) {
+    if (!value) return 0;
+    /* Case-insensitive exact match against the on-spellings; the
+     * house config style is on/off (app/srvconf.c), the numeric
+     * and long forms are accepted alongside. */
+    static const char *const on_words[] = { "on", "1", "true", "yes" };
+    for (size_t i = 0; i < sizeof on_words / sizeof on_words[0]; i++) {
+        const char *a = value, *b = on_words[i];
+        while (*a && *b) {
+            char ca = *a, cb = *b;
+            if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+            if (ca != cb) break;
+            a++; b++;
+        }
+        if (*a == '\0' && *b == '\0') return 1;
+    }
+    return 0;
+}
+
 void mt_tray_tooltip(int tstate, char *out, unsigned long out_len) {
     if (!out || !out_len) return;
     const char *s = tstate == 2 ? "connected"
@@ -40,13 +65,13 @@ int mt_tray_menu_model(int tstate, int window_visible,
         memset(it, 0, sizeof *it);
         it->id = MT_TRAY_CMD_TOGGLE_WINDOW; it->enabled = 1;
         snprintf(it->text, sizeof it->text, "%s",
-                 window_visible ? "Hide window" : "Show window");
+                 window_visible ? "Hide window" : "Open Muse Tether");
     }
     if (n < max) {
         MtTrayMenuItem *it = &items[n++];
         memset(it, 0, sizeof *it);
         it->id = MT_TRAY_CMD_QUIT; it->enabled = 1;
-        snprintf(it->text, sizeof it->text, "Quit Muse Tether");
+        snprintf(it->text, sizeof it->text, "Exit");
     }
     return n;
 }
@@ -324,9 +349,12 @@ static int g_tstate = 0;
 static MtInputStatus g_input; /* F-01: last parsed input_status;
                                * zeroed = MT_INPUT_UNKNOWN */
 
-/* Draw our own icon: a 32x32 accent disc with a white chain-link
- * glyph (two short diagonal strokes and two dots), drawn with GDI
- * into a bitmap pair. No asset file is involved. */
+/* Fallback icon, drawn at runtime: a 32x32 accent disc with a
+ * white chain-link glyph (two short diagonal strokes and two
+ * dots), drawn with GDI into a bitmap pair. The application icon
+ * proper is the compiled resource (app/app.ico via app/app.rc);
+ * this drawing is only the safety net for a build that somehow
+ * lacks the resource, so the tray never appears faceless. */
 static HICON make_icon(void) {
     HDC screen = GetDC(NULL);
     HDC dc = CreateCompatibleDC(screen);
@@ -372,7 +400,15 @@ static HICON make_icon(void) {
 int mt_tray_add(void *hwnd_handle) {
     HWND hwnd = (HWND)hwnd_handle;
     if (g_added) return 1;
-    if (!g_icon) g_icon = make_icon();
+    if (!g_icon) {
+        /* The compiled application icon first (the same resource
+         * the window class carries); the runtime drawing is the
+         * fallback, never the other way round. */
+        HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(hwnd,
+                                                      GWLP_HINSTANCE);
+        g_icon = LoadIconW(inst, MAKEINTRESOURCEW(MT_APP_ICON_RES_ID));
+        if (!g_icon) g_icon = make_icon();
+    }
     memset(&g_nid, 0, sizeof g_nid);
     g_nid.cbSize = sizeof g_nid;
     g_nid.hWnd = hwnd;
