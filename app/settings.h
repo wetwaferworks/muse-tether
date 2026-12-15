@@ -71,6 +71,12 @@ typedef struct {
      * browser's default profile), loaded and stored through
      * app/browser_panel.h. */
     char browser_profile[64];
+    /* App shell: the minimize_to_tray config key, normalized
+     * to "on" or "off" at load and at save (parsed with
+     * mt_tray_flag_on, app/tray.h: any on-spelling loads as
+     * "on", anything else as "off"). Off is the plain taskbar
+     * minimize; on sends minimize to the system tray. */
+    char minimize_to_tray[8];
     /* Display only: read from the server's tether.conf. Empty when
      * the file or key is absent; permission_mode_known is then 0 and
      * the server's documented default (ask-first) applies. */
@@ -84,7 +90,10 @@ typedef struct {
  * ("oneshot", "tether"), and the Remote fields, which load their
  * section 4.2 defaults (agent_transport "local", remote_target
  * "bench", remote_port "8738"; remote_host and
- * remote_chatd_command default empty). Always returns 1. */
+ * remote_chatd_command default empty). minimize_to_tray loads
+ * normalized: "on" when the stored key parses on through
+ * mt_tray_flag_on, "off" otherwise (including absent). Always
+ * returns 1. */
 int mt_settings_load(MtSettings *out);
 
 /* Save the editable fields through app/config.h. An invalid
@@ -313,7 +322,13 @@ int mt_first_run_all_pass(const MtCheckResult *results, int count);
  * stdio/stat parts) plus the platform seam for Tailscale and the
  * Eagle Ear locations. app_dir is the directory beside which
  * tether-server.exe and the Eagle Ear DLL are expected; pass ""
- * for the current directory. eagle_model_dir may be NULL. The
+ * for the current directory. eagle_model_dir may be NULL or
+ * empty: the probe then falls back to the engine's default
+ * model location, <app_dir>/models/parakeet-tdt-0.6b-v2. Either
+ * way eagle_model_present follows the engine loader's rules,
+ * not mere folder existence: the folder must hold a weights
+ * file (a name ending in .safetensors) and a tokenizer file
+ * (a name ending in tokenizer.model). The
  * Remote probes are filled from the settings struct (its
  * agent_transport and remote_host strings are pointed at, not
  * copied: the snapshot is used while the caller's settings live,
@@ -349,7 +364,10 @@ int mt_signin_open(void);
 
 typedef enum {
     MT_ACTION_SEND = 0,       /* Ctrl+Enter */
-    MT_ACTION_PUSH_TO_TALK,   /* Ctrl+Alt+Space (with Area B) */
+    MT_ACTION_PUSH_TO_TALK,   /* Ctrl+Alt+Space dictation toggle
+                                 (with Area B); the enum keeps its
+                                 original name, the user-visible
+                                 label is "Dictation toggle" */
     MT_ACTION_SWITCH_VIEW,    /* Ctrl+1..7; view field is the target */
     MT_ACTION_STOP_CANCEL     /* Esc (with Area A / armed shell) */
 } MtShortcutAction;
@@ -424,6 +442,15 @@ typedef enum {
      * through the same field machinery as every other field. */
     MT_FIELD_SRV_PORT,
     MT_FIELD_SRV_TOKEN_REPLACE,
+    /* App shell: the minimize_to_tray toggle. Appended at the
+     * end like the server fields so every existing index keeps
+     * its meaning; unlike them it IS painted by the main field
+     * loop (at the foot of Advanced, after the browser
+     * profile). Clicking it toggles the value like
+     * MT_FIELD_TRANSPORT, and Save writes it through the
+     * model; the window re-reads the key on every save, so the
+     * toggle applies at once, not at next launch. */
+    MT_FIELD_MINIMIZE_TO_TRAY,
     MT_FIELD_COUNT
 } MtSettingsField;
 

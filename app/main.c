@@ -188,12 +188,21 @@ static int g_hover_btn = 0; /* 0 none, 1 min, 2 max, 3 close */
 static int g_maximized = 0;
 static RECT g_restore_rect = {0};
 static int g_mouse_tracked = 0;
-/* Minimize-to-tray (app shell): the minimize_to_tray config key,
- * read at WM_CREATE. Off (the default) is the plain taskbar
- * minimize. On, minimize hides the window to the tray icon and
- * g_tray_rect remembers where it was, so a tray restore returns
- * it to the same size and position. */
+/* Minimize-to-tray (app shell): the minimize_to_tray config key.
+ * Off (the default) is the plain taskbar minimize. On, minimize
+ * hides the window to the tray icon and g_tray_rect remembers
+ * where it was, so a tray restore returns it to the same size
+ * and position. Read at WM_CREATE and again after every
+ * Settings save: the Settings view's toggle writes this same
+ * key through the settings model, so a change applies at once,
+ * not at next launch. */
 static int g_minimize_to_tray = 0;
+static void read_minimize_to_tray(void) {
+    char mv[16];
+    g_minimize_to_tray =
+        mt_config_get("minimize_to_tray", mv, sizeof mv) &&
+        mt_tray_flag_on(mv);
+}
 static RECT g_tray_rect = {0};
 static int g_tray_rect_valid = 0;
 
@@ -1318,10 +1327,12 @@ static float g_settings_need = 0.0f;
 
 /* Run the first-run probe and refresh both checklist surfaces
  * (the Chat card and the Settings view). Called at startup and
- * after every Settings save. The Eagle Ear model dir argument is
- * NULL: the check probes the default location beside the app
- * (Area B resolves its own configured model path internally; the
- * probe has no accessor for it, a known seam). */
+ * after every Settings save. The Eagle Ear probe is handed the
+ * model directory the voice worker resolved (voice_model_dir),
+ * so the check probes the folder the engine will actually
+ * open; before the worker has probed, or with the DLL absent,
+ * that is "", and the probe falls back to the engine's default
+ * model location beside the app. */
 static void run_first_run_checks(void) {
     wchar_t wexe[1024];
     char app_dir[1024] = "";
@@ -1335,7 +1346,7 @@ static void run_first_run_checks(void) {
     mt_settings_load(&s);
     char repo_buf[1024], agent_buf[512];
     MtFirstRunProbes probes;
-    mt_first_run_probe(&probes, app_dir, &s, NULL,
+    mt_first_run_probe(&probes, app_dir, &s, voice_model_dir(),
                        repo_buf, sizeof repo_buf,
                        agent_buf, sizeof agent_buf);
     g_check_count = mt_first_run_run(&probes, g_checks,
@@ -1467,6 +1478,7 @@ static void handle_settings_click(MtSettingsClick c) {
     } else if (c == MT_SETTINGS_CLICK_SAVED) {
         run_first_run_checks();
         palette_reload(1); /* appearance / palette_file may have changed */
+        read_minimize_to_tray(); /* the toggle may have changed */
         /* Phase 3: act on a remote-settings change (the
          * transport lifecycle of integration-remote hook 7). */
         MtSettings s;
@@ -2351,7 +2363,15 @@ static void paint(void) {
     mt_draw_stroke_round_rect(g_draw, ix, iy, iw, 40.0f, 10.0f, COL_BORDER, 1.0f);
     /* Mic button at the LEFT of the input shell (Stop keeps the
      * right), so dictation and Stop are usable at the same time.
-     * The label follows the voice status. */
+     * The label names the action ("Mic") in every state but
+     * listening: a degraded status (VOICE_ABSENT / VOICE_NO_MODEL
+     * / VOICE_NO_MIC) never renames or dims the button, because
+     * it is a control, not a readout. The state itself reaches
+     * the user through the card the WM_VOICE_STATUS handler
+     * posts, which prefers voice_status_detail()'s specific
+     * line (which DLL stage failed, which model file is
+     * missing, the microphone's own error) and which a click
+     * re-posts. */
     {
         VoiceStatus vs = voice_status();
         const char *mic_label = "Mic";
@@ -2361,9 +2381,6 @@ static void paint(void) {
             mic_label = "Listening...";
             mic_fill = COL_ACCENT;
             mic_text = COL_WHITE;
-        } else if (vs != VOICE_READY) {
-            mic_label = "Voice off";
-            mic_text = COL_DIM;
         }
         g_mic_rect.left = (LONG)(ix + 6.0f);
         g_mic_rect.top = (LONG)(iy + 6.0f);
@@ -2592,15 +2609,9 @@ static int tool_at(POINT pt) {
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
-            /* The minimize mode, from tether-app.conf. Read once
-             * here; the Settings wiring for this key is a later
-             * pass (the key is hand-editable today). */
-            {
-                char mv[16];
-                g_minimize_to_tray =
-                    mt_config_get("minimize_to_tray", mv, sizeof mv) &&
-                    mt_tray_flag_on(mv);
-            }
+            /* The minimize mode, from tether-app.conf; re-read
+             * after every Settings save (handle_settings_click). */
+            read_minimize_to_tray();
             g_draw = mt_draw_create(hwnd);
             g_edit = CreateWindowExW(0, L"EDIT", L"",
                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_NOHIDESEL,
@@ -3575,7 +3586,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             add_message(KIND_TETHER, "Voice",
                         detail ? detail : voice_status_text(vs));
             if (detail) free(detail);
-            InvalidateRect(hwnd, NULL, FALSE); /* mic label follows */
+            InvalidateRect(hwnd, NULL, FALSE); /* mic button follows */
             return 0;
         }
         case WM_VOICE_COMMAND: {

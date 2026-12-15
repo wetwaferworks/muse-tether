@@ -26,7 +26,7 @@
 #define VK_F4 0x73
 
 static const char *k_names[MT_KEYACT_COUNT] = {
-    "Send the message", "Push-to-talk",
+    "Send the message", "Dictation toggle",
     "Switch to the Chat view", "Switch to the Sessions view",
     "Switch to the Files view", "Switch to the Journal view",
     "Switch to the Activity view", "Switch to the Settings view",

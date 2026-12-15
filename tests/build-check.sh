@@ -229,7 +229,7 @@ fi
 
 echo "== settings and first-run, native unit test =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/test_settings \
-        tests/test_settings.c app/settings.c app/srvconf.c app/config.c app/palette_file.c app/keys.c app/browser_panel.c app/remote.c server/core.c server/json.c \
+        tests/test_settings.c app/settings.c app/srvconf.c app/config.c app/palette_file.c app/keys.c app/browser_panel.c app/remote.c app/tray.c server/core.c server/json.c \
         && ./build/test_settings > build/test-settings-latest.log 2>&1; then
     pass "settings native test ($(tail -1 build/test-settings-latest.log))"
 else
