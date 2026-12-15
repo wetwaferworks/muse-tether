@@ -97,7 +97,11 @@ if(WIN32)
         get_filename_component(_mt_cc_dir "${CMAKE_C_COMPILER}" DIRECTORY)
         get_filename_component(_mt_cc_name "${CMAKE_C_COMPILER}" NAME)
         string(REGEX REPLACE "-gcc.*$" "-windres" _mt_windres "${_mt_cc_name}")
-        if(EXISTS "${_mt_cc_dir}/${_mt_windres}")
+        # Only a changed name is a derivation (see the toolchain
+        # file): an unchanged one is the compiler itself, never a
+        # resource compiler.
+        if(NOT _mt_windres STREQUAL _mt_cc_name
+                AND EXISTS "${_mt_cc_dir}/${_mt_windres}")
             set(CMAKE_RC_COMPILER "${_mt_cc_dir}/${_mt_windres}"
                 CACHE FILEPATH "Resource compiler (beside the C compiler)"
                 FORCE)

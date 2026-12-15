@@ -410,6 +410,56 @@ else
     fail "CMake MinGW cross build (see build/cmake-mingw.log)"
 fi
 
+echo "== RC compiler derivation (icon resource), configure probes =="
+# The toolchain file (and the CMakeLists fallback) derive the
+# windres name from the C compiler's name. Two configure-only
+# probes pin the derivation's edges: the house flavor-suffixed
+# driver derives its sibling windres, and a driver name with no
+# "-gcc" in it (llvm-mingw's ...-clang) must NOT be adopted as
+# its own resource compiler (the pre-fix derivation did exactly
+# that, and the .rc build then failed with the C compiler fed
+# a resource script). Fixture: symlinks to the real driver and
+# windres under the names under test.
+RCWR="$(dirname "$MG")/x86_64-w64-mingw32-windres"
+if [ -x "$RCWR" ]; then
+    RCFIX="build/rc-fixture"
+    rm -rf "$RCFIX" build/rc-cfg-clang build/rc-cfg-gcc
+    mkdir -p "$RCFIX"
+    ln -sf "$MG" "$RCFIX/x86_64-w64-mingw32-gcc-win32"
+    ln -sf "$RCWR" "$RCFIX/x86_64-w64-mingw32-windres"
+    ln -sf "$MG" "$RCFIX/x86_64-w64-mingw32-clang"
+    rc_ok=1
+    if cmake -S . -B build/rc-cfg-gcc \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-toolchain.cmake \
+            -DCMAKE_C_COMPILER="$PWD/$RCFIX/x86_64-w64-mingw32-gcc-win32" \
+            -DCMAKE_BUILD_TYPE=Release \
+            > build/rc-cfg-gcc.log 2>&1 \
+            && grep -q "^CMAKE_RC_COMPILER:FILEPATH=$PWD/$RCFIX/x86_64-w64-mingw32-windres\$" \
+                       build/rc-cfg-gcc/CMakeCache.txt; then
+        :
+    else
+        rc_ok=0
+    fi
+    if cmake -S . -B build/rc-cfg-clang \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-toolchain.cmake \
+            -DCMAKE_C_COMPILER="$PWD/$RCFIX/x86_64-w64-mingw32-clang" \
+            -DCMAKE_BUILD_TYPE=Release \
+            > build/rc-cfg-clang.log 2>&1 \
+            && ! grep -q "^CMAKE_RC_COMPILER:FILEPATH=$PWD/$RCFIX/x86_64-w64-mingw32-clang\$" \
+                         build/rc-cfg-clang/CMakeCache.txt; then
+        :
+    else
+        rc_ok=0
+    fi
+    if [ "$rc_ok" -eq 1 ]; then
+        pass "RC compiler derivation (gcc-named driver derives sibling windres; clang-named driver not self-adopted)"
+    else
+        fail "RC compiler derivation (see build/rc-cfg-gcc.log and build/rc-cfg-clang.log)"
+    fi
+else
+    pass "RC compiler derivation probes skipped (no windres beside the MinGW driver)"
+fi
+
 echo "---"
 if [ "$FAILURES" -eq 0 ]; then
     echo "BUILD CHECK: all passed"

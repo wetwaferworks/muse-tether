@@ -30,7 +30,15 @@ if(NOT DEFINED CACHE{CMAKE_RC_COMPILER} AND DEFINED CACHE{CMAKE_C_COMPILER})
     get_filename_component(_mt_cc_dir "$CACHE{CMAKE_C_COMPILER}" DIRECTORY)
     get_filename_component(_mt_cc_name "$CACHE{CMAKE_C_COMPILER}" NAME)
     string(REGEX REPLACE "-gcc.*$" "-windres" _mt_windres "${_mt_cc_name}")
-    if(EXISTS "${_mt_cc_dir}/${_mt_windres}")
+    # The derivation must actually derive: for a driver name
+    # with no "-gcc" in it (llvm-mingw's ...-clang), the replace
+    # is a no-op, the "derived" path is the compiler itself, and
+    # EXISTS happily confirms it - which would adopt the C
+    # compiler as its own resource compiler and fail the .rc
+    # build with the compiler fed a resource script. Only a
+    # changed name is a derivation.
+    if(NOT _mt_windres STREQUAL _mt_cc_name
+            AND EXISTS "${_mt_cc_dir}/${_mt_windres}")
         set(CMAKE_RC_COMPILER "${_mt_cc_dir}/${_mt_windres}"
             CACHE FILEPATH "Resource compiler (beside the C compiler)")
     endif()
