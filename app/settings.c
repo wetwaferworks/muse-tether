@@ -14,6 +14,16 @@
  * owns them.
  */
 
+/* The model probe below walks a directory (dirent on POSIX,
+ * FindFirstFileA on Win32); under -std=c17 glibc hides the
+ * POSIX declarations without these (app/session.c's pattern). */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+
 #include "settings.h"
 
 #include <stdio.h>
@@ -26,6 +36,7 @@
 #include "palette.h"
 #include "palette_file.h"
 #include "keys.h"
+#include "tray.h" /* mt_tray_flag_on: the minimize_to_tray parse */
 #include "../server/core.h" /* tether_data_dir, TETHER_PATH_MAX */
 
 /* ---------- small helpers ---------- */
@@ -280,6 +291,17 @@ int mt_settings_load(MtSettings *out) {
     if (!mt_browser_profile_get_selected(out->browser_profile,
                                          sizeof out->browser_profile))
         out->browser_profile[0] = '\0';
+    /* App shell: the minimize_to_tray key, normalized through
+     * the tray module's parser (any on-spelling is "on";
+     * anything else, an absent key included, is "off"). */
+    {
+        char raw[16];
+        int on = mt_config_get("minimize_to_tray", raw,
+                               sizeof raw) &&
+                 mt_tray_flag_on(raw);
+        copy_str(out->minimize_to_tray,
+                 sizeof out->minimize_to_tray, on ? "on" : "off");
+    }
     out->permission_mode_known =
         mt_settings_read_permission_mode(out->permission_mode,
                                          sizeof out->permission_mode);
@@ -310,6 +332,13 @@ int mt_settings_save(const MtSettings *s) {
     /* F-12: stored through the panel module, which validates
      * the name and refuses an invalid one (nothing written). */
     if (!mt_browser_profile_set_selected(s->browser_profile)) ok = 0;
+    /* App shell: stored normalized, so the file always carries
+     * the plain on/off the window's reader expects, whatever
+     * spelling the field was left holding. */
+    if (!mt_config_set("minimize_to_tray",
+                       mt_tray_flag_on(s->minimize_to_tray)
+                           ? "on" : "off"))
+        ok = 0;
     return ok;
 }
 
@@ -577,6 +606,75 @@ static int platform_random_bytes(unsigned char *buf, size_t len) {
 }
 #endif /* _WIN32 */
 
+/* ---------- the Eagle Ear model probe ----------
+ * The engine's loader (eagleear-c core/model.c) takes its
+ * weights from model_weights.safetensors, or any *.safetensors
+ * in the folder, and also requires a tokenizer file whose name
+ * ends in tokenizer.model (app/voice.c's probe checks the same
+ * rules from the other side). The first-run probe follows the
+ * loader, not folder existence, so a present-but-incomplete
+ * model folder is reported missing here exactly as the engine
+ * would fail to open it. */
+
+#ifndef _WIN32
+#include <dirent.h>
+#endif
+
+/* 1 when dir holds a regular file whose name ends in suffix. */
+static int dir_has_file_ending(const char *dir, const char *suffix) {
+    if (!dir || !*dir || !suffix) return 0;
+#ifdef _WIN32
+    char pat[TETHER_PATH_MAX];
+    size_t n = strlen(dir);
+    const char *sep =
+        (n > 0 && (dir[n - 1] == '\\' || dir[n - 1] == '/'))
+            ? "" : "\\";
+    if (snprintf(pat, sizeof pat, "%s%s*%s", dir, sep, suffix) >=
+        (int)sizeof pat)
+        return 0;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int found = 0;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            found = 1;
+            break;
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return found;
+#else
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    size_t sl = strlen(suffix);
+    int found = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        size_t nl = strlen(de->d_name);
+        if (nl < sl || strcmp(de->d_name + nl - sl, suffix) != 0)
+            continue;
+        char full[TETHER_PATH_MAX];
+        join_path(full, sizeof full, dir, de->d_name);
+        struct stat st;
+        if (stat(full, &st) == 0 && S_ISREG(st.st_mode)) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+#endif
+}
+
+/* 1 when dir is a model folder the loader can open: a weights
+ * file (any name ending in .safetensors) and a tokenizer file
+ * (any name ending in tokenizer.model). */
+static int eagle_model_dir_complete(const char *dir) {
+    return dir_has_file_ending(dir, ".safetensors") &&
+           dir_has_file_ending(dir, "tokenizer.model");
+}
+
 void mt_first_run_probe(MtFirstRunProbes *p, const char *app_dir,
                         const MtSettings *settings,
                         const char *eagle_model_dir,
@@ -622,10 +720,22 @@ void mt_first_run_probe(MtFirstRunProbes *p, const char *app_dir,
 #endif
     p->eagle_dll_present = mt_settings_path_exists(path);
     if (eagle_model_dir && *eagle_model_dir) {
-        p->eagle_model_present = mt_settings_path_exists(eagle_model_dir);
+        /* The folder the engine will actually open (the voice
+         * worker's resolved dir, handed in by the window):
+         * probed by the loader's rules, like the fallback. */
+        p->eagle_model_present =
+            eagle_model_dir_complete(eagle_model_dir);
     } else {
-        join_path(path, sizeof path, app_dir, "eagle-ear-model");
-        p->eagle_model_present = mt_settings_path_exists(path);
+        /* No resolved dir (the worker has not probed yet, or
+         * the DLL is absent): the engine's default location
+         * beside the app, <app dir>\models\parakeet-tdt-0.6b-v2,
+         * under the same rules. */
+        char models_dir[TETHER_PATH_MAX];
+        join_path(path, sizeof path, app_dir, "models");
+        join_path(models_dir, sizeof models_dir, path,
+                  "parakeet-tdt-0.6b-v2");
+        p->eagle_model_present =
+            eagle_model_dir_complete(models_dir);
     }
 
     /* Phase 3 Remote probes: the transport and host strings point
@@ -665,7 +775,7 @@ const char MT_SIGNIN_TEXT[] =
 
 static const MtShortcut k_shortcuts[] = {
     { "Ctrl+Enter",     "Send the message",                    MT_ACTION_SEND,        -1 },
-    { "Ctrl+Alt+Space", "Push-to-talk (voice dictation)",      MT_ACTION_PUSH_TO_TALK, -1 },
+    { "Ctrl+Alt+Space", "Dictation toggle (voice dictation)",  MT_ACTION_PUSH_TO_TALK, -1 },
     { "Ctrl+1",         "Switch to the Chat view",             MT_ACTION_SWITCH_VIEW, MT_VIEW_CHAT },
     { "Ctrl+2",         "Switch to the Sessions view",         MT_ACTION_SWITCH_VIEW, MT_VIEW_SESSIONS },
     { "Ctrl+3",         "Switch to the Files view",            MT_ACTION_SWITCH_VIEW, MT_VIEW_FILES },
@@ -712,6 +822,7 @@ static const char *k_field_labels[MT_FIELD_COUNT] = {
      * labels exist so the array covers MT_FIELD_COUNT. */
     "Listen port (Server setup section below)",
     "Replace server pairing token (Server setup section below)",
+    "Minimize to tray (minimize_to_tray: click to switch on / off, then Save)",
 };
 
 char *mt_settings_field_buffer(MtSettingsView *v, MtSettingsField f,
@@ -735,6 +846,7 @@ char *mt_settings_field_buffer(MtSettingsView *v, MtSettingsField f,
         case MT_FIELD_BROWSER_PROFILE: buf = v->settings.browser_profile; cap = sizeof v->settings.browser_profile; break;
         case MT_FIELD_SRV_PORT:      buf = v->srv_port;           cap = sizeof v->srv_port; break;
         case MT_FIELD_SRV_TOKEN_REPLACE: buf = v->srv_token_replace; cap = sizeof v->srv_token_replace; break;
+        case MT_FIELD_MINIMIZE_TO_TRAY: buf = v->settings.minimize_to_tray; cap = sizeof v->settings.minimize_to_tray; break;
         default: return NULL;
     }
     if (out_len) *out_len = cap;
@@ -1429,6 +1541,17 @@ MtSettingsClick mt_settings_click(MtSettingsView *view, float px, float py) {
                          sizeof view->settings.agent_transport,
                          strcmp(view->settings.agent_transport,
                                 "remote") == 0 ? "local" : "remote");
+            }
+            if (i == MT_FIELD_MINIMIZE_TO_TRAY) {
+                /* Two-state toggle, same discipline as the
+                 * transport: clicking switches the value, and
+                 * Save stores it normalized through the model.
+                 * The window re-reads the key on every save, so
+                 * the switch applies at once. */
+                copy_str(view->settings.minimize_to_tray,
+                         sizeof view->settings.minimize_to_tray,
+                         mt_tray_flag_on(view->settings.minimize_to_tray)
+                             ? "off" : "on");
             }
             return MT_SETTINGS_CLICK_FIELD;
         }
