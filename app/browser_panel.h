@@ -36,6 +36,7 @@ typedef struct {
     char url[MT_BROWSER_URL_MAX];
     char profile[MT_BROWSER_NAME_MAX]; /* "" = default profile */
     int takeover;    /* 1: user has control; agent is paused */
+    int cdp_connected; /* 1: a DevTools (CDP) session is live */
     char downloads_root[MT_BROWSER_URL_MAX];
     int downloads_is_root;
     int profiles_share_dir; /* F-12 isolation warning present */
