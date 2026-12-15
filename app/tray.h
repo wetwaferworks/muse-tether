@@ -42,6 +42,35 @@ enum {
  * hides (the tray is its home while it is away). Pure. */
 int mt_tray_click_action(int window_visible, int window_iconic);
 
+/* Tray mouse events, as Shell_NotifyIcon delivers them to the
+ * window (see MT_TRAY_MESSAGE in app/main.c). */
+enum {
+    MT_TRAY_EVENT_UP = 0,    /* WM_LBUTTONUP */
+    MT_TRAY_EVENT_DBLCLK = 1 /* WM_LBUTTONDBLCLK */
+};
+
+/* The state of one tray-click gesture. A double-click is three
+ * deliveries, not one: UP, DBLCLK, UP. Read as three independent
+ * clicks, the sequence defeats itself - the first UP toggles the
+ * window, the DBLCLK restores it, and the trailing UP toggles it
+ * straight back, so a double-click on a hidden window ended with
+ * the window hidden again. The gesture model remembers that a
+ * double-click is in flight so the trailing UP is spent as part
+ * of the same gesture. Zero-initialize before first use. */
+typedef struct {
+    int suppress_up; /* a DBLCLK arrived; the UP completing the
+                      * gesture is not a new click */
+} MtTrayGesture;
+
+/* Decide a tray mouse event's action. UP decides by
+ * mt_tray_click_action, except the UP that completes a
+ * double-click, which is MT_TRAY_ACT_NONE. DBLCLK only ever
+ * restores (a hidden or iconic window) and arms the suppression
+ * either way. Pure; the window state is passed per event
+ * because earlier events in the gesture may have changed it. */
+int mt_tray_gesture_action(MtTrayGesture *g, int event,
+                           int window_visible, int window_iconic);
+
 /* Parse a boolean config value (the minimize_to_tray key in
  * tether-app.conf): "on", "1", "true", "yes" (any case) are on;
  * anything else, including NULL and an absent key's empty string,
