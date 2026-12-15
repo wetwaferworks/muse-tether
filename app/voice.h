@@ -71,16 +71,36 @@ int voice_init(HWND notify);
  * Safe to call when voice is absent or was never initialized. */
 void voice_shutdown(void);
 
-/* Push-to-talk: start or stop dictation. Both are safe no-ops when
- * voice is degraded or already in the requested state. Starting
- * opens the engine lazily on first use. Results arrive as the
- * window messages above. */
+/* Dictation toggle: start or stop dictation. The Mic button and
+ * Ctrl+Alt+Space are click toggles... one click starts listening,
+ * the next stops. Voice is not push-to-talk: holding a key or
+ * button is neither needed nor read. Both functions are safe
+ * no-ops when voice is degraded or already in the requested
+ * state. Starting opens the engine lazily on first use. Results
+ * arrive as the window messages above. */
 void voice_start_dictation(void);
 void voice_stop_dictation(void);
 
 /* The current status. Also delivered as WM_VOICE_STATUS wParam
  * whenever it changes. */
 VoiceStatus voice_status(void);
+
+/* The specific line for the current status when the module has
+ * one: which DLL stage failed (not found / would not load / an
+ * export missing), which model folder was checked and which
+ * file it lacks, or the microphone's own error. NULL when the
+ * general voice_status_text line is the whole story. The pointer
+ * is module-owned and valid until the next status change.
+ * Surfaces that poll (the first-run checklist) should prefer
+ * this over the general text when it is non-NULL, the same
+ * choice the WM_VOICE_STATUS handler makes. */
+const char *voice_status_detail(void);
+
+/* The model directory the worker's probe resolved ("" before
+ * the probe runs or when the DLL is absent). Lets the first-run
+ * checklist probe the folder the engine will actually open
+ * instead of guessing a location of its own. */
+const char *voice_model_dir(void);
 
 /* One plain-language line for a status, suitable for a card:
  * what voice can do right now, or what is missing and the remedy. */

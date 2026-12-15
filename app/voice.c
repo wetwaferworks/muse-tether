@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "config.h"
+#include "voice_text.h"
 
 /* ---- Eagle Ear ABI, declared following include/eagle_ear.h ---- */
 
@@ -75,6 +76,27 @@ static volatile LONG g_cmd = 0;
 static char g_wake[128] = "tether";
 static char g_model_arg[1024] = "";
 
+/* The specific failure line posted with the current status (the
+ * detail of the last WM_VOICE_STATUS), kept so voice_status_
+ * detail() can hand it to surfaces that poll instead of taking
+ * the message. Double-buffered: the writer fills the inactive
+ * buffer, then flips the index, so a reader never sees a
+ * half-written line. */
+static char g_detail_buf[2][1400];
+static volatile LONG g_detail_idx = 0;
+
+/* The model directory the worker's probe resolved, for
+ * voice_model_dir(). Written once by the probe before it posts
+ * its first status. */
+static char g_model_dir[1024] = "";
+
+/* The staged outcome of the last load_eagle_ear attempt, so the
+ * absent report can say which stage failed (voice_text.h). */
+static VoiceDllStage g_dll_stage = VOICE_DLL_OK;
+static unsigned long g_dll_error = 0;
+static const char *g_missing_export = NULL;
+static char g_dll_path[1200] = "eagle_ear.dll";
+
 enum { CMD_NONE = 0, CMD_START = 1, CMD_STOP = 2, CMD_QUIT = 3 };
 
 /* ---- posting helpers (payloads are heap; the window frees) ---- */
@@ -100,6 +122,16 @@ static void post_status(VoiceStatus status, const char *detail) {
     char *p = detail ? dup_text(detail) : NULL;
     if (detail && !p) return; /* out of memory: skip rather than lie */
     InterlockedExchange(&g_status, (LONG)status);
+    /* Record the line for voice_status_detail(): fill the
+     * inactive buffer, then flip. A NULL detail clears it, so the
+     * recorded line always belongs to the current status. */
+    LONG next = g_detail_idx ^ 1;
+    if (detail)
+        snprintf(g_detail_buf[next], sizeof g_detail_buf[next],
+                 "%s", detail);
+    else
+        g_detail_buf[next][0] = '\0';
+    InterlockedExchange(&g_detail_idx, next);
     if (!g_notify) {
         free(p);
         return;
@@ -151,15 +183,82 @@ static void voice_on_event(const char *kind, int seg,
 
 /* ---- worker thread: every ee_* call happens here ---- */
 
-static int model_dir_has_weights(const char *dir) {
+/* Does dir contain a file with this name? */
+static int dir_has_file(const char *dir, const char *name) {
     char path[1200];
     size_t n = strlen(dir);
     const char *sep =
         (n > 0 && (dir[n - 1] == '\\' || dir[n - 1] == '/')) ? "" : "\\";
-    if (snprintf(path, sizeof path, "%s%smodel_weights.safetensors",
-                 dir, sep) >= (int)sizeof path)
+    if (snprintf(path, sizeof path, "%s%s%s", dir, sep, name) >=
+        (int)sizeof path)
         return 0;
-    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+    DWORD attr = GetFileAttributesA(path);
+    return attr != INVALID_FILE_ATTRIBUTES &&
+           !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/* The engine's loader (eagleear-c core/model.c) takes its
+ * weights from model_weights.safetensors, or any *.safetensors
+ * in the folder, and also requires a tokenizer file whose name
+ * ends in tokenizer.model. The probe checks exactly what the
+ * loader will look for, so READY never promises a load that
+ * fails, and NO_MODEL names the file that is actually missing. */
+static int model_dir_missing(const char *dir, int *missing_weights,
+                             int *missing_tokenizer) {
+    int weights = dir_has_file(dir, "model_weights.safetensors");
+    if (!weights) {
+        char pat[1200];
+        size_t n = strlen(dir);
+        const char *sep =
+            (n > 0 && (dir[n - 1] == '\\' || dir[n - 1] == '/'))
+                ? "" : "\\";
+        if (snprintf(pat, sizeof pat, "%s%s*.safetensors", dir,
+                     sep) < (int)sizeof pat) {
+            WIN32_FIND_DATAA fd;
+            HANDLE h = FindFirstFileA(pat, &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                weights = 1;
+                FindClose(h);
+            }
+        }
+    }
+    *missing_weights = !weights;
+    /* The loader's tokenizer lookup is also a suffix match (any
+     * name ending in tokenizer.model), so check both ways. */
+    int tokenizer = dir_has_file(dir, "tokenizer.model");
+    if (!tokenizer) {
+        char pat[1200];
+        size_t n = strlen(dir);
+        const char *sep =
+            (n > 0 && (dir[n - 1] == '\\' || dir[n - 1] == '/'))
+                ? "" : "\\";
+        if (snprintf(pat, sizeof pat, "%s%s*tokenizer.model", dir,
+                     sep) < (int)sizeof pat) {
+            WIN32_FIND_DATAA fd;
+            HANDLE h = FindFirstFileA(pat, &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                tokenizer = 1;
+                FindClose(h);
+            }
+        }
+    }
+    *missing_tokenizer = !tokenizer;
+    return *missing_weights || *missing_tokenizer;
+}
+
+/* The app executable's directory (ANSI, matching the engine's
+ * own path handling), or "" when it cannot be determined. */
+static void exe_dir_a(char *buf, size_t cap) {
+    char full[1024];
+    DWORD n = GetModuleFileNameA(NULL, full, (DWORD)sizeof full);
+    if (n == 0 || n >= sizeof full) {
+        if (cap) buf[0] = '\0';
+        return;
+    }
+    char *slash = strrchr(full, '\\');
+    if (slash) *slash = '\0';
+    else full[0] = '\0';
+    snprintf(buf, cap, "%s", full);
 }
 
 static DWORD WINAPI voice_worker(void *unused) {
@@ -167,15 +266,59 @@ static DWORD WINAPI voice_worker(void *unused) {
     char err[512];
     char model_dir[1024];
     model_dir[0] = '\0';
-    g_ee.resolve_model_dir(g_model_arg[0] ? g_model_arg : NULL,
-                           model_dir, (int)sizeof model_dir);
+    int configured = g_model_arg[0] != '\0';
+    int missing_weights = 1, missing_tokenizer = 1;
+    int model_missing;
+
+    /* Choose the model directory. A configured voice_model wins
+     * outright. Otherwise the folder beside the app is tried
+     * first: the engine's own default (models\parakeet-tdt-
+     * 0.6b-v2) is relative to the process working directory,
+     * which is not always the app folder (a shortcut's Start in,
+     * a scheduled launch), and a model correctly placed beside
+     * the app must be found regardless. Only when the beside-
+     * the-app folder holds no complete model does the engine's
+     * own resolution run (EAGLE_EAR_MODEL / PARAKEET_MODEL,
+     * eagle-ear-model.txt beside the exe, then its default). */
+    if (configured) {
+        snprintf(model_dir, sizeof model_dir, "%s", g_model_arg);
+        model_missing = model_dir_missing(model_dir,
+                                          &missing_weights,
+                                          &missing_tokenizer);
+    } else {
+        char edir[1024], candidate[1200];
+        exe_dir_a(edir, sizeof edir);
+        if (edir[0])
+            snprintf(candidate, sizeof candidate,
+                     "%s\\models\\parakeet-tdt-0.6b-v2", edir);
+        else
+            candidate[0] = '\0';
+        if (candidate[0] &&
+            !model_dir_missing(candidate, &missing_weights,
+                               &missing_tokenizer)) {
+            snprintf(model_dir, sizeof model_dir, "%s", candidate);
+            model_missing = 0;
+        } else {
+            g_ee.resolve_model_dir(NULL, model_dir,
+                                   (int)sizeof model_dir);
+            model_missing = model_dir_missing(model_dir,
+                                              &missing_weights,
+                                              &missing_tokenizer);
+        }
+    }
+    snprintf(g_model_dir, sizeof g_model_dir, "%s", model_dir);
 
     /* Startup probe: model first (its absence is the common case),
      * then a microphone open/close. The engine itself stays closed
      * until the first dictation. */
-    int model_ok = model_dir[0] && model_dir_has_weights(model_dir);
+    int model_ok = model_dir[0] && !model_missing;
+    char model_detail[1400];
+    model_detail[0] = '\0';
     if (!model_ok) {
-        post_status(VOICE_NO_MODEL, NULL);
+        voice_text_model_detail(configured, model_dir,
+                                missing_weights, missing_tokenizer,
+                                model_detail, sizeof model_detail);
+        post_status(VOICE_NO_MODEL, model_detail);
     } else {
         err[0] = '\0';
         ee_mic *probe = g_ee.mic_open(err, (int)sizeof err);
@@ -200,7 +343,8 @@ static DWORD WINAPI voice_worker(void *unused) {
 
         if (cmd == CMD_START && !listening) {
             if (!model_ok) {
-                post_status(VOICE_NO_MODEL, NULL);
+                post_status(VOICE_NO_MODEL,
+                            model_detail[0] ? model_detail : NULL);
             } else if (!engine) {
                 err[0] = '\0';
                 engine = g_ee.open(model_dir, 0, err, (int)sizeof err);
@@ -220,20 +364,33 @@ static DWORD WINAPI voice_worker(void *unused) {
                     dict = g_ee.dictation_new(engine, voice_on_event,
                                               NULL);
                 }
-                err[0] = '\0';
-                mic = dict ? g_ee.mic_open(err, (int)sizeof err) : NULL;
-                if (!mic) {
-                    post_status(VOICE_NO_MIC,
-                                err[0] ? err
-                                       : "No microphone is available.");
-                } else if (g_ee.mic_start(mic) != 0) {
-                    g_ee.mic_close(mic);
-                    mic = NULL;
-                    post_status(VOICE_NO_MIC,
-                                "The microphone could not be started.");
+                if (!dict) {
+                    /* The engine opened but dictation would not
+                     * start: not a microphone problem, and the
+                     * report must not call it one. */
+                    post_status(VOICE_READY,
+                                "The speech engine loaded the model "
+                                "but could not start a dictation "
+                                "session. Restart the app and try "
+                                "again.");
                 } else {
-                    listening = 1;
-                    post_status(VOICE_LISTENING, NULL);
+                    err[0] = '\0';
+                    mic = g_ee.mic_open(err, (int)sizeof err);
+                    if (!mic) {
+                        post_status(VOICE_NO_MIC,
+                                    err[0] ? err
+                                           : "No microphone is "
+                                             "available.");
+                    } else if (g_ee.mic_start(mic) != 0) {
+                        g_ee.mic_close(mic);
+                        mic = NULL;
+                        post_status(VOICE_NO_MIC,
+                                    "The microphone could not be "
+                                    "started.");
+                    } else {
+                        listening = 1;
+                        post_status(VOICE_LISTENING, NULL);
+                    }
                 }
             }
         } else if (cmd == CMD_STOP && listening) {
@@ -280,33 +437,83 @@ static int load_fn(HMODULE dll, const char *name, void *out) {
     return 1;
 }
 
+/* Load eagle_ear.dll and resolve the entry points the module
+ * uses. Failure is staged into g_dll_stage (voice_text.h): not
+ * found, present but unloadable, or loaded but missing an
+ * export are three different problems with three different
+ * remedies, and voice_init reports them differently. The path
+ * checked for a bare file name is the one beside the app
+ * executable, the documented placement. */
 static int load_eagle_ear(const char *dll_name_utf8) {
     wchar_t wide[1024];
     if (MultiByteToWideChar(CP_UTF8, 0, dll_name_utf8, -1, wide,
                             (int)(sizeof wide / sizeof wide[0])) <= 0)
         return 0;
+
+    /* The checked path: the name itself when it carries a path,
+     * otherwise the name beside the app executable. */
+    wchar_t checked[1024];
+    if (wcschr(wide, L'\\') || wcschr(wide, L'/') ||
+        wcschr(wide, L':')) {
+        wcsncpy(checked, wide, 1023);
+        checked[1023] = L'\0';
+    } else {
+        wchar_t exe[1024];
+        DWORD n = GetModuleFileNameW(NULL, exe,
+                                     (DWORD)(sizeof exe /
+                                             sizeof exe[0]));
+        wchar_t *slash = (n > 0) ? wcsrchr(exe, L'\\') : NULL;
+        if (slash) {
+            slash[1] = L'\0';
+            _snwprintf(checked, 1024, L"%s%s", exe, wide);
+            checked[1023] = L'\0';
+        } else {
+            wcsncpy(checked, wide, 1023);
+            checked[1023] = L'\0';
+        }
+    }
+    WideCharToMultiByte(CP_UTF8, 0, checked, -1, g_dll_path,
+                        (int)sizeof g_dll_path, NULL, NULL);
+    int present =
+        GetFileAttributesW(checked) != INVALID_FILE_ATTRIBUTES;
+
+    g_dll_stage = VOICE_DLL_OK;
+    g_dll_error = 0;
+    g_missing_export = NULL;
     g_dll = LoadLibraryW(wide);
-    if (!g_dll) return 0;
-    int ok =
-        load_fn(g_dll, "ee_resolve_model_dir", &g_ee.resolve_model_dir) &&
-        load_fn(g_dll, "ee_open", &g_ee.open) &&
-        load_fn(g_dll, "ee_close", &g_ee.close) &&
-        load_fn(g_dll, "ee_warm", &g_ee.warm) &&
-        load_fn(g_dll, "ee_dictation_new", &g_ee.dictation_new) &&
-        load_fn(g_dll, "ee_dictation_push", &g_ee.dictation_push) &&
-        load_fn(g_dll, "ee_dictation_step", &g_ee.dictation_step) &&
-        load_fn(g_dll, "ee_dictation_stop", &g_ee.dictation_stop) &&
-        load_fn(g_dll, "ee_dictation_free", &g_ee.dictation_free) &&
-        load_fn(g_dll, "ee_mic_open", &g_ee.mic_open) &&
-        load_fn(g_dll, "ee_mic_start", &g_ee.mic_start) &&
-        load_fn(g_dll, "ee_mic_read", &g_ee.mic_read) &&
-        load_fn(g_dll, "ee_mic_stop", &g_ee.mic_stop) &&
-        load_fn(g_dll, "ee_mic_close", &g_ee.mic_close);
-    if (!ok) {
-        FreeLibrary(g_dll);
-        g_dll = NULL;
-        memset(&g_ee, 0, sizeof g_ee);
+    if (!g_dll) {
+        g_dll_error = GetLastError();
+        g_dll_stage = (present ||
+                       g_dll_error == ERROR_BAD_EXE_FORMAT)
+                          ? VOICE_DLL_LOAD_FAILED
+                          : VOICE_DLL_NOT_FOUND;
         return 0;
+    }
+    const struct { const char *name; void *slot; } exports[] = {
+        { "ee_resolve_model_dir", &g_ee.resolve_model_dir },
+        { "ee_open", &g_ee.open },
+        { "ee_close", &g_ee.close },
+        { "ee_warm", &g_ee.warm },
+        { "ee_dictation_new", &g_ee.dictation_new },
+        { "ee_dictation_push", &g_ee.dictation_push },
+        { "ee_dictation_step", &g_ee.dictation_step },
+        { "ee_dictation_stop", &g_ee.dictation_stop },
+        { "ee_dictation_free", &g_ee.dictation_free },
+        { "ee_mic_open", &g_ee.mic_open },
+        { "ee_mic_start", &g_ee.mic_start },
+        { "ee_mic_read", &g_ee.mic_read },
+        { "ee_mic_stop", &g_ee.mic_stop },
+        { "ee_mic_close", &g_ee.mic_close },
+    };
+    for (size_t i = 0; i < sizeof exports / sizeof exports[0]; i++) {
+        if (!load_fn(g_dll, exports[i].name, exports[i].slot)) {
+            g_missing_export = exports[i].name;
+            g_dll_stage = VOICE_DLL_INCOMPLETE;
+            FreeLibrary(g_dll);
+            g_dll = NULL;
+            memset(&g_ee, 0, sizeof g_ee);
+            return 0;
+        }
     }
     return 1;
 }
@@ -329,14 +536,23 @@ int voice_init(HWND notify) {
         dll_name = dll_buf;
 
     if (!load_eagle_ear(dll_name)) {
-        post_status(VOICE_ABSENT, NULL);
+        char detail[1400];
+        post_status(VOICE_ABSENT,
+                    voice_text_dll_detail(g_dll_stage, g_dll_path,
+                                          g_missing_export,
+                                          g_dll_error, detail,
+                                          sizeof detail));
         return 0;
     }
     g_wake_event = CreateEvent(NULL, FALSE, FALSE, NULL);
     if (!g_wake_event) {
         FreeLibrary(g_dll);
         g_dll = NULL;
-        post_status(VOICE_ABSENT, NULL);
+        post_status(VOICE_ABSENT,
+                    "Voice could not start its worker (an event "
+                    "handle could not be created). Restart the "
+                    "app; if it persists, the PC may be low on "
+                    "resources.");
         return 0;
     }
     g_thread = CreateThread(NULL, 0, voice_worker, NULL, 0, NULL);
@@ -345,7 +561,10 @@ int voice_init(HWND notify) {
         g_wake_event = NULL;
         FreeLibrary(g_dll);
         g_dll = NULL;
-        post_status(VOICE_ABSENT, NULL);
+        post_status(VOICE_ABSENT,
+                    "Voice could not start its worker thread. "
+                    "Restart the app; if it persists, the PC may "
+                    "be low on resources.");
         return 0;
     }
     return 1;
@@ -373,10 +592,9 @@ void voice_shutdown(void) {
 
 void voice_start_dictation(void) {
     if (!g_thread) {
-        /* Absent: re-post the status so the window can card why. */
-        if (g_notify)
-            PostMessage(g_notify, WM_VOICE_STATUS,
-                        (WPARAM)voice_status(), 0);
+        /* Absent: re-post the status, with its specific failure
+         * line, so the window can card why. */
+        post_status(voice_status(), voice_status_detail());
         return;
     }
     if (voice_status() == VOICE_LISTENING) return;
@@ -395,26 +613,38 @@ VoiceStatus voice_status(void) {
     return (VoiceStatus)g_status;
 }
 
+const char *voice_status_detail(void) {
+    const char *d = g_detail_buf[g_detail_idx];
+    return d[0] ? d : NULL;
+}
+
+const char *voice_model_dir(void) {
+    return g_model_dir;
+}
+
 const char *voice_status_text(VoiceStatus status) {
     switch (status) {
     case VOICE_ABSENT:
-        return "Voice is off: eagle_ear.dll was not found. Put "
-               "eagle_ear.dll beside the app, or set voice_dll in "
-               "tether-app.conf, to enable dictation.";
+        return "Voice is off: eagle_ear.dll could not be loaded. "
+               "Put eagle_ear.dll beside the app, or set voice_dll "
+               "in tether-app.conf, to enable dictation.";
     case VOICE_NO_MODEL:
         return "Voice is off: the Eagle Ear speech model was not "
-               "found. Place the model in "
-               "models\\parakeet-tdt-0.6b-v2, or set voice_model in "
-               "tether-app.conf.";
+               "found. Put the Parakeet model files "
+               "(model_weights.safetensors and tokenizer.model) "
+               "in models\\parakeet-tdt-0.6b-v2 beside the app, or "
+               "set voice_model in tether-app.conf.";
     case VOICE_NO_MIC:
         return "Voice is off: no microphone is available. Connect "
                "a microphone and try the Mic button again.";
     case VOICE_LISTENING:
         return "Listening. Speak now; your words land in the input "
-               "box and nothing is sent until you press Send.";
+               "box and nothing is sent until you press Send. "
+               "Click Mic again to stop.";
     case VOICE_READY:
     default:
-        return "Voice is ready. Press the Mic button or "
-               "Ctrl+Alt+Space and speak.";
+        return "Voice is ready. Click the Mic button or press "
+               "Ctrl+Alt+Space to start dictation; click again "
+               "to stop.";
     }
 }

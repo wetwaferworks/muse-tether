@@ -1029,7 +1029,7 @@ depends on it, the row says so.
 2. In OpenBot: dictation is offered in its chat input and in Ask
    about the screen.
 3. Tether state: **have it.** Eagle Ear C behind app/voice.c:
-   push-to-talk, live partial preview, final phrase into the
+   click-toggle dictation, live partial preview, final phrase into the
    input (dictation never sends on its own), wake-word commands
    announced as cards before running (docs/BUILD-OUT.md section
    6).
