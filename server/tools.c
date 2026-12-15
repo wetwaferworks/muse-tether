@@ -390,8 +390,10 @@ int tether_tool_call(TetherConfig *cfg, const char *origin,
      * browser.c, which carries their gate subjects, takeover
      * discipline, and journal summaries. Their result texts are
      * audited fact lines (state, profile names, and URLs, which
-     * are also the calls' arguments); page content is never
-     * returned (the CDP layer reports not-landed). */
+     * are also the calls' arguments); browser_inspect returns a
+     * bounded live snapshot through the CDP layer (title, URL,
+     * ready state, text excerpt, interactive elements), never a
+     * full page dump. */
     {
         int brc = tether_browser_tool_call(cfg, origin, name, args,
                                            text_out, summary,
