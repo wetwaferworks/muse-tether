@@ -1,0 +1,14 @@
+/* app.rc - Muse Tether application resources.
+ *
+ * The application icon, and nothing else for now. The resource id
+ * below must match MT_APP_ICON_RES_ID in tray.h: the window class
+ * (app/main.c) and the tray icon (app/tray.c) both load the icon by
+ * that id, so replacing app.ico beside this file and rebuilding is
+ * the ONLY step needed to change the icon everywhere the app
+ * appears (taskbar button, window class icon, system tray).
+ *
+ * The icon file is referenced by its bare name; both build paths
+ * put this directory on the resource compiler's include path
+ * (CMakeLists.txt target_include_directories, and -I app in
+ * tests/build-check.sh's windres call). */
+101 ICON "app.ico"

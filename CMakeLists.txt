@@ -79,7 +79,30 @@ endif()
 if(WIN32)
     # The Tether app: native Win32, Direct2D + DirectWrite through the
     # house draw layer (app/draw.h, app/draw_d2d.c).
+    # The resource compiler must match the C compiler's flavor.
+    # The MinGW toolchain file (cmake/mingw-w64-toolchain.cmake)
+    # names the windres beside the C compiler; this is the second
+    # net for a cache the platform already filled with its bare
+    # "windres" fallback (which the -win32 / -posix driver
+    # suffixes cause, and which is not on PATH in the bench
+    # toolroot arrangement): if the cached value is exactly that
+    # fallback and a sibling windres exists, use the sibling. An
+    # explicit -DCMAKE_RC_COMPILER with any other value, and MSVC
+    # (rc.exe), are untouched.
+    if(MINGW AND DEFINED CACHE{CMAKE_RC_COMPILER}
+            AND "$CACHE{CMAKE_RC_COMPILER}" STREQUAL "windres")
+        get_filename_component(_mt_cc_dir "${CMAKE_C_COMPILER}" DIRECTORY)
+        get_filename_component(_mt_cc_name "${CMAKE_C_COMPILER}" NAME)
+        string(REGEX REPLACE "-gcc.*$" "-windres" _mt_windres "${_mt_cc_name}")
+        if(EXISTS "${_mt_cc_dir}/${_mt_windres}")
+            set(CMAKE_RC_COMPILER "${_mt_cc_dir}/${_mt_windres}"
+                CACHE FILEPATH "Resource compiler (beside the C compiler)"
+                FORCE)
+        endif()
+    endif()
+    enable_language(RC)
     add_executable(muse-tether-app WIN32
+        app/app.rc
         app/main.c
         app/tether.c
         app/update.c
@@ -102,6 +125,11 @@ if(WIN32)
         app/draw_d2d.c
         server/json.c
         server/core.c)
+    # app/ on the include path so app.rc finds app.ico by its bare
+    # name under both resource compilers (rc.exe and windres); the
+    # C sources are unaffected (they include by basename already).
+    target_include_directories(muse-tether-app PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/app)
     # user32/gdi32 are in MSVC's default library set but not in
     # MinGW's: name them, so the MinGW build links like the MSVC
     # one. -municode is MinGW-only (the app entry is wWinMain);

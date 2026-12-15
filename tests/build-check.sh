@@ -268,8 +268,16 @@ else
 fi
 
 echo "== app, Windows cross-compile =="
-if "$MG" -std=c17 -Wall -Wextra -O2 -mwindows -municode \
+# The application icon resource (app/app.rc) compiles in with
+# windres, the toolroot flavor beside the MinGW driver when there
+# is one, else the PATH name. -I app lets the .rc name app.ico
+# bare, the same arrangement as the CMake build.
+WR="$(dirname "$MG")/x86_64-w64-mingw32-windres"
+if [ ! -x "$WR" ]; then WR="x86_64-w64-mingw32-windres"; fi
+if "$WR" -I app -O coff -o build/app-res.o app/app.rc \
+        && "$MG" -std=c17 -Wall -Wextra -O2 -mwindows -municode \
         -o build/muse-tether-app.exe \
+        build/app-res.o \
         app/main.c app/tether.c app/update.c app/config.c app/agent.c \
         app/remote.c \
         app/session.c app/image.c app/panels.c app/perms.c \
