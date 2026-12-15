@@ -197,6 +197,38 @@ static int dir_has_file(const char *dir, const char *name) {
            !(attr & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+/* Does dir hold a regular file whose name matches the given
+ * FindFirstFile pattern? Directory entries whose names match
+ * are skipped, and the scan continues past them: a folder named
+ * fake.safetensors is not weights, and its presence must not
+ * hide a real file behind it either. This is the same rule
+ * app/settings.c's first-run probe applies (its
+ * dir_has_file_ending), so the two probes cannot disagree
+ * about a folder. */
+static int dir_has_matching_file(const char *dir,
+                                 const char *pattern) {
+    char pat[1200];
+    size_t n = strlen(dir);
+    const char *sep =
+        (n > 0 && (dir[n - 1] == '\\' || dir[n - 1] == '/'))
+            ? "" : "\\";
+    if (snprintf(pat, sizeof pat, "%s%s%s", dir, sep, pattern) >=
+        (int)sizeof pat)
+        return 0;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int found = 0;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            found = 1;
+            break;
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return found;
+}
+
 /* The engine's loader (eagleear-c core/model.c) takes its
  * weights from model_weights.safetensors, or any *.safetensors
  * in the folder, and also requires a tokenizer file whose name
@@ -205,43 +237,13 @@ static int dir_has_file(const char *dir, const char *name) {
  * fails, and NO_MODEL names the file that is actually missing. */
 static int model_dir_missing(const char *dir, int *missing_weights,
                              int *missing_tokenizer) {
-    int weights = dir_has_file(dir, "model_weights.safetensors");
-    if (!weights) {
-        char pat[1200];
-        size_t n = strlen(dir);
-        const char *sep =
-            (n > 0 && (dir[n - 1] == '\\' || dir[n - 1] == '/'))
-                ? "" : "\\";
-        if (snprintf(pat, sizeof pat, "%s%s*.safetensors", dir,
-                     sep) < (int)sizeof pat) {
-            WIN32_FIND_DATAA fd;
-            HANDLE h = FindFirstFileA(pat, &fd);
-            if (h != INVALID_HANDLE_VALUE) {
-                weights = 1;
-                FindClose(h);
-            }
-        }
-    }
+    int weights = dir_has_file(dir, "model_weights.safetensors") ||
+                  dir_has_matching_file(dir, "*.safetensors");
     *missing_weights = !weights;
     /* The loader's tokenizer lookup is also a suffix match (any
      * name ending in tokenizer.model), so check both ways. */
-    int tokenizer = dir_has_file(dir, "tokenizer.model");
-    if (!tokenizer) {
-        char pat[1200];
-        size_t n = strlen(dir);
-        const char *sep =
-            (n > 0 && (dir[n - 1] == '\\' || dir[n - 1] == '/'))
-                ? "" : "\\";
-        if (snprintf(pat, sizeof pat, "%s%s*tokenizer.model", dir,
-                     sep) < (int)sizeof pat) {
-            WIN32_FIND_DATAA fd;
-            HANDLE h = FindFirstFileA(pat, &fd);
-            if (h != INVALID_HANDLE_VALUE) {
-                tokenizer = 1;
-                FindClose(h);
-            }
-        }
-    }
+    int tokenizer = dir_has_file(dir, "tokenizer.model") ||
+                    dir_has_matching_file(dir, "*tokenizer.model");
     *missing_tokenizer = !tokenizer;
     return *missing_weights || *missing_tokenizer;
 }
@@ -447,8 +449,18 @@ static int load_fn(HMODULE dll, const char *name, void *out) {
 static int load_eagle_ear(const char *dll_name_utf8) {
     wchar_t wide[1024];
     if (MultiByteToWideChar(CP_UTF8, 0, dll_name_utf8, -1, wide,
-                            (int)(sizeof wide / sizeof wide[0])) <= 0)
+                            (int)(sizeof wide / sizeof wide[0])) <= 0) {
+        /* The configured name cannot even be rendered as a wide
+         * path (an overlong voice_dll value). Stage it as the
+         * not-found it is, naming the configured name, instead of
+         * falling through with the stage still at its VOICE_DLL_OK
+         * initial value and g_dll_path holding the default name. */
+        g_dll_stage = VOICE_DLL_NOT_FOUND;
+        g_dll_error = 0;
+        g_missing_export = NULL;
+        snprintf(g_dll_path, sizeof g_dll_path, "%s", dll_name_utf8);
         return 0;
+    }
 
     /* The checked path: the name itself when it carries a path,
      * otherwise the name beside the app executable. */

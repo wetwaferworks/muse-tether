@@ -205,6 +205,10 @@ static void read_minimize_to_tray(void) {
 }
 static RECT g_tray_rect = {0};
 static int g_tray_rect_valid = 0;
+/* The tray-click gesture state (tray.h): a double-click arrives
+ * as UP, DBLCLK, UP, and the gesture model keeps the trailing UP
+ * from toggling the window the double-click just restored. */
+static MtTrayGesture g_tray_gesture;
 
 /* Conversation state. */
 static char g_session_id[64] = "";
@@ -3600,11 +3604,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case MT_TRAY_MESSAGE: {
             /* Phase 4 (U-13): tray icon callbacks. A click
              * restores a hidden or minimized window (to the rect
-             * it was minimized from) and hides a visible one; the
-             * decision itself is the bench-tested tray model. A
-             * double-click only ever restores. */
+             * it was minimized from) and hides a visible one; a
+             * double-click only ever restores. Both decisions go
+             * through the bench-tested gesture model (tray.h):
+             * a double-click arrives as UP, DBLCLK, UP, and the
+             * model spends the trailing UP as part of the same
+             * gesture instead of a second, separate click. */
             if (lp == WM_LBUTTONUP) {
-                int act = mt_tray_click_action(
+                int act = mt_tray_gesture_action(
+                    &g_tray_gesture, MT_TRAY_EVENT_UP,
                     IsWindowVisible(hwnd) != 0, IsIconic(hwnd) != 0);
                 if (act == MT_TRAY_ACT_RESTORE) window_restore();
                 else if (act == MT_TRAY_ACT_HIDE)
@@ -3612,8 +3620,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (lp == WM_LBUTTONDBLCLK) {
-                if (!IsWindowVisible(hwnd) || IsIconic(hwnd))
-                    window_restore();
+                int act = mt_tray_gesture_action(
+                    &g_tray_gesture, MT_TRAY_EVENT_DBLCLK,
+                    IsWindowVisible(hwnd) != 0, IsIconic(hwnd) != 0);
+                if (act == MT_TRAY_ACT_RESTORE) window_restore();
                 return 0;
             }
             if (lp == WM_RBUTTONUP) {

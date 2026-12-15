@@ -246,6 +246,57 @@ int main(void) {
     CHECK(mt_tray_click_action(0, 1) == MT_TRAY_ACT_RESTORE);
     CHECK(mt_tray_click_action(1, 1) == MT_TRAY_ACT_RESTORE);
     CHECK(mt_tray_click_action(1, 0) == MT_TRAY_ACT_HIDE);
+
+    /* The gesture around the decision: a double-click arrives
+     * as UP, DBLCLK, UP. Composed through the single-event
+     * decision alone, the trailing UP toggled the window the
+     * double-click had just restored straight back to hidden,
+     * so a double-click never actually restored anything. The
+     * gesture model spends the trailing UP. (States below are
+     * the window state at each delivery, as main.c passes
+     * them: earlier events in the gesture change later ones.) */
+    {
+        MtTrayGesture g = { 0 };
+        /* Hidden window, double-clicked: restores, and stays. */
+        CHECK(mt_tray_gesture_action(&g, MT_TRAY_EVENT_UP, 0, 0)
+              == MT_TRAY_ACT_RESTORE);
+        CHECK(mt_tray_gesture_action(&g, MT_TRAY_EVENT_DBLCLK, 1, 0)
+              == MT_TRAY_ACT_NONE);
+        CHECK(mt_tray_gesture_action(&g, MT_TRAY_EVENT_UP, 1, 0)
+              == MT_TRAY_ACT_NONE);
+        /* The suppression is spent: a later single click is a
+         * click again. */
+        CHECK(mt_tray_gesture_action(&g, MT_TRAY_EVENT_UP, 1, 0)
+              == MT_TRAY_ACT_HIDE);
+    }
+    {
+        MtTrayGesture g = { 0 };
+        /* Visible window, double-clicked: the first UP hides,
+         * the double-click restores, the trailing UP is spent,
+         * so the gesture ends with the window restored. */
+        CHECK(mt_tray_gesture_action(&g, MT_TRAY_EVENT_UP, 1, 0)
+              == MT_TRAY_ACT_HIDE);
+        CHECK(mt_tray_gesture_action(&g, MT_TRAY_EVENT_DBLCLK, 0, 0)
+              == MT_TRAY_ACT_RESTORE);
+        CHECK(mt_tray_gesture_action(&g, MT_TRAY_EVENT_UP, 1, 0)
+              == MT_TRAY_ACT_NONE);
+    }
+    {
+        MtTrayGesture g = { 0 };
+        /* Minimized window, double-clicked. */
+        CHECK(mt_tray_gesture_action(&g, MT_TRAY_EVENT_UP, 1, 1)
+              == MT_TRAY_ACT_RESTORE);
+        CHECK(mt_tray_gesture_action(&g, MT_TRAY_EVENT_DBLCLK, 1, 0)
+              == MT_TRAY_ACT_NONE);
+        CHECK(mt_tray_gesture_action(&g, MT_TRAY_EVENT_UP, 1, 0)
+              == MT_TRAY_ACT_NONE);
+        /* Two plain single clicks (no DBLCLK between) still
+         * toggle twice. */
+        CHECK(mt_tray_gesture_action(&g, MT_TRAY_EVENT_UP, 1, 0)
+              == MT_TRAY_ACT_HIDE);
+        CHECK(mt_tray_gesture_action(&g, MT_TRAY_EVENT_UP, 0, 0)
+              == MT_TRAY_ACT_RESTORE);
+    }
     CHECK(mt_tray_flag_on("on") == 1);
     CHECK(mt_tray_flag_on("ON") == 1);
     CHECK(mt_tray_flag_on("1") == 1);

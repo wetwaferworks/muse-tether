@@ -17,6 +17,26 @@ int mt_tray_click_action(int window_visible, int window_iconic) {
     return MT_TRAY_ACT_HIDE;
 }
 
+int mt_tray_gesture_action(MtTrayGesture *g, int event,
+                           int window_visible, int window_iconic) {
+    if (event == MT_TRAY_EVENT_DBLCLK) {
+        /* A double-click only ever restores. Arm the suppression
+         * whether or not this one restored: the UP that follows
+         * completes this gesture and is not a new click. */
+        if (g) g->suppress_up = 1;
+        if (!window_visible || window_iconic)
+            return MT_TRAY_ACT_RESTORE;
+        return MT_TRAY_ACT_NONE;
+    }
+    /* MT_TRAY_EVENT_UP (and anything else): the click decision,
+     * unless this UP is the second half of a double-click. */
+    if (g && g->suppress_up) {
+        g->suppress_up = 0;
+        return MT_TRAY_ACT_NONE;
+    }
+    return mt_tray_click_action(window_visible, window_iconic);
+}
+
 int mt_tray_flag_on(const char *value) {
     if (!value) return 0;
     /* Case-insensitive exact match against the on-spellings; the
