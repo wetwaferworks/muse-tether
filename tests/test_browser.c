@@ -7,8 +7,12 @@
  *  - URL validity (F-11 open's rule)
  *  - the tool layer in always-allow: status content, takeover
  *    pausing open/act, explicit resume restoring them, and the
- *    honest bench answers (unavailable / not-landed), never a
- *    fabricated page
+ *    honest bench answers when no DevTools endpoint answers
+ *    (unavailable / not-reached), never a fabricated page
+ *  - the CDP pure helpers: the RFC 6455 Sec-WebSocket-Accept
+ *    worked example (SHA-1 + base64) and endpoint resolution
+ *    (the live navigate/inspect/act round trip against a real
+ *    Chromium is tests/smoke-cdp.sh, through the server binary)
  *  - the tool layer in ask-first: every new subject fails closed
  *    and is recorded; a type call's text appears in neither the
  *    recorded subject, the summary, nor the result; an invalid
@@ -91,6 +95,11 @@ int main(void) {
     snprintf(cmd, sizeof cmd, "mkdir -p %s", g_home);
     if (system(cmd) != 0) { printf("FAIL: setup\n"); return 1; }
     setenv("MUSE_TETHER_HOME", g_home, 1);
+    /* Deterministic CDP state for the non-live sections: a dead
+     * endpoint, so open/act reach their honest no-endpoint
+     * answers even on a bench where a browser happens to be
+     * listening on the default port. */
+    setenv("MUSE_TETHER_CDP_ADDR", "127.0.0.1:9", 1);
     snprintf(g_requests, sizeof g_requests, "%s/permission-requests.log", g_home);
 
     /* ---- F-12 pure logic ---- */
@@ -128,6 +137,34 @@ int main(void) {
     check(!tether_browser_url_valid("javascript:alert(1)"), "URL: javascript refused");
     check(!tether_browser_url_valid("https://a.b/\"x\""), "URL: quote refused");
 
+    /* ---- CDP pure helpers ---- */
+    {
+        char acc[64];
+        check(tether_browser_ws_accept("dGhlIHNhbXBsZSBub25jZQ==",
+                                       acc, sizeof acc) == 1 &&
+              strcmp(acc, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") == 0,
+              "CDP ws accept matches the RFC 6455 worked example");
+        char host[128];
+        int port = 0;
+        tether_browser_cdp_addr(host, sizeof host, &port);
+        check(strcmp(host, "127.0.0.1") == 0 && port == 9,
+              "CDP addr: MUSE_TETHER_CDP_ADDR host:port resolves");
+        setenv("MUSE_TETHER_CDP_ADDR", "example.local", 1);
+        tether_browser_cdp_addr(host, sizeof host, &port);
+        check(strcmp(host, "example.local") == 0 && port == 9222,
+              "CDP addr: a bare host keeps the default port");
+        unsetenv("MUSE_TETHER_CDP_ADDR");
+        setenv("MUSE_TETHER_CDP_PORT", "19333", 1);
+        tether_browser_cdp_addr(host, sizeof host, &port);
+        check(strcmp(host, "127.0.0.1") == 0 && port == 19333,
+              "CDP addr: MUSE_TETHER_CDP_PORT overrides the port");
+        unsetenv("MUSE_TETHER_CDP_PORT");
+        tether_browser_cdp_addr(host, sizeof host, &port);
+        check(strcmp(host, "127.0.0.1") == 0 && port == 9222,
+              "CDP addr: defaults are 127.0.0.1:9222");
+        setenv("MUSE_TETHER_CDP_ADDR", "127.0.0.1:9", 1);
+    }
+
     /* ---- tool layer, always-allow ---- */
     tether_browser_reset_state();
     char *out = NULL, summary[512];
@@ -137,7 +174,9 @@ int main(void) {
     check(contains(out, "downloads_root: /tmp/dl-root"), "F-13 status names the downloads root");
     check(contains(out, "downloads_root_is_file_root: yes"), "F-13 status: root joined file roots");
     check(contains(out, "profile.work: /tmp/prof-work"), "F-12 status lists profiles");
-    check(contains(out, "actuation: devtools-not-landed"), "status states the actuation limit plainly");
+    check(contains(out, "actuation: devtools-cdp"), "status names the CDP actuation layer");
+    check(contains(out, "cdp_endpoint: 127.0.0.1:9"), "status names the configured CDP endpoint");
+    check(contains(out, "cdp_connected: no"), "status: no CDP session before any open");
     free(out);
 
     rc = call(&cfg, "browser_open",
@@ -182,8 +221,8 @@ int main(void) {
     rc = call(&cfg, "browser_act",
               "{\"action\":\"click\",\"selector\":\"#login\"}",
               &out, summary, sizeof summary);
-    check(rc == 1 && contains(out, "DevTools actuation layer is not landed"),
-          "F-11 act after resume: honest not-landed, no action claimed");
+    check(rc == 1 && contains(out, "no DevTools endpoint answered"),
+          "F-11 act after resume, dead endpoint: honest refusal, no action claimed");
     free(out);
     rc = call(&cfg, "browser_inspect", "{}", &out, summary, sizeof summary);
     check(rc == 1 && contains(out, "no page has been opened"),
@@ -253,6 +292,24 @@ int main(void) {
         if (contains(lines[i], "no embedded renderer")) saw_content_note = 1;
     check(saw_content_note, "U-07 panel states it shows state, not a web view");
     free(out);
+
+    /* U-07 parse of the CDP connection line. */
+    {
+        MtBrowserState st2;
+        check(mt_browser_state_parse(
+                  "browser: open\nurl: http://a.b/\nprofile: (default)\n"
+                  "takeover: inactive\ncdp_connected: yes\n"
+                  "downloads_root: /tmp/dl-root\n"
+                  "downloads_root_is_file_root: yes\n", &st2) == 1 &&
+              st2.cdp_connected == 1,
+              "U-07 parse carries the CDP connection state");
+        char lines2[MT_BROWSER_MAX_LINES][MT_BROWSER_LINE_MAX];
+        int n2 = mt_browser_format_lines(&st2, lines2, MT_BROWSER_MAX_LINES);
+        int saw_cdp = 0;
+        for (int i = 0; i < n2; i++)
+            if (contains(lines2[i], "DevTools: connected (CDP)")) saw_cdp = 1;
+        check(saw_cdp, "U-07 format shows the live DevTools session");
+    }
 
     MtBrowserPanel panel;
     mt_browser_panel_init(&panel);
