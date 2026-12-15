@@ -590,14 +590,18 @@ int tether_glob_match(const char *pattern, const char *text,
     const char *star_p = NULL, *star_t = NULL;
     const char *p = pattern, *t = text;
     while (*t) {
-        if (*p == '\0') return full ? 0 : 1;
         if (*p == '*') {
             star_p = ++p;
             star_t = t;
-        } else if (*p == '?' || ch_eq(*p, *t, ci)) {
+        } else if (*p == '?' || (*p && ch_eq(*p, *t, ci))) {
             p++;
             t++;
+        } else if (*p == '\0' && !full) {
+            return 1; /* prefix mode: the pattern matched */
         } else if (star_p) {
+            /* Includes the full-mode *p == '\0' case: the star
+             * may still have text to give back so the pattern's
+             * tail can land exactly on the end. */
             p = star_p;
             t = ++star_t;
         } else {
@@ -1516,6 +1520,98 @@ int tether_tool_move_file(TetherConfig *cfg, const char *origin,
 
 /* ---------------- make_dir ---------------- */
 
+/* Confinement for a path whose tail may not exist yet (make_dir
+ * with parents): tether_confine_path canonicalizes through the
+ * parent, so it cannot speak for a chain of missing directories.
+ * This variant canonicalizes the longest EXISTING ancestor,
+ * confines that, and re-joins the remaining components
+ * lexically. A "." or ".." component in the non-existing tail
+ * is refused outright: the tail may only descend from the
+ * confined ancestor, never climb out of it. The existing part
+ * is fully canonicalized, so no link in it is followed either. */
+static int confine_for_create_or_explain(TetherConfig *cfg,
+                                         const char *path,
+                                         const char *tool, StrBuf *out,
+                                         char *canon, size_t canon_len) {
+    if (!path || !*path) {
+        sb_printf(out, "%s: missing required argument 'path'.", tool);
+        return 0;
+    }
+    if (cfg->file_root_count == 0) {
+        sb_printf(out,
+                  "%s: no file roots are configured on this machine, so the "
+                  "file tools refuse every call. The owner can add file_root "
+                  "lines to tether.conf in the Muse Tether data directory.",
+                  tool);
+        return 0;
+    }
+#ifdef _WIN32
+    const char sep = '\\';
+#else
+    const char sep = '/';
+#endif
+    char work[TETHER_PATH_MAX];
+    char tail[TETHER_PATH_MAX];
+    tail[0] = '\0';
+    if (snprintf(work, sizeof work, "%s", path) >= (int)sizeof work) {
+        sb_printf(out, "%s: '%s' is too long to confine.", tool, path);
+        return 0;
+    }
+    char acanon[TETHER_PATH_MAX];
+    for (;;) {
+        if (tether_canonicalize(work, acanon, sizeof acanon)) break;
+        const char *slash = strrchr(work, sep);
+#ifdef _WIN32
+        if (!slash) slash = strrchr(work, '/');
+#endif
+        if (!slash || slash == work) {
+            sb_printf(out,
+                      "%s: '%s' is outside the configured file roots. "
+                      "The file tools may only touch paths inside a "
+                      "file_root from tether.conf.", tool, path);
+            return 0;
+        }
+        const char *comp = slash + 1;
+        if (strcmp(comp, "..") == 0 || strcmp(comp, ".") == 0) {
+            sb_printf(out,
+                      "%s: '%s' climbs through '%s' in a part of the "
+                      "path that does not exist yet; refusing to "
+                      "resolve it.", tool, path, comp);
+            return 0;
+        }
+        char ntail[TETHER_PATH_MAX];
+        if (tail[0]) {
+            if (snprintf(ntail, sizeof ntail, "%s%c%s", comp, sep, tail) >=
+                (int)sizeof ntail)
+                return 0;
+        } else {
+            if (snprintf(ntail, sizeof ntail, "%s", comp) >=
+                (int)sizeof ntail)
+                return 0;
+        }
+        snprintf(tail, sizeof tail, "%s", ntail);
+        size_t cut = (size_t)(slash - work);
+        if (cut == 0) cut = 1; /* "/leaf": the ancestor is "/" */
+        work[cut] = '\0';
+    }
+    if (!root_containing(cfg, acanon)) {
+        sb_printf(out,
+                  "%s: '%s' is outside the configured file roots. The "
+                  "file tools may only touch paths inside a file_root "
+                  "from tether.conf.", tool, path);
+        return 0;
+    }
+    if (tail[0]) {
+        if (snprintf(canon, canon_len, "%s%c%s", acanon, sep, tail) >=
+            (int)canon_len)
+            return 0;
+    } else {
+        if (snprintf(canon, canon_len, "%s", acanon) >= (int)canon_len)
+            return 0;
+    }
+    return 1;
+}
+
 static int mkdir_one(const char *path) {
 #ifdef _WIN32
     if (CreateDirectoryA(path, NULL)) return 0;
@@ -1529,10 +1625,18 @@ static int mkdir_one(const char *path) {
 int tether_tool_make_dir(TetherConfig *cfg, const char *origin,
                          const Json *args, StrBuf *out,
                          char *summary, size_t summary_len) {
+    int parents = json_get_bool(args, "parents", 0);
     char canon[TETHER_PATH_MAX];
-    if (!confine_named_or_explain(cfg, args, "path", "make_dir",
-                                  out, canon, sizeof canon))
-        return 1;
+    if (parents) {
+        const char *path = json_get_string(args, "path", NULL);
+        if (!confine_for_create_or_explain(cfg, path, "make_dir", out,
+                                           canon, sizeof canon))
+            return 1;
+    } else {
+        if (!confine_named_or_explain(cfg, args, "path", "make_dir",
+                                      out, canon, sizeof canon))
+            return 1;
+    }
     if (summary) tether_oneline(summary, summary_len, canon, 160);
     char subject[TETHER_PATH_MAX + 32];
     snprintf(subject, sizeof subject, "make_dir %s", canon);
@@ -1549,7 +1653,6 @@ int tether_tool_make_dir(TetherConfig *cfg, const char *origin,
                   canon);
         return 1;
     }
-    int parents = json_get_bool(args, "parents", 0);
     if (parents) {
         /* Create each prefix of the (already confined, already
          * canonical) path in turn. */
