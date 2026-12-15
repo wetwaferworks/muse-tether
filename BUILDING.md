@@ -382,14 +382,19 @@ The same checklist lives permanently in Settings.
 ### Voice
 
 The **Mic** button at the left of the input box (the Stop button
-keeps the right while an agent turn runs) toggles push-to-talk
-dictation, as does **Ctrl+Alt+Space** while the window is focused.
-Speech comes from the Eagle Ear engine (`eagle_ear.dll`, loaded at
-runtime; model and wake word are the `voice_dll`, `voice_model`,
-and `voice_wake` keys in `tether-app.conf`). The button reads
+keeps the right while an agent turn runs) toggles dictation, as
+does **Ctrl+Alt+Space** while the window is focused. It is a
+click toggle, not push-to-talk: one click starts listening, the
+next click stops, and nothing needs to be held down. Speech comes
+from the Eagle Ear engine (`eagle_ear.dll`, loaded at runtime;
+model and wake word are the `voice_dll`, `voice_model`, and
+`voice_wake` keys in `tether-app.conf`). The button reads
 **Listening...** while dictation runs and **Voice off** when voice
-is unavailable; a status card says why in plain words (no DLL, no
-model, or no microphone) and nothing is ever downloaded. Dictated
+is unavailable; a status card says why in plain words, naming the
+stage that failed (the DLL was not found, would not load, or is
+an incomplete build; which model folder was checked and which
+file it lacks; or the microphone's own error) and nothing is ever
+downloaded. Dictated
 text lands in the input box as a live preview over your existing
 text and is committed when the phrase finishes; dictation never
 sends on its own. Phrases beginning with the wake word (default
@@ -398,6 +403,25 @@ disconnect", "tether run <tool>", "tether check for updates",
 "tether send", and "tether stop". The window announces each
 command as a card before running it. For "tether run shell exec"
 the command is the current input-box text.
+
+Placing the DLL and the model (neither is in this repository;
+the app downloads nothing):
+
+- Put `eagle_ear.dll` beside the app executable (or name its
+  path with the `voice_dll` key). The DLL comes from an
+  eagleear-c build (`bin\eagle_ear.dll`); it imports only
+  Windows system DLLs, so nothing else travels with it.
+- The model is NVIDIA's Parakeet TDT 0.6B v2 (CC-BY-4.0),
+  converted to a folder holding `model_weights.safetensors`
+  (any `*.safetensors` is accepted) and a SentencePiece file
+  whose name ends in `tokenizer.model`. Put that folder at
+  `models\parakeet-tdt-0.6b-v2` beside the app; the app checks
+  there directly, whatever the working directory is. The other
+  accepted locations, in the engine's own order after a
+  `voice_model` setting: the `EAGLE_EAR_MODEL` or
+  `PARAKEET_MODEL` environment variable, the folder named by
+  the first line of `eagle-ear-model.txt` beside the app, then
+  `models\parakeet-tdt-0.6b-v2` under the working directory.
 
 ### Self-update (developer installs)
 

@@ -190,10 +190,12 @@ int  mt_session_append(const char *id, const char *role,
   a worker thread that runs the mic loop and the dictation calls and
   posts events to the window.
 - Surface:
-  - Push-to-talk: a Mic button in the input area (and Ctrl+Alt+Space
-    while the window is focused) starts dictation; live PARTIAL text
-    previews in the input box; the FINAL phrase replaces it. The user
-    still presses Send: dictation never sends on its own.
+  - Dictation toggle: a Mic button in the input area (and
+    Ctrl+Alt+Space while the window is focused) starts dictation,
+    and the same click again stops it; it is a click toggle, not
+    push-to-talk (nothing is held). Live PARTIAL text previews in
+    the input box; the FINAL phrase replaces it. The user still
+    presses Send: dictation never sends on its own.
   - Voice commands: a small grammar matched on the final phrase,
     only when the phrase begins with the wake phrase "tether"
     (config `voice_wake`, default `tether`): "tether connect",
@@ -202,10 +204,24 @@ int  mt_session_append(const char *id, const char *role,
     "tether send" (sends the current input text), "tether stop".
     A matched command is announced as a card before it runs.
     Unmatched phrases are dictation, never commands.
-  - Degradation: no DLL, no model (ee_resolve_model_dir finds
-    nothing), or no microphone each produce one plain status card
-    naming what is missing and the remedy; nothing crashes and the
-    rest of the app is unaffected.
+  - Degradation: no DLL, no model, or no microphone each produce
+    one plain status card naming what is missing and the remedy;
+    nothing crashes and the rest of the app is unaffected. The
+    report is staged, not generic: a DLL that was not found, one
+    that is present but would not load, and one that loaded but
+    lacks an export get different lines (the last names the
+    export); a model report names the folder that was checked
+    and which of model_weights.safetensors / tokenizer.model it
+    lacks, and a folder set by voice_model is reported as a
+    wrong-path problem. The probe checks what the engine's
+    loader will look for (a *.safetensors weights file and a
+    tokenizer.model), and the beside-the-app folder
+    (models\parakeet-tdt-0.6b-v2 next to the executable) is
+    checked directly, ahead of the engine's working-directory-
+    relative default. voice_status_detail() and
+    voice_model_dir() expose the specific line and the resolved
+    folder to surfaces that poll, such as the first-run
+    checklist.
 - API sketch (app/voice.h): `voice_init(HWND notify)`,
   `voice_shutdown(void)`, `voice_start_dictation(void)`,
   `voice_stop_dictation(void)`, `voice_status(void)` returning a
@@ -330,7 +346,7 @@ conversation's moment, not a place to navigate to.
   happens in the browser and nothing returns to the app yet; the
   OAuth return flow is a later step (plan section 14).
 - Shortcuts: Ctrl+Enter sends (Enter keeps its current behavior),
-  Ctrl+Alt+Space push-to-talk (with Area B), Ctrl+1..5 switch views,
+  Ctrl+Alt+Space dictation toggle (with Area B), Ctrl+1..5 switch views,
   Esc stops the in-flight agent run (with Area A) or cancels the
   armed shell command, as today. The list is shown in Settings.
 - Palette: app/palette.h carries the refined dark palette (OpenBot's
