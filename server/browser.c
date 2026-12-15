@@ -676,6 +676,15 @@ static char *ws_recv_message(int timeout_ms) {
                 memcpy(g_fr.ctl + g_fr.ctl_len, scratch, keep);
                 g_fr.ctl_len += keep;
             } else {
+                if (g_asm_len + got > WS_MSG_MAX) {
+                    /* The per-frame cap does not bound a
+                     * message: a peer can send continuation
+                     * frames forever and grow this buffer without
+                     * limit. A message past the cap loses the
+                     * stream, like an absurd single frame. */
+                    g_ws_dead = 1;
+                    return NULL;
+                }
                 if (g_asm_len + got + 1 > g_asm_cap) {
                     size_t ncap = (g_asm_len + got + 1) * 2;
                     unsigned char *nb = realloc(g_asm, ncap);
