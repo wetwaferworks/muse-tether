@@ -409,3 +409,178 @@ lines plus a button labeled "Take over" / "Resume" per
 state.takeover; on click, mt_browser_panel_click's result maps
 to issuing browser_takeover {action:"takeover"} or
 {action:"resume"} through the normal tool path.
+
+## 7. Addendum (2026-12-14, crew/browser-cdp): the CDP actuation layer, landed
+
+This section supersedes section 3's F-11 state and section 5's
+item 4. The scoped first landing above stands as history; what
+follows is the follow-on it named.
+
+### What was built (all inside server/browser.c)
+
+A Chrome DevTools Protocol client in pure C, from the public
+protocol specs only:
+
+- **Discovery:** HTTP GET `/json/version` on the endpoint,
+  yielding `webSocketDebuggerUrl`.
+- **WebSocket (RFC 6455), hand-rolled:** the upgrade handshake
+  with `Sec-WebSocket-Accept` verified against a from-spec
+  SHA-1 (FIPS 180-1) + base64 (RFC 4648) implementation; client
+  frames masked; server frames reassembled across
+  fragmentation; ping answered with pong. The frame parser's
+  state **persists across reads**, so a read that times out
+  mid-frame loses nothing (see "bench lessons").
+- **Session:** `Target.getTargets` (first page target, or
+  `Target.createTarget` when none), `Target.attachToTarget`
+  in flatten mode, then `Page.enable` / `Runtime.enable`, and
+  `Browser.setDownloadBehavior` (behavior allow, events
+  enabled, `downloadPath` = the F-13 root when configured).
+- **Endpoint:** default `127.0.0.1:9222`; overrides
+  `MUSE_TETHER_CDP_PORT`, then `MUSE_TETHER_CDP_ADDR`
+  ("host:port" or bare host), the listener.c test-hook idiom.
+  No new tether.conf keys and no new tool names: the existing
+  schema's surface is unchanged.
+
+### The tools, now real
+
+- **browser_open:** unchanged gate subject, URL rule, profile
+  resolution, and takeover check. Then: if a DevTools endpoint
+  answers, attach and `Page.navigate` (the result names the
+  endpoint; with a named profile it states plainly that the
+  profile selection is Tether-side when attaching to an
+  already-running endpoint, and that the profile's user-data
+  dir applies when the Tether launches the browser). If no
+  endpoint answers, the Windows launch path runs as before,
+  now carrying `--remote-debugging-port=<port>` (so the
+  launched instance is the driven one),
+  `--user-data-dir` for the profile, and
+  `--download-default-directory` for the F-13 root, and polls
+  the endpoint briefly so the next call can act. Off Windows
+  with no endpoint, the honest unavailable answer stands.
+- **browser_inspect:** after the same checks, one
+  `Runtime.evaluate` snapshot: title, final URL, ready state,
+  a whitespace-collapsed visible-text excerpt (1500 chars),
+  and up to 40 interactive elements with the simplest selector
+  naming each (`tag#id`, `tag[name=...]`, `tag.class.chain`)
+  and a label (an input's current value, else its text).
+- **browser_act navigate:** `Page.navigate`, bounded wait for
+  `Page.loadEventFired`, `errorText` reported plainly,
+  `g_url` updated from `location.href` (redirects land where
+  they land, and the result says the final URL).
+  **click:** evaluate resolves the selector (a missing element
+  is a plain refusal, no action), scrolls it into view, clicks
+  it. **type:** evaluate focuses the element, then
+  `Input.insertText` delivers the text at the protocol level;
+  the text remains absent from subjects, summaries, and
+  results (byte count only), as before.
+- **browser_status:** the actuation line now reads
+  `actuation: devtools-cdp`, followed by `cdp_endpoint:` and
+  `cdp_connected:` lines and one `download:` line per tracked
+  download (`download: <file> <state> <received>/<total>
+  bytes`). The U-07 panel parses `cdp_connected` and shows a
+  "DevTools: connected (CDP)" line; unknown lines were already
+  ignored by its parser, so older panels degrade gracefully.
+- **F-13 completion:** `Browser.downloadWillBegin` /
+  `downloadProgress` events (the Page-domain spellings are
+  handled too, and its terminal state "complete" is
+  normalized to "completed") update the tracked table on
+  every pumped message; `browser_status` drains queued events
+  before reporting. Downloads land in the configured root via
+  `setDownloadBehavior`'s `downloadPath`; the F-05 tools read
+  them from there as before. No downloaded file is executed
+  by any code path, as before.
+- **Takeover (U-11) and gates:** untouched. Every action class
+  keeps its subject; the ask-first refusal still precedes any
+  endpoint contact (the smoke proves a refused open attaches
+  to nothing).
+
+### Bench lessons (found by the live proof, recorded honestly)
+
+1. **A zero-timeout drain reads nothing.** The event pump
+   originally polled with a 0 ms timeout, which only ever saw
+   bytes already copied into the userspace buffer, never bytes
+   still in the socket: download events sat unread between
+   calls. The pump now polls briefly (120 ms) per message.
+2. **A timed-out read must not consume.** The first frame
+   parser dropped partially-read frames on timeout,
+   desynchronizing the stream and silently eating later
+   messages. The parser state is now fully resumable.
+3. **Download behavior applies on the browser's own clock.**
+   Against the bench Chromium, a click issued in the same
+   instant as `Browser.setDownloadBehavior` could still land
+   in the browser's default directory; paced by ordinary tool
+   calls (as in the smoke), the configured root applies. The
+   Tether sets the behavior at session start (browser_open),
+   which in real use precedes any download by whole
+   interactions; the smoke's pacing reflects that.
+4. **The bench Chromium is a hardened build.** It refuses to
+   start without its WebGL domain-policy switches, and its
+   Local Network Access checks refuse even DevTools-initiated
+   navigations to a loopback test server
+   (`ERR_BLOCKED_BY_LOCAL_NETWORK_ACCESS_CHECKS`;
+   `--disable-features=LocalNetworkAccessChecks` did not lift
+   it). The smoke therefore launches its throwaway instance
+   with `--ip-address-space-overrides` for the test server's
+   own endpoint and a minimal valid WebGL policy file. Both
+   are properties of the bench harness, not of the Tether or
+   of real browsing; ordinary pages are unaffected.
+
+### Bench verification (this addendum)
+
+- tests/test_browser.c: 70 checks (was 61): the RFC 6455
+  worked example for Sec-WebSocket-Accept, endpoint
+  resolution (default, port override, host:port, bare host),
+  the new status lines, the U-07 parse/format of the CDP
+  line, and the previous suite re-based on a deliberately
+  dead endpoint (127.0.0.1:9) so the honest no-endpoint
+  answers are exercised deterministically.
+- tests/smoke-cdp.sh (new, wired into build-check.sh): a real
+  Chromium 158 headless on the bench plus a local page server,
+  driven end to end through the server binary: open, status,
+  inspect (title/text/elements), click and its visible
+  effect, type and the value read back, navigate to a second
+  page, a download tracked to `completed` in status with the
+  file verified in the downloads root, takeover pausing act
+  and the gated resume restoring it, and ask-first refusing
+  an open with the gate intact. 19 checks, all passing. On a
+  bench with no Chromium the script SKIPs and build-check
+  reports the skip rather than a pass.
+- tests/build-check.sh run to completion on this branch,
+  including the Windows cross-compile of the new socket code
+  (ws2_32 was already in the server's link line).
+
+### Per-ID state after this addendum
+
+- **F-11: LANDED** (bench-verified against a real endpoint).
+  Still not adopted: an OpenBot-style `run_script` equivalent
+  (arbitrary page script remains unadopted, as section 1
+  recorded; inspect's snapshot is a fixed expression, and
+  click/type are the only evaluations).
+- **F-12: LANDED**, with the endpoint semantics stated above:
+  a named profile's user-data dir binds at Tether launch;
+  attaching to an owner-started endpoint browses under
+  whatever profile that instance runs, and browser_open says
+  so rather than claiming isolation it did not create.
+- **F-13: LANDED**, now including live download tracking in
+  browser_status (previously: the root and read-back only).
+- **U-07: LANDED**, plus the DevTools connection line.
+- **U-11 takeover half: LANDED**, unchanged, and re-verified
+  live by smoke-cdp (takeover pauses a CDP-backed act; the
+  gated resume restores it).
+
+### Workstation list (updated)
+
+1. Rebuild with build.bat (the coordinator's tools.c wiring
+   from section 6 is already how dispatch reaches these
+   tools; no new wiring is needed for this addendum).
+2. Set browser_exe to Edge or Chrome and start (or let
+   browser_open launch) the browser; the default endpoint
+   9222 applies. To drive a browser the owner starts by hand,
+   start it with `--remote-debugging-port=9222`.
+3. Exercise the F-12 isolation check from section 5 item 3
+   on the desktop (sign-in persisting per profile) — still a
+   workstation-only verification.
+4. Known limit, stated plainly: the Tether attaches to the
+   first page target the endpoint reports. Multi-tab
+   selection is not in the tool schema and was not invented
+   here.
