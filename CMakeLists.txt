@@ -42,11 +42,13 @@ add_executable(tether-server
     server/transfer.c
     server/sha256.c
     server/input.c
-    server/browser.c)
+    server/browser.c
+    server/telemetry.c)
 if(WIN32)
     # Winsock + adapter enumeration for the tailnet listener;
-    # GDI + user for the capture_screen desktop capture.
-    target_link_libraries(tether-server PRIVATE ws2_32 iphlpapi gdi32 user32)
+    # GDI + user for the capture_screen desktop capture;
+    # advapi32 for the telemetry list_services enumeration.
+    target_link_libraries(tether-server PRIVATE ws2_32 iphlpapi gdi32 user32 advapi32)
 elseif(UNIX)
     target_link_libraries(tether-server PRIVATE pthread)
 endif()

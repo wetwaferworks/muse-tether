@@ -14,6 +14,7 @@
 #include "../server/transfer.h"
 #include "../server/input.h"
 #include "../server/browser.h"
+#include "../server/telemetry.h"
 
 static int failures = 0;
 static int checks = 0;
@@ -63,6 +64,8 @@ int main(void) {
                    TETHER_INPUT_TOOLS_JSON, 6);
     check_fragment("TETHER_BROWSER_TOOLS_JSON",
                    TETHER_BROWSER_TOOLS_JSON, 5);
+    check_fragment("TETHER_TELEMETRY_TOOLS_JSON",
+                   TETHER_TELEMETRY_TOOLS_JSON, 5);
     printf("test_tools_json: %d checks, %d failures\n", checks,
            failures);
     return failures ? 1 : 0;
