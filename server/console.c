@@ -340,6 +340,17 @@ static int proc_spawn(ConsoleProc *p, int is_shell,
         dup2(out_pipe[1], STDERR_FILENO);
         close(out_pipe[0]); close(out_pipe[1]);
         close(in_pipe[0]); close(in_pipe[1]);
+        /* Nothing else the server holds is the child's
+         * business: the listener socket, the journal, and every
+         * other session's and job's pipes would otherwise leak
+         * into the child (visible in its /proc/self/fd, and an
+         * inherited pipe write end would hold that pipe open
+         * past its owner's death). Close everything past
+         * stderr; spawn is human-paced, so the sweep's cost is
+         * noise. */
+        long maxfd = sysconf(_SC_OPEN_MAX);
+        if (maxfd < 0 || maxfd > 65536) maxfd = 65536;
+        for (long fd = 3; fd < maxfd; fd++) close((int)fd);
         if (cwd && *cwd && chdir(cwd) != 0) _exit(127);
         if (is_shell)
             execl("/bin/sh", "sh", (char *)NULL);
