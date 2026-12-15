@@ -26,6 +26,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include "../server/core.h"
@@ -494,6 +497,118 @@ int main(void) {
         CHECK(call_tool("copy_file", args) != 0 &&
               !path_exists(out_dest),
               "copy to a destination outside the roots is refused");
+    }
+
+    /* --- server review regressions (Dec 14) --- */
+    {
+        /* Phantom lines: a file ending in '\n' has no extra
+         * line after it, and an empty file has no lines at all.
+         * Glob "*" matches an empty string, so before the fix
+         * this search reported one.txt:2 and zero.txt:1: three
+         * hits where exactly one exists. */
+        char one[600], zero[600], blank2[600];
+        snprintf(one, sizeof one, "%s/one.txt", g_root);
+        snprintf(zero, sizeof zero, "%s/zero.txt", g_root);
+        snprintf(blank2, sizeof blank2, "%s/blank2.txt", g_root);
+        write_text(one, "hello\n");
+        write_text(zero, "");
+        write_text(blank2, "a\n\n");
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"query\":\"*\",\"glob\":true}", g_root);
+        CHECK(call_tool("search_files", args) == 0,
+              "review: glob * search runs");
+        CHECK(strstr(g_out, "one.txt:1: hello") != NULL,
+              "review: the real line still hits");
+        CHECK(strstr(g_out, "one.txt:2:") == NULL,
+              "review: no phantom line after the final newline");
+        CHECK(strstr(g_out, "zero.txt") == NULL,
+              "review: an empty file has no line 1 to hit");
+        CHECK(strstr(g_out, "blank2.txt:2:") != NULL,
+              "review: a real empty line (blank line 2) still hits");
+    }
+    {
+        /* A single 64 MiB line: tail must show the line's head
+         * (truncated) and the line after it, without buffering
+         * the line whole. The child runs the tail; the parent
+         * reads the child's peak RSS. Before the fix the peak
+         * was larger than the line itself. */
+        char huge[600];
+        snprintf(huge, sizeof huge, "%s/huge-line.txt", g_root);
+        FILE *hf = fopen(huge, "wb");
+        CHECK(hf != NULL, "review: huge-line fixture opens");
+        if (hf) {
+            static char chunk[65536];
+            memset(chunk, 'x', sizeof chunk);
+            for (int i = 0; i < 1024; i++)
+                fwrite(chunk, 1, sizeof chunk, hf);
+            fputs("\nsecond-line-marker\n", hf);
+            fclose(hf);
+            pid_t pid = fork();
+            if (pid == 0) {
+                snprintf(args, sizeof args,
+                         "{\"path\":\"%s\",\"lines\":5}", huge);
+                int rc = call_tool("tail_file", args);
+                int ok = rc == 0 &&
+                         strstr(g_out, "second-line-marker") != NULL &&
+                         strstr(g_out, "line truncated") != NULL;
+                _exit(ok ? 0 : 1);
+            }
+            int status = 0;
+            waitpid(pid, &status, 0);
+            struct rusage ru;
+            getrusage(RUSAGE_CHILDREN, &ru);
+            CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "review: tail of a 64 MiB line stays correct");
+            CHECK(ru.ru_maxrss < 32 * 1024,
+                  "review: tail of a 64 MiB line does not buffer it whole");
+        }
+    }
+    {
+        /* The no-overwrite refusal must hold at the moment of
+         * arrival, not only when the call began: a destination
+         * created while a copy is in flight is not clobbered.
+         * The parent plants the destination the moment the
+         * staging file appears; the window is the whole copy.
+         * Before the fix the copy reported success and the
+         * planted file was silently replaced. */
+        char big_src[600], race_dst[600], stage[700];
+        snprintf(big_src, sizeof big_src, "%s/race-src.bin", g_root);
+        snprintf(race_dst, sizeof race_dst, "%s/race-dst.bin", g_root);
+        snprintf(stage, sizeof stage, "%s.tether-tmp", race_dst);
+        FILE *bf = fopen(big_src, "wb");
+        CHECK(bf != NULL, "review: race fixture opens");
+        if (bf) {
+            static unsigned char z[65536];
+            for (int i = 0; i < 1024; i++)
+                fwrite(z, 1, sizeof z, bf);
+            fclose(bf);
+            pid_t pid = fork();
+            if (pid == 0) {
+                snprintf(args, sizeof args,
+                         "{\"path\":\"%s\",\"destination\":\"%s\"}",
+                         big_src, race_dst);
+                int rc = call_tool("copy_file", args);
+                _exit(rc == 0 ? 0 : 1);
+            }
+            struct stat st;
+            int planted = 0;
+            for (int i = 0; i < 200000 && !planted; i++) {
+                if (stat(stage, &st) == 0) {
+                    write_text(race_dst, "SENTINEL-DO-NOT-CLOBBER");
+                    planted = 1;
+                }
+            }
+            int status = 0;
+            waitpid(pid, &status, 0);
+            char *landed = read_all(race_dst);
+            CHECK(planted, "review: the race fixture planted in time");
+            CHECK(landed &&
+                  strcmp(landed, "SENTINEL-DO-NOT-CLOBBER") == 0,
+                  "review: a destination created mid-copy survives");
+            CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 1,
+                  "review: the raced copy refuses instead of replacing");
+            free(landed);
+        }
     }
 
     /* --- ask-first: fail closed, subjects recorded, grants --- */
