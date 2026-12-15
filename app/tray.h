@@ -1,14 +1,21 @@
 /* tray.h - Phase 4 U-13: Windows system-tray presence.
  *
- * A tray icon for the app, drawn from our own resources: the icon
- * is generated at runtime with GDI (an accent disc with a white
- * link glyph drawn from lines), never a copied asset. Its menu
- * is the small set the feature map scopes:
+ * A tray icon for the app. The icon is the compiled application
+ * icon resource (app/app.ico through app/app.rc, resource id
+ * MT_APP_ICON_RES_ID below), the same resource the window class
+ * uses, so one asset change re-faces the whole app. Builds that
+ * somehow lack the resource fall back to a runtime-drawn GDI icon
+ * (an accent disc with a white link glyph), so the tray never
+ * appears faceless. Its menu is the small set the feature map
+ * scopes:
  *   - connection state (a disabled label; honest text, from the
  *     same state the rail shows)
- *   - Show / Hide the window
- *   - Quit
- * Left-click toggles the window; right-click opens the menu.
+ *   - Open Muse Tether / Hide window
+ *   - the panic stop (with the input menu model)
+ *   - Exit
+ * Left-click restores a hidden or minimized window (and hides a
+ * visible one); a double-click restores; right-click opens the
+ * menu.
  *
  * The menu model is a pure function of the app state so it is
  * natively testable on the bench; the Shell_NotifyIcon plumbing
@@ -16,6 +23,30 @@
  */
 #ifndef MUSE_TETHER_TRAY_H
 #define MUSE_TETHER_TRAY_H
+
+/* The application icon's resource id. Must match the ICON line in
+ * app/app.rc. The window class (app/main.c) and the tray icon
+ * (below) both load the icon by this id. */
+#define MT_APP_ICON_RES_ID 101
+
+/* What a tray-icon click should do, as a pure decision of the
+ * window's current state (see mt_tray_click_action). */
+enum {
+    MT_TRAY_ACT_NONE = 0,
+    MT_TRAY_ACT_RESTORE = 1, /* show a hidden window / un-minimize */
+    MT_TRAY_ACT_HIDE = 2
+};
+
+/* Decide a tray left-click from the window state: a hidden window
+ * restores, a minimized (iconic) window restores, a visible window
+ * hides (the tray is its home while it is away). Pure. */
+int mt_tray_click_action(int window_visible, int window_iconic);
+
+/* Parse a boolean config value (the minimize_to_tray key in
+ * tether-app.conf): "on", "1", "true", "yes" (any case) are on;
+ * anything else, including NULL and an absent key's empty string,
+ * is off. Pure. */
+int mt_tray_flag_on(const char *value);
 
 /* Menu command ids (also the WM_TRAYICON menu results). */
 enum {

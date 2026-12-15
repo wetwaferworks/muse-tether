@@ -134,7 +134,7 @@ It is created on first run and holds:
 | `permission-requests.log` | Pending permission requests recorded in ask-first mode when no grant matched. The command was refused; nothing ran. |
 | `tether.journal` | The append-only journal: one line per call (UTC time, tool, arguments summary, result summary). Also readable through the `read_journal` tool. |
 | `tether.stop` | The kill switch. Create this file and the server exits before handling the next request. Closing the server's stdin also ends it. |
-| `tether-app.conf` | The app's configuration. Holds `repo_dir`: the checkout the Check for updates button works on (see Self-update below). Written on first use; edit it to point elsewhere. |
+| `tether-app.conf` | The app's configuration. Holds `repo_dir`: the checkout the Check for updates button works on (see Self-update below). Written on first use; edit it to point elsewhere. Also holds `minimize_to_tray` (absent/off by default): set it to `on` and the app's minimize hides the window to the system tray instead of the taskbar; the tray icon's Open restores it where it was. |
 | `app.journal` | The app's own append-only log: self-update attempts and outcomes, one line per step. |
 
 ### Permission modes
@@ -245,6 +245,13 @@ A borderless window with real controls:
   highlight under the mouse (close highlights red). Drag by the
   title bar to move, drag the edges to resize, double-click the
   title bar to maximize or restore.
+- Minimize is the ordinary taskbar minimize; with
+  `minimize_to_tray=on` in `tether-app.conf` it hides the window
+  to the system tray instead, and the tray icon (click, or **Open
+  Muse Tether** on its menu) restores the window where it was.
+  The app's icon everywhere (taskbar, tray) is the one asset
+  `app/app.ico`, compiled in through `app/app.rc`: replace that
+  file and rebuild to change it.
 
 ### Connect
 

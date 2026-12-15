@@ -188,6 +188,14 @@ static int g_hover_btn = 0; /* 0 none, 1 min, 2 max, 3 close */
 static int g_maximized = 0;
 static RECT g_restore_rect = {0};
 static int g_mouse_tracked = 0;
+/* Minimize-to-tray (app shell): the minimize_to_tray config key,
+ * read at WM_CREATE. Off (the default) is the plain taskbar
+ * minimize. On, minimize hides the window to the tray icon and
+ * g_tray_rect remembers where it was, so a tray restore returns
+ * it to the same size and position. */
+static int g_minimize_to_tray = 0;
+static RECT g_tray_rect = {0};
+static int g_tray_rect_valid = 0;
 
 /* Conversation state. */
 static char g_session_id[64] = "";
@@ -2529,6 +2537,44 @@ static void toggle_maximize(void) {
     refresh();
 }
 
+/* Minimize, in the mode the config chose. Plain mode is the
+ * ordinary taskbar minimize (the window carries WS_MINIMIZEBOX,
+ * so the system menu, Alt+Space, and the taskbar all agree with
+ * the title-bar button). Tray mode remembers the window's rect
+ * and hides it to the tray icon instead. Every minimize path
+ * (title-bar button, WM_SYSCOMMAND SC_MINIMIZE) funnels here, so
+ * the mode is honored no matter how the minimize was asked for. */
+static void window_minimize(void) {
+    if (g_minimize_to_tray) {
+        if (GetWindowRect(g_hwnd, &g_tray_rect))
+            g_tray_rect_valid = 1;
+        ShowWindow(g_hwnd, SW_HIDE);
+    } else {
+        ShowWindow(g_hwnd, SW_MINIMIZE);
+    }
+}
+
+/* Bring the window back from the tray or the taskbar: a hidden
+ * window reappears at the rect it was minimized from, an iconic
+ * one restores the way Windows restores, and either way it takes
+ * the foreground. */
+static void window_restore(void) {
+    if (!IsWindowVisible(g_hwnd)) {
+        ShowWindow(g_hwnd, SW_SHOW);
+        if (g_tray_rect_valid) {
+            SetWindowPos(g_hwnd, NULL, g_tray_rect.left,
+                         g_tray_rect.top,
+                         g_tray_rect.right - g_tray_rect.left,
+                         g_tray_rect.bottom - g_tray_rect.top,
+                         SWP_NOZORDER);
+            g_tray_rect_valid = 0;
+        }
+    } else if (IsIconic(g_hwnd)) {
+        ShowWindow(g_hwnd, SW_RESTORE);
+    }
+    SetForegroundWindow(g_hwnd);
+}
+
 static int button_at(POINT pt) {
     if (PtInRect(&g_btn_close, pt)) return 3;
     if (PtInRect(&g_btn_max, pt)) return 2;
@@ -2546,6 +2592,15 @@ static int tool_at(POINT pt) {
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
+            /* The minimize mode, from tether-app.conf. Read once
+             * here; the Settings wiring for this key is a later
+             * pass (the key is hand-editable today). */
+            {
+                char mv[16];
+                g_minimize_to_tray =
+                    mt_config_get("minimize_to_tray", mv, sizeof mv) &&
+                    mt_tray_flag_on(mv);
+            }
             g_draw = mt_draw_create(hwnd);
             g_edit = CreateWindowExW(0, L"EDIT", L"",
                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_NOHIDESEL,
@@ -2626,7 +2681,22 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_SYSCOMMAND:
+            /* Minimize asked for by the system (taskbar menu,
+             * Alt+Space, the taskbar button's own toggle) takes
+             * the same path as the title-bar button, so the
+             * minimize-to-tray mode holds however it was asked. */
+            if ((wp & 0xFFF0) == SC_MINIMIZE) {
+                window_minimize();
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_SIZE:
+            /* While iconic there is nothing to lay out, and the
+             * draw target must not be resized to the 0x0 the
+             * message reports: it keeps its last real size and
+             * the restore repaint below redraws at full size. */
+            if (wp == SIZE_MINIMIZED) return 0;
             if (g_draw)
                 mt_draw_resize(g_draw, LOWORD(lp), HIWORD(lp));
             if (g_edit) layout_edit();
@@ -2825,7 +2895,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (PtInRect(&g_btn_min, pt)) {
-                ShowWindow(hwnd, SW_MINIMIZE);
+                window_minimize();
                 return 0;
             }
             if (PtInRect(&g_connect_rect, pt)) {
@@ -3517,14 +3587,22 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case MT_TRAY_MESSAGE: {
-            /* Phase 4 (U-13): tray icon callbacks. */
+            /* Phase 4 (U-13): tray icon callbacks. A click
+             * restores a hidden or minimized window (to the rect
+             * it was minimized from) and hides a visible one; the
+             * decision itself is the bench-tested tray model. A
+             * double-click only ever restores. */
             if (lp == WM_LBUTTONUP) {
-                if (IsWindowVisible(hwnd)) {
+                int act = mt_tray_click_action(
+                    IsWindowVisible(hwnd) != 0, IsIconic(hwnd) != 0);
+                if (act == MT_TRAY_ACT_RESTORE) window_restore();
+                else if (act == MT_TRAY_ACT_HIDE)
                     ShowWindow(hwnd, SW_HIDE);
-                } else {
-                    ShowWindow(hwnd, SW_SHOW);
-                    SetForegroundWindow(hwnd);
-                }
+                return 0;
+            }
+            if (lp == WM_LBUTTONDBLCLK) {
+                if (!IsWindowVisible(hwnd) || IsIconic(hwnd))
+                    window_restore();
                 return 0;
             }
             if (lp == WM_RBUTTONUP) {
@@ -3535,8 +3613,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_COMMAND:
             if (LOWORD(wp) == MT_TRAY_CMD_TOGGLE_WINDOW) {
-                if (IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_HIDE);
-                else { ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd); }
+                if (IsWindowVisible(hwnd) && !IsIconic(hwnd))
+                    ShowWindow(hwnd, SW_HIDE);
+                else window_restore();
                 return 0;
             }
             if (LOWORD(wp) == MT_TRAY_CMD_PANIC_STOP) {
@@ -3611,14 +3690,26 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show) {
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512)); /* IDC_ARROW */
+    /* The application icon resource (app/app.rc): the taskbar
+     * button and the window's own identity carry it, and the tray
+     * loads the same resource (app/tray.c). NULL is survivable (a
+     * build without the resource) but is not the shipped shape. */
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(MT_APP_ICON_RES_ID));
     wc.lpszClassName = L"MuseTetherApp";
     RegisterClassW(&wc);
 
     int sw = GetSystemMetrics(SM_CXSCREEN);
     int sh = GetSystemMetrics(SM_CYSCREEN);
     int w = 980, h = 660;
+    /* WS_MINIMIZEBOX makes minimize a real window state rather
+     * than a favor ShowWindow does a popup: the system menu gains
+     * Minimize, the taskbar button restores, and the title-bar
+     * button, Alt+Space, and the taskbar all agree. (Maximize
+     * stays hand-rolled in toggle_maximize, so no WS_MAXIMIZEBOX:
+     * DefWindowProc's maximize would cover the taskbar.) */
     g_hwnd = CreateWindowExW(0, L"MuseTetherApp", L"Muse Tether",
-        WS_POPUP | WS_SYSMENU, (sw - w) / 2, (sh - h) / 2, w, h,
+        WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX,
+        (sw - w) / 2, (sh - h) / 2, w, h,
         NULL, NULL, inst, NULL);
     if (!g_hwnd) return 1;
 

@@ -229,14 +229,33 @@ int main(void) {
     CHECK(items[2].id == MT_TRAY_CMD_TOGGLE_WINDOW);
     CHECK(strstr(items[2].text, "Hide") != NULL);
     CHECK(items[3].id == MT_TRAY_CMD_QUIT);
+    CHECK(strstr(items[3].text, "Exit") != NULL);
     n = mt_tray_menu_model(2, 0, items, 8);
     CHECK(strstr(items[0].text, "Connected") != NULL);
-    CHECK(strstr(items[2].text, "Show") != NULL);
+    CHECK(strstr(items[2].text, "Open") != NULL);
     mt_tray_tooltip(2, buf, sizeof buf);
     CHECK(strstr(buf, "connected") != NULL);
+    CHECK(strncmp(buf, "Muse Tether", 11) == 0);
     mt_tray_tooltip(0, buf, sizeof buf);
     CHECK(strstr(buf, "not connected") != NULL);
     CHECK(MT_TRAY_MSG_ID_VALUE == 0x8000 + 40);
+
+    /* ---------- App shell: tray click decision + the
+     * minimize_to_tray flag parsing ---------- */
+    CHECK(mt_tray_click_action(0, 0) == MT_TRAY_ACT_RESTORE);
+    CHECK(mt_tray_click_action(0, 1) == MT_TRAY_ACT_RESTORE);
+    CHECK(mt_tray_click_action(1, 1) == MT_TRAY_ACT_RESTORE);
+    CHECK(mt_tray_click_action(1, 0) == MT_TRAY_ACT_HIDE);
+    CHECK(mt_tray_flag_on("on") == 1);
+    CHECK(mt_tray_flag_on("ON") == 1);
+    CHECK(mt_tray_flag_on("1") == 1);
+    CHECK(mt_tray_flag_on("true") == 1);
+    CHECK(mt_tray_flag_on("Yes") == 1);
+    CHECK(mt_tray_flag_on("off") == 0);
+    CHECK(mt_tray_flag_on("0") == 0);
+    CHECK(mt_tray_flag_on("") == 0);
+    CHECK(mt_tray_flag_on("banana") == 0);
+    CHECK(mt_tray_flag_on(NULL) == 0);
 
     /* ---------- F-01: input_status view-model ---------- */
     {
