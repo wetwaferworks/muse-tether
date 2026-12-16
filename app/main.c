@@ -42,6 +42,7 @@
 #include "image.h"
 #include "panels.h"
 #include "perms.h"
+#include "pairing.h" /* short-code pairing card (pairing-ease) */
 #include "settings.h"
 #include "voice.h"
 #include "palette_file.h" /* Phase 4 F-38/U-16 */
@@ -330,6 +331,20 @@ static RECT g_mode_rect = {0};
 static char g_perm_mode[32] = PERMS_MODE_ASK_FIRST;
 static void perm_resolve(int idx, const char *outcome);
 static int perms_reissue(const char *cmd, void *ctx); /* perms wiring */
+
+/* Short-code pairing card (pairing-ease): the one pending
+ * request from app/pairing.c, in the same Chat stack as the
+ * permission cards. One at a time is the whole state: the
+ * listener serves one client at a time, so one pairing can be
+ * pending. The card owns a copy of the request, like PermCard. */
+typedef struct {
+    MtPairRequest entry;
+    int present;
+    int resolved;
+    char outcome[640];
+    RECT approve_rect, deny_rect;
+} PairCard;
+static PairCard g_pair_card;
 
 /* Image attachments (Area C). The pending list, the Attach
  * button, the thumbnail strip above the input, and a small bitmap
@@ -1167,6 +1182,87 @@ static void perm_deny(int idx) {
     refresh();
 }
 
+/* ---------- short-code pairing card (pairing-ease) ---------- */
+
+static void sync_pair_card(void) {
+    const MtPairRequest *req = pairing_current();
+    if (!req) {
+        if (g_pair_card.present && !g_pair_card.resolved) {
+            /* The request ended on the server's side without a
+             * decision from here: its time ran out, or the
+             * client went away. The card says so and keeps no
+             * live buttons. */
+            g_pair_card.resolved = 1;
+            snprintf(g_pair_card.outcome,
+                     sizeof g_pair_card.outcome,
+                     "the pairing request ended before a decision "
+                     "(it expired, or the client disconnected)");
+            memset(&g_pair_card.approve_rect, 0, sizeof(RECT));
+            memset(&g_pair_card.deny_rect, 0, sizeof(RECT));
+        }
+        return;
+    }
+    if (!g_pair_card.present ||
+        strcmp(g_pair_card.entry.key, req->key) != 0) {
+        g_pair_card.entry = *req;
+        g_pair_card.present = 1;
+        g_pair_card.resolved = 0;
+        g_pair_card.outcome[0] = '\0';
+        memset(&g_pair_card.approve_rect, 0, sizeof(RECT));
+        memset(&g_pair_card.deny_rect, 0, sizeof(RECT));
+    }
+}
+
+static void poll_pairing(void) {
+    pairing_poll();
+    sync_pair_card();
+}
+
+static float pair_card_height(MtDraw *d, float text_w) {
+    char text[MT_PAIR_CARD_BUF];
+    pairing_format_card(&g_pair_card.entry, text, sizeof text);
+    float th = mt_measure_text(d, text, text_w, 13.5f, 0);
+    float h = CARD_PAD + 16.0f + 6.0f + th + 8.0f + CARD_PAD;
+    h += g_pair_card.resolved ? 18.0f : 30.0f;
+    return h;
+}
+
+static void pair_approve_card(void) {
+    if (pairing_approve()) {
+        g_pair_card.resolved = 1;
+        snprintf(g_pair_card.outcome, sizeof g_pair_card.outcome,
+                 "approved; the server is handing the client its "
+                 "credential over its connection");
+        add_message(KIND_TETHER, "Tether",
+                    "Pairing approved. The server is handing the "
+                    "client its own credential over its "
+                    "connection; nothing was typed or read aloud.");
+    } else {
+        add_message(KIND_TETHER, "Tether",
+                    "The pairing approval could not be written; "
+                    "the request may have expired. The details "
+                    "are in app.journal in the data folder.");
+    }
+    refresh();
+}
+
+static void pair_deny_card(void) {
+    if (pairing_deny()) {
+        g_pair_card.resolved = 1;
+        snprintf(g_pair_card.outcome, sizeof g_pair_card.outcome,
+                 "denied; the client was refused and its "
+                 "connection closed");
+        add_message(KIND_TETHER, "Tether",
+                    "Pairing denied. The client was refused and "
+                    "its connection closed.");
+    } else {
+        add_message(KIND_TETHER, "Tether",
+                    "The pairing denial could not be written; "
+                    "the request may have expired.");
+    }
+    refresh();
+}
+
 /* Allow forever, one click (face pass): the button completes
  * the grant in the act of clicking, through
  * perms_allow_forever_default (the entry's own recorded
@@ -1526,6 +1622,11 @@ static void handle_settings_click(MtSettingsClick c) {
             remote_shutdown();
             remote_connect(g_hwnd);
         }
+    } else if (c == MT_SETTINGS_CLICK_PAIR_APPROVED ||
+               c == MT_SETTINGS_CLICK_PAIR_DENIED) {
+        /* Short-code pairing: the decision file is the whole
+         * interface. The server completes or ends the pairing
+         * on its side; nothing here restarts. */
     } else if (c == MT_SETTINGS_CLICK_APPEARANCE) {
         palette_reload(1);
     } else if (c == MT_SETTINGS_CLICK_KEYS) {
@@ -2157,6 +2258,8 @@ static void paint(void) {
     for (int i = 0; i < g_perm_card_count; i++)
         total += perm_card_height(g_draw, &g_perm_cards[i], text_w) +
                  CARD_GAP;
+    if (g_pair_card.present)
+        total += pair_card_height(g_draw, text_w) + CARD_GAP;
     /* The stack's full measured height is the scroll range: every
      * card is reachable at any window size. set_total keeps a
      * scrolled-up reader's place when the stack grows (a new card,
@@ -2268,6 +2371,66 @@ static void paint(void) {
              * button rects may survive from an earlier paint. */
             memset(&c->once_rect, 0, sizeof(RECT));
             memset(&c->forever_rect, 0, sizeof(RECT));
+            memset(&c->deny_rect, 0, sizeof(RECT));
+        }
+        y += h + CARD_GAP;
+    }
+    /* Short-code pairing card (pairing-ease): after the
+     * permission cards, in the same stack. */
+    if (g_pair_card.present) {
+        PairCard *c = &g_pair_card;
+        float h = pair_card_height(g_draw, text_w);
+        if (y + h >= area_top && y <= area_bottom) {
+            char text[MT_PAIR_CARD_BUF];
+            pairing_format_card(&c->entry, text, sizeof text);
+            float th = mt_measure_text(g_draw, text, text_w, 13.5f, 0);
+            mt_draw_fill_round_rect(g_draw, area_x, y, area_w, h,
+                                    10.0f, COL_CARD);
+            mt_draw_stroke_round_rect(g_draw, area_x, y, area_w, h,
+                                      10.0f, COL_ACCENT, 1.0f);
+            mt_draw_text(g_draw, "Pairing", area_x + CARD_PAD,
+                         y + CARD_PAD, text_w, 16.0f, 11.0f,
+                         COL_ACCENT, 1);
+            mt_draw_text(g_draw, text, area_x + CARD_PAD,
+                         y + CARD_PAD + 22.0f, text_w, th, 13.5f,
+                         COL_TEXT, 0);
+            float by = y + CARD_PAD + 22.0f + th + 8.0f;
+            if (c->resolved) {
+                mt_draw_text(g_draw, c->outcome, area_x + CARD_PAD,
+                             by + 4.0f, text_w, 16.0f, 12.0f,
+                             COL_DIM, 0);
+                memset(&c->approve_rect, 0, sizeof(RECT));
+                memset(&c->deny_rect, 0, sizeof(RECT));
+            } else {
+                float bx = area_x + CARD_PAD;
+                const struct { const char *label; float w; RECT *r; }
+                btns[2] = {
+                    { "Approve", 110.0f, &c->approve_rect },
+                    { "Deny", 80.0f, &c->deny_rect },
+                };
+                for (int b = 0; b < 2; b++) {
+                    mt_draw_fill_round_rect(g_draw, bx, by,
+                                            btns[b].w, 28.0f, 8.0f,
+                                            COL_CARD_USER);
+                    mt_draw_stroke_round_rect(g_draw, bx, by,
+                                              btns[b].w, 28.0f, 8.0f,
+                                              COL_BORDER, 1.0f);
+                    draw_button_label(btns[b].label, bx, by,
+                                      btns[b].w, 28.0f, 12.0f,
+                                      COL_TEXT, 0);
+                    if (by + 28.0f >= area_top && by <= area_bottom) {
+                        btns[b].r->left = (LONG)bx;
+                        btns[b].r->top = (LONG)by;
+                        btns[b].r->right = (LONG)(bx + btns[b].w);
+                        btns[b].r->bottom = (LONG)(by + 28.0f);
+                    } else {
+                        memset(btns[b].r, 0, sizeof(RECT));
+                    }
+                    bx += btns[b].w + 8.0f;
+                }
+            }
+        } else {
+            memset(&c->approve_rect, 0, sizeof(RECT));
             memset(&c->deny_rect, 0, sizeof(RECT));
         }
         y += h + CARD_GAP;
@@ -2636,6 +2799,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             perms_init(); /* sweeps leftover transient grants */
             perms_poll();
             sync_perm_cards();
+            poll_pairing();
             perms_get_mode(g_perm_mode, sizeof g_perm_mode);
             mt_settings_view_init(&g_settings_view);
             mt_browser_panel_init(&g_browser_panel);
@@ -3010,6 +3174,16 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             if (g_view == 0) {
+                if (g_pair_card.present && !g_pair_card.resolved) {
+                    if (PtInRect(&g_pair_card.approve_rect, pt)) {
+                        pair_approve_card();
+                        return 0;
+                    }
+                    if (PtInRect(&g_pair_card.deny_rect, pt)) {
+                        pair_deny_card();
+                        return 0;
+                    }
+                }
                 for (int i = g_perm_card_count - 1; i >= 0; i--) {
                     PermCard *c = &g_perm_cards[i];
                     if (c->resolved) continue;
@@ -3090,6 +3264,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         SetTimer(hwnd, IDT_PERMS_POLL, 2000, NULL);
                         perms_poll();
                         sync_perm_cards();
+                        poll_pairing();
                         perms_get_mode(g_perm_mode,
                                        sizeof g_perm_mode);
                     } else {
@@ -3191,6 +3366,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (perms_poll() > 0) {
                     sync_perm_cards();
                     refresh();
+                }
+                /* Short-code pairing rides the same 2 s
+                 * cadence: a request that arrives while the
+                 * owner is looking elsewhere lands as a card. */
+                if (pairing_poll() > 0) {
+                    sync_pair_card();
+                    refresh();
+                } else {
+                    sync_pair_card();
                 }
                 /* Phase 4 (F-01): poll input_status on the same
                  * 2 s cadence, through the same connection, only

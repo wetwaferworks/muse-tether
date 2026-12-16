@@ -492,11 +492,20 @@ typedef enum {
                                        the listen/port/roots to
                                        tether.conf; same reconnect
                                        signal as above */
-    MT_SETTINGS_CLICK_SRV_PICK_ROOT    /* Add folder pressed: the
+    MT_SETTINGS_CLICK_SRV_PICK_ROOT,   /* Add folder pressed: the
                                        window opens its folder
                                        picker and hands the chosen
                                        path back through
                                        mt_settings_view_srv_add_root */
+    MT_SETTINGS_CLICK_PAIR_APPROVED,   /* a pending short-code
+                                       pairing was approved on the
+                                       wizard's pairing card; the
+                                       decision file is written and
+                                       the server completes the
+                                       pairing on its side */
+    MT_SETTINGS_CLICK_PAIR_DENIED      /* the pending pairing was
+                                       denied on the card; the
+                                       decision file is written */
 } MtSettingsClick;
 
 typedef enum {
@@ -590,6 +599,15 @@ typedef struct {
     float srv_root_w, srv_root_h;
     int hover_srv_tokgen, hover_srv_tokrep, hover_srv_listen,
         hover_srv_apply, hover_srv_addroot, hover_srv_delroot;
+    /* Short-code pairing (pairing-ease): the pending request's
+     * card sits under the Step 2 heading in the wizard, with
+     * these Approve / Deny button rects, recomputed every paint
+     * like every other rect in this struct. The request itself
+     * is app/pairing.c's state, polled at paint; the view keeps
+     * only the geometry. */
+    float pair_appr_x, pair_appr_y, pair_appr_w, pair_appr_h;
+    float pair_deny_x, pair_deny_y, pair_deny_w, pair_deny_h;
+    int hover_pair_appr, hover_pair_deny;
 } MtSettingsView;
 
 /* Clear the show-once token (buffer zeroed, flag dropped).
