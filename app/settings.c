@@ -784,6 +784,7 @@ static const MtShortcut k_shortcuts[] = {
     { "Ctrl+5",         "Switch to the Activity view",         MT_ACTION_SWITCH_VIEW, MT_VIEW_ACTIVITY },
     { "Ctrl+6",         "Switch to the Settings view",         MT_ACTION_SWITCH_VIEW, MT_VIEW_SETTINGS },
     { "Ctrl+7",         "Switch to the Browser view",          MT_ACTION_SWITCH_VIEW, MT_VIEW_BROWSER },
+    { "Ctrl+8",         "Switch to the Tasks view",            MT_ACTION_SWITCH_VIEW, MT_VIEW_TASKS },
     { "Esc",            "Stop the running agent, or cancel the armed shell command",
       MT_ACTION_STOP_CANCEL, -1 },
 };

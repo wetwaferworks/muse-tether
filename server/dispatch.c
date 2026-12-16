@@ -16,6 +16,7 @@
 #include "filetools.h"
 #include "telemetry.h"
 #include "console.h"
+#include "tasks.h"
 
 #define TETHER_SERVER_NAME "muse-tether"
 #define TETHER_SERVER_VERSION "0.2.0"
@@ -228,12 +229,18 @@ int tether_dispatch_line(TetherConfig *cfg, const char *origin,
             if (n && result.buf[n - 1] == ']') result.len--;
             sb_putc(&result, ',');
             sb_puts(&result, TETHER_TELEMETRY_TOOLS_JSON + 1);
-            /* Operator's Toolkit: the console fragment ends
-             * the served array. */
+            /* Operator's Toolkit: splice the console fragment
+             * the same way. */
             n = result.len;
             if (n && result.buf[n - 1] == ']') result.len--;
             sb_putc(&result, ',');
             sb_puts(&result, TETHER_CONSOLE_TOOLS_JSON + 1);
+            /* Task system: the tasks fragment ends the served
+             * array. */
+            n = result.len;
+            if (n && result.buf[n - 1] == ']') result.len--;
+            sb_putc(&result, ',');
+            sb_puts(&result, TETHER_TASKS_TOOLS_JSON + 1);
         }
         sb_putc(&result, '}');
         reply_result(emit, emit_ctx, id, result.buf);

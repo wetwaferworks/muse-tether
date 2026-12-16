@@ -387,7 +387,9 @@ enum {
     /* Phase 4 (U-07): the Browser view, appended so every
      * existing index keeps its meaning. */
     MT_VIEW_BROWSER = 6,
-    MT_VIEW_COUNT = 7
+    /* The Tasks view, appended the same way. */
+    MT_VIEW_TASKS = 7,
+    MT_VIEW_COUNT = 8
 };
 
 typedef struct {

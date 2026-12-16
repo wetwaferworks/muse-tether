@@ -31,6 +31,12 @@ typedef enum {
 #define TETHER_MAX_BUILDS 16
 #define TETHER_BUILD_NAME_MAX 64
 #define TETHER_BUILD_CMD_MAX 512
+/* Task system (server/tasks.c): the named driver commands a
+ * task_create may dispatch a brief to, task_driver.<name>= in
+ * tether.conf, in the build.<name> shape. */
+#define TETHER_MAX_TASK_DRIVERS 8
+#define TETHER_TASK_DRIVER_NAME_MAX 64
+#define TETHER_TASK_DRIVER_CMD_MAX 512
 #define TETHER_TOKEN_MAX 128
 #define TETHER_DEFAULT_LISTEN_PORT 8737
 
@@ -38,6 +44,14 @@ typedef struct {
     char name[TETHER_BUILD_NAME_MAX];
     char command[TETHER_BUILD_CMD_MAX];
 } TetherBuildCmd;
+
+/* One named task driver: the command a task brief is delivered
+ * to (oneshot semantics, app/agent.h: the brief on stdin, the
+ * reply on stdout, completion at exit). */
+typedef struct {
+    char name[TETHER_TASK_DRIVER_NAME_MAX];
+    char command[TETHER_TASK_DRIVER_CMD_MAX];
+} TetherTaskDriver;
 
 /* Phase 4 F-12: one named browser profile: a name and the
  * browser user-data directory that isolates its cookies and
@@ -78,6 +92,8 @@ typedef struct {
     int browser_profile_count;
     TetherBuildCmd builds[TETHER_MAX_BUILDS];
     int build_count;
+    TetherTaskDriver task_drivers[TETHER_MAX_TASK_DRIVERS];
+    int task_driver_count;
     int listen_enabled;
     int listen_port;
     char pairing_token[TETHER_TOKEN_MAX];
