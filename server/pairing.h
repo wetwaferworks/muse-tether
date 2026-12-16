@@ -34,7 +34,7 @@
  * outcome, never a value.
  *
  * The TTL is five minutes; the MUSE_TETHER_PAIR_TTL_SECONDS
- * environment variable overrides it (10..3600 seconds) as a
+ * environment variable overrides it (1..3600 seconds) as a
  * test hook, in the spirit of MUSE_TETHER_PERMISSION_MODE.
  */
 #ifndef MUSE_TETHER_PAIRING_H

@@ -82,7 +82,7 @@ static int ttl_seconds(void) {
     const char *env = getenv("MUSE_TETHER_PAIR_TTL_SECONDS");
     if (env && *env) {
         int v = atoi(env);
-        if (v >= 10 && v <= 3600) return v;
+        if (v >= 1 && v <= 3600) return v;
     }
     return TETHER_PAIR_DEFAULT_TTL_SECONDS;
 }
