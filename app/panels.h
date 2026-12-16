@@ -14,6 +14,12 @@
  *   PANELS_VIEW_ACTIVITY  the same journals, presenting the tool-call
  *                         lines as activity (calls, results,
  *                         refusals)
+ *   PANELS_VIEW_TASKS     the task system: the tasks under the data
+ *                         directory's tasks folder, each a code, a
+ *                         state, and a thread folded from its
+ *                         task.jsonl; Reply is the one write
+ *                         affordance and goes through the server's
+ *                         task_reply tool like any other call
  *
  * The window owns the rail and the view switcher; it forwards paint,
  * click and key events for the active panel view to this module and
@@ -42,7 +48,11 @@ typedef enum {
     PANELS_VIEW_SESSIONS = 0,
     PANELS_VIEW_FILES,
     PANELS_VIEW_JOURNAL,
-    PANELS_VIEW_ACTIVITY
+    PANELS_VIEW_ACTIVITY,
+    /* The task system view, appended so every existing value
+     * keeps its meaning (the window's Browser view appendage is
+     * the precedent). */
+    PANELS_VIEW_TASKS
 } PanelsView;
 
 typedef enum {
@@ -53,12 +63,19 @@ typedef enum {
     PANELS_ACTION_NEW_SESSION,
     /* The user asked to load session_id (the Load affordance: a
      * click on a session row). session_id is filled in. */
-    PANELS_ACTION_LOAD_SESSION
+    PANELS_ACTION_LOAD_SESSION,
+    /* The user asked to reply to the selected task (the Tasks
+     * view's Reply affordance). task_code is filled in; the
+     * window arms its input box and sends the text with
+     * task_reply, which passes through the server's permission
+     * gates exactly like any other caller's. */
+    PANELS_ACTION_TASK_REPLY
 } PanelsActionKind;
 
 typedef struct {
     PanelsActionKind kind;
     char session_id[64]; /* for PANELS_ACTION_LOAD_SESSION */
+    char task_code[16];  /* for PANELS_ACTION_TASK_REPLY */
 } PanelsAction;
 
 /* Key codes panels_key understands. */
@@ -252,5 +269,49 @@ typedef enum {
 #define PANELS_FILE_MAX_BYTES (256 * 1024)
 PanelsFileRead panels_read_text_file(const char *path, char *buf,
                                      size_t cap, long *out_size);
+
+/* ---------- Tasks view: the task log (task.jsonl) ---------- */
+
+/* One task, folded from its event log the way the server folds
+ * it: the last state wins, attachments are counted, the brief
+ * and driver come from the created event. brief is truncated
+ * for display. */
+typedef struct {
+    char code[16];    /* "T-0001" */
+    char state[16];   /* open / working / answered / closed */
+    char driver[64];  /* driver label from creation, "" if none */
+    char brief[160];
+    char updated[32]; /* ts of the newest event */
+    int attachments;
+} PanelsTaskSummary;
+
+/* One displayable thread event. kind is the log's event name
+ * (created / message / state / attachment / note); for a
+ * message, label is who wrote it (a follow-up from the app
+ * carries the origin; a driver's answer carries the driver's
+ * label). text is truncated for display; the full text lives
+ * in the file and through task_get. */
+typedef struct {
+    char ts[32];
+    char kind[16];
+    char label[64];
+    char text[1024];
+} PanelsTaskEvent;
+
+/* Parse one task.jsonl line into *out. Returns 1 when the line
+ * is a JSON object carrying an event field, else 0 (a torn
+ * final line from a crash mid-append is simply not an event). */
+int panels_task_parse_line(const char *line, PanelsTaskEvent *out);
+
+/* Fold a whole task.jsonl into *out; code is the task's
+ * directory name, supplied by the caller. Returns 1 when the
+ * file held at least a created event, else 0. */
+int panels_task_summarize_file(const char *path, const char *code,
+                               PanelsTaskSummary *out);
+
+/* Load up to max thread events from a task.jsonl, oldest first.
+ * Returns the count loaded. */
+int panels_task_load_file(const char *path, PanelsTaskEvent *out,
+                          int max);
 
 #endif /* MUSE_TETHER_PANELS_H */

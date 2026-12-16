@@ -25,6 +25,7 @@
 #include "config.h"
 #include "session.h"
 #include "../server/core.h"
+#include "../server/json.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -77,7 +78,8 @@ typedef struct {
     int index; /* session index, or FileEntry index */
 } Hit;
 
-enum { HIT_NEW_SESSION = 1, HIT_SESSION_ROW, HIT_FILE_ROW };
+enum { HIT_NEW_SESSION = 1, HIT_SESSION_ROW, HIT_FILE_ROW,
+       HIT_TASK_ROW, HIT_TASK_REPLY };
 
 static PanelsView g_view = PANELS_VIEW_SESSIONS;
 
@@ -128,6 +130,30 @@ static float g_jscroll[4] = {0, 0, 0, 0};    /* per journal-ish view */
 static int g_jfollow[4] = {1, 1, 1, 1};      /* stick to newest (bottom) */
 static float g_jtotal = 0;                   /* total height, last paint */
 static float g_jview_h = 100;                /* region height, last paint */
+
+/* tasks */
+#define MAX_TASKS 256
+#define MAX_TASK_EVENTS 512
+#define ROW_TASK_H 40.0f
+static PanelsTaskSummary g_tasks[MAX_TASKS];
+static int g_task_count = 0;
+static int g_task_sel = 0;
+static int g_task_scroll = 0;    /* first visible row */
+static int g_task_visible = 1;
+/* the selected task's thread */
+static PanelsTaskEvent g_thread[MAX_TASK_EVENTS];
+static int g_thread_count = 0;
+static char g_thread_code[16] = "";
+static float g_thread_scroll_px = 0;
+static float g_thread_total = 0;
+static float g_thread_view_h = 100;
+static int g_thread_follow = 1;  /* stick to newest (bottom) */
+/* Last paint's Tasks sub-area rects, for wheel routing (the
+ * Files view's pattern). */
+static float g_tlist_rx = 0, g_tlist_ry = 0, g_tlist_rw = 0,
+             g_tlist_rh = 0;
+static float g_thread_rx = 0, g_thread_ry = 0, g_thread_rw = 0,
+             g_thread_rh = 0;
 
 /* hits from the last paint */
 static Hit g_hits[MAX_HITS];
@@ -284,6 +310,156 @@ int panels_journal_entry_is_refusal(const PanelsJournalEntry *e) {
         return 1;
     if (starts_ci(e->result, "error")) return 1;
     return 0;
+}
+
+/* ---------- separable logic: the task log ---------- */
+
+/* Read a whole small file (the task log cap matches the
+ * server's own fold cap, 8 MiB; past it only the newest tail is
+ * considered, the journal loader's bounded discipline). */
+#define TASK_LOG_READ_CAP (8 * 1024 * 1024)
+static char *read_task_log(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    long start = 0;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long size = ftell(f);
+        if (size > TASK_LOG_READ_CAP) start = size - TASK_LOG_READ_CAP;
+        fseek(f, start, SEEK_SET);
+    }
+    size_t cap = 1 << 16, len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) { fclose(f); return NULL; }
+    for (;;) {
+        if (len + 8192 + 1 > cap) {
+            cap *= 2;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) { free(buf); fclose(f); return NULL; }
+            buf = nb;
+        }
+        size_t n = fread(buf + len, 1, 8192, f);
+        if (n == 0) break;
+        len += n;
+    }
+    fclose(f);
+    buf[len] = '\0';
+    /* A tail read can start mid-line: drop the partial first
+     * line, like the journal loader. */
+    if (start > 0) {
+        char *nl = strchr(buf, '\n');
+        if (nl) memmove(buf, nl + 1, strlen(nl + 1) + 1);
+    }
+    return buf;
+}
+
+int panels_task_parse_line(const char *line, PanelsTaskEvent *out) {
+    if (!line || !out) return 0;
+    memset(out, 0, sizeof *out);
+    char err[64];
+    Json *obj = json_parse(line, err, sizeof err);
+    if (!obj) return 0;
+    if (obj->type != JSON_OBJECT) { json_free(obj); return 0; }
+    const char *event = json_get_string(obj, "event", NULL);
+    if (!event) { json_free(obj); return 0; }
+    copy_str(out->kind, sizeof out->kind, event);
+    copy_str(out->ts, sizeof out->ts,
+             json_get_string(obj, "ts", ""));
+    if (strcmp(event, "created") == 0) {
+        copy_str(out->label, sizeof out->label,
+                 json_get_string(obj, "driver", ""));
+        copy_str(out->text, sizeof out->text,
+                 json_get_string(obj, "brief", ""));
+    } else if (strcmp(event, "message") == 0) {
+        const char *role = json_get_string(obj, "role", "");
+        const char *label = json_get_string(obj, "label", "");
+        if (label && *label)
+            snprintf(out->label, sizeof out->label, "%s %s", role,
+                     label);
+        else
+            copy_str(out->label, sizeof out->label, role);
+        copy_str(out->text, sizeof out->text,
+                 json_get_string(obj, "text", ""));
+    } else if (strcmp(event, "state") == 0) {
+        copy_str(out->label, sizeof out->label,
+                 json_get_string(obj, "state", ""));
+        copy_str(out->text, sizeof out->text,
+                 json_get_string(obj, "note", ""));
+    } else if (strcmp(event, "attachment") == 0) {
+        copy_str(out->label, sizeof out->label,
+                 json_get_string(obj, "name", ""));
+        double bytes = json_get_number(obj, "bytes", 0);
+        snprintf(out->text, sizeof out->text, "%lld bytes",
+                 (long long)bytes);
+    } else if (strcmp(event, "note") == 0) {
+        copy_str(out->text, sizeof out->text,
+                 json_get_string(obj, "text", ""));
+    } else {
+        json_free(obj);
+        return 0;
+    }
+    json_free(obj);
+    return 1;
+}
+
+int panels_task_load_file(const char *path, PanelsTaskEvent *out,
+                          int max) {
+    if (!path || !out || max <= 0) return 0;
+    char *text = read_task_log(path);
+    if (!text) return 0;
+    int count = 0;
+    char *p = text;
+    while (*p && count < max) {
+        char *nl = strchr(p, '\n');
+        size_t linelen = nl ? (size_t)(nl - p) : strlen(p);
+        if (linelen > 0) {
+            /* Parse a NUL-terminated copy: a line can be long
+             * (an answer up to the server's cap). */
+            char *line = (char *)malloc(linelen + 1);
+            if (!line) break;
+            memcpy(line, p, linelen);
+            line[linelen] = '\0';
+            if (panels_task_parse_line(line, &out[count])) count++;
+            free(line);
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    free(text);
+    return count;
+}
+
+int panels_task_summarize_file(const char *path, const char *code,
+                               PanelsTaskSummary *out) {
+    if (!path || !out) return 0;
+    memset(out, 0, sizeof *out);
+    copy_str(out->code, sizeof out->code, code ? code : "");
+    PanelsTaskEvent *events = (PanelsTaskEvent *)malloc(
+        sizeof(PanelsTaskEvent) * 512);
+    if (!events) return 0;
+    int n = panels_task_load_file(path, events, 512);
+    int saw_created = 0;
+    for (int i = 0; i < n; i++) {
+        PanelsTaskEvent *e = &events[i];
+        if (e->ts[0]) copy_str(out->updated, sizeof out->updated, e->ts);
+        if (strcmp(e->kind, "created") == 0) {
+            saw_created = 1;
+            copy_str(out->state, sizeof out->state, "open");
+            copy_str(out->driver, sizeof out->driver, e->label);
+            /* The brief's first line is the display form. */
+            copy_str(out->brief, sizeof out->brief, e->text);
+            char *nl = strchr(out->brief, '\n');
+            if (nl) *nl = '\0';
+        } else if (strcmp(e->kind, "state") == 0) {
+            /* State comes from state events alone, exactly the
+             * server's fold; an answer message is always paired
+             * with one by the writers. */
+            copy_str(out->state, sizeof out->state, e->label);
+        } else if (strcmp(e->kind, "attachment") == 0) {
+            out->attachments++;
+        }
+    }
+    free(events);
+    return saw_created;
 }
 
 /* ---------- separable logic: file classification / bounded read --- */
@@ -545,6 +721,117 @@ static void reload_journals(void) {
     g_jfollow[PANELS_VIEW_ACTIVITY] = 1;
 }
 
+/* ---------- tasks ---------- */
+
+/* List the subdirectories of <data_dir>/tasks (the task codes),
+ * sorted by name, which is code order. */
+static int list_task_dirs(DirItem *items, int max) {
+    char full[TETHER_PATH_MAX + 64];
+    snprintf(full, sizeof full, "%s/tasks", g_data_dir);
+    int count = 0;
+#ifdef _WIN32
+    char pat[TETHER_PATH_MAX + 64];
+    snprintf(pat, sizeof pat, "%s/*", full);
+    wchar_t wpat[1024];
+    if (MultiByteToWideChar(CP_UTF8, 0, pat, -1, wpat, 1024) == 0)
+        return 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wpat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (count >= max) break;
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            continue;
+        char name[256];
+        WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name,
+                            sizeof name, NULL, NULL);
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+            continue;
+        DirItem *it = &items[count];
+        copy_str(it->name, sizeof it->name, name);
+        it->is_dir = 1;
+        it->size = 0;
+        count++;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+#else
+    DIR *dir = opendir(full);
+    if (!dir) return 0;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (count >= max) break;
+        if (strcmp(de->d_name, ".") == 0 ||
+            strcmp(de->d_name, "..") == 0)
+            continue;
+        char child[TETHER_PATH_MAX + 320];
+        snprintf(child, sizeof child, "%s/%s", full, de->d_name);
+        struct stat st;
+        if (stat(child, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        DirItem *it = &items[count];
+        copy_str(it->name, sizeof it->name, de->d_name);
+        it->is_dir = 1;
+        it->size = 0;
+        count++;
+    }
+    closedir(dir);
+#endif
+    qsort(items, (size_t)count, sizeof(DirItem), dir_item_cmp);
+    return count;
+}
+
+static void load_thread(const char *code) {
+    char path[TETHER_PATH_MAX + 64];
+    snprintf(path, sizeof path, "%s/tasks/%s/task.jsonl", g_data_dir,
+             code);
+    g_thread_count = panels_task_load_file(path, g_thread,
+                                           MAX_TASK_EVENTS);
+    copy_str(g_thread_code, sizeof g_thread_code, code);
+}
+
+static void select_task(int index) {
+    if (index < 0 || index >= g_task_count) return;
+    if (index == g_task_sel &&
+        strcmp(g_thread_code, g_tasks[index].code) == 0)
+        return;
+    g_task_sel = index;
+    g_thread_follow = 1;
+    g_thread_scroll_px = 0;
+    load_thread(g_tasks[index].code);
+}
+
+static void reload_tasks(void) {
+    char keep[16] = "";
+    if (g_task_count > 0)
+        copy_str(keep, sizeof keep, g_tasks[g_task_sel].code);
+    DirItem items[256];
+    int n = g_data_dir[0] ? list_task_dirs(items, 256) : 0;
+    g_task_count = 0;
+    for (int i = 0; i < n && g_task_count < MAX_TASKS; i++) {
+        char path[TETHER_PATH_MAX + 64];
+        snprintf(path, sizeof path, "%s/tasks/%s/task.jsonl",
+                 g_data_dir, items[i].name);
+        PanelsTaskSummary s;
+        if (panels_task_summarize_file(path, items[i].name, &s))
+            g_tasks[g_task_count++] = s;
+    }
+    if (g_task_count == 0) {
+        g_task_sel = 0;
+        g_thread_count = 0;
+        g_thread_code[0] = '\0';
+        return;
+    }
+    g_task_sel = 0;
+    for (int i = 0; i < g_task_count; i++)
+        if (strcmp(g_tasks[i].code, keep) == 0) g_task_sel = i;
+    /* Reload the selected thread in place (scroll preserved);
+     * a different selected code resets the thread scroll. */
+    if (strcmp(g_thread_code, g_tasks[g_task_sel].code) != 0) {
+        g_thread_follow = 1;
+        g_thread_scroll_px = 0;
+    }
+    load_thread(g_tasks[g_task_sel].code);
+}
+
 /* ---------- lifecycle ---------- */
 
 void panels_init(void) {
@@ -590,10 +877,11 @@ void panels_refresh(void) {
     rebuild_tree();
     compute_visible();
     reload_journals();
+    reload_tasks();
 }
 
 void panels_set_view(PanelsView view) {
-    if (view < PANELS_VIEW_SESSIONS || view > PANELS_VIEW_ACTIVITY) return;
+    if (view < PANELS_VIEW_SESSIONS || view > PANELS_VIEW_TASKS) return;
     if (view != g_view) {
         g_view = view;
         panels_refresh();
@@ -890,6 +1178,151 @@ static void paint_journal_like(MtDraw *d, float x, float y, float w,
     mt_draw_clip_end(d);
 }
 
+/* Compose the one display string for a thread event. */
+static void task_display(const PanelsTaskEvent *e, char *out,
+                         size_t cap) {
+    if (strcmp(e->kind, "created") == 0) {
+        snprintf(out, cap, "%s  brief  %s", e->ts, e->text);
+    } else if (strcmp(e->kind, "message") == 0) {
+        snprintf(out, cap, "%s  %s  %s", e->ts, e->label, e->text);
+    } else if (strcmp(e->kind, "state") == 0) {
+        snprintf(out, cap, "%s  state: %s%s%s%s", e->ts, e->label,
+                 e->text[0] ? " (" : "", e->text, e->text[0] ? ")" : "");
+    } else if (strcmp(e->kind, "attachment") == 0) {
+        snprintf(out, cap, "%s  file: %s (%s)", e->ts, e->label,
+                 e->text);
+    } else {
+        snprintf(out, cap, "%s  note  %s", e->ts, e->text);
+    }
+}
+
+static void paint_tasks(MtDraw *d, float x, float y, float w,
+                        float h) {
+    float top = paint_header(d, x, y, w, "Tasks",
+                             "one folder per code in the data "
+                             "directory");
+    if (g_task_count == 0) {
+        paint_message(d, x, top, w,
+                      "No tasks yet. Tasks are created through "
+                      "the tether server (the task_create tool) "
+                      "and live in the data directory's tasks "
+                      "folder; a task's brief, its answer, and "
+                      "its files are saved together under its "
+                      "code.");
+        return;
+    }
+    float list_w = w * 0.36f;
+    float view_x = x + list_w + 14.0f;
+    float view_w = w - list_w - 14.0f;
+    float avail = (y + h) - top;
+    int visible = (int)(avail / (ROW_TASK_H + 4.0f));
+    if (visible < 1) visible = 1;
+    g_task_visible = visible;
+    if (g_task_sel < g_task_scroll) g_task_scroll = g_task_sel;
+    if (g_task_sel >= g_task_scroll + visible)
+        g_task_scroll = g_task_sel - visible + 1;
+    if (g_task_scroll < 0) g_task_scroll = 0;
+    {
+        int max_scroll = g_task_count - visible;
+        if (max_scroll < 0) max_scroll = 0;
+        if (g_task_scroll > max_scroll) g_task_scroll = max_scroll;
+    }
+    g_tlist_rx = x; g_tlist_ry = top; g_tlist_rw = list_w;
+    g_tlist_rh = avail;
+
+    /* The code list. */
+    mt_draw_clip_begin(d, x, top, list_w, avail);
+    float ry = top;
+    for (int i = g_task_scroll;
+         i < g_task_count && ry < y + h; i++, ry += ROW_TASK_H + 4.0f) {
+        PanelsTaskSummary *t = &g_tasks[i];
+        mt_draw_fill_round_rect(d, x, ry, list_w, ROW_TASK_H, 6.0f,
+                                i == g_task_sel ? COL_CARD_SEL
+                                                : COL_CARD);
+        if (i == g_task_sel)
+            mt_draw_stroke_round_rect(d, x, ry, list_w, ROW_TASK_H,
+                                      6.0f, COL_ACCENT, 1.0f);
+        char line1[96];
+        snprintf(line1, sizeof line1, "%s  ·  %s", t->code, t->state);
+        mt_draw_text(d, line1, x + 10.0f, ry + 4.0f, list_w - 16.0f,
+                     15.0f, 12.5f, COL_TEXT, 1);
+        mt_draw_text(d, t->brief, x + 10.0f, ry + 22.0f,
+                     list_w - 16.0f, 14.0f, 11.0f, COL_DIM, 0);
+        add_hit(x, ry, list_w, ROW_TASK_H, HIT_TASK_ROW, i);
+    }
+    mt_draw_clip_end(d);
+    mt_draw_fill_rect(d, x + list_w + 6.0f, top, 1.0f, avail,
+                      COL_BORDER);
+
+    /* The selected task's thread. */
+    PanelsTaskSummary *sel = &g_tasks[g_task_sel];
+    char head[256];
+    snprintf(head, sizeof head, "%s  ·  %s%s%s  ·  %d attachment%s",
+             sel->code, sel->state,
+             sel->driver[0] ? "  ·  driver: " : "",
+             sel->driver[0] ? sel->driver : "",
+             sel->attachments, sel->attachments == 1 ? "" : "s");
+    mt_draw_text(d, head, view_x, top, view_w, 16.0f, 12.5f,
+                 COL_TEXT, 1);
+    float thread_top = top + 24.0f;
+    float bar_h = 40.0f;
+    float thread_h = (y + h - bar_h) - thread_top;
+    if (thread_h < 40.0f) thread_h = 40.0f;
+    g_thread_rx = view_x; g_thread_ry = thread_top;
+    g_thread_rw = view_w; g_thread_rh = thread_h;
+    g_thread_view_h = thread_h;
+
+    char buf[1400];
+    float total = 0;
+    for (int i = 0; i < g_thread_count; i++) {
+        task_display(&g_thread[i], buf, sizeof buf);
+        total += mt_measure_text(d, buf, view_w - 16.0f, 12.0f, 0) +
+                 14.0f;
+    }
+    g_thread_total = total;
+    float max_scroll = total - thread_h;
+    if (max_scroll < 0) max_scroll = 0;
+    if (g_thread_follow) g_thread_scroll_px = max_scroll;
+    if (g_thread_scroll_px > max_scroll)
+        g_thread_scroll_px = max_scroll;
+    if (g_thread_scroll_px < 0) g_thread_scroll_px = 0;
+
+    mt_draw_clip_begin(d, view_x, thread_top, view_w, thread_h);
+    float ey = thread_top - g_thread_scroll_px;
+    for (int i = 0; i < g_thread_count; i++) {
+        task_display(&g_thread[i], buf, sizeof buf);
+        float eh = mt_measure_text(d, buf, view_w - 16.0f, 12.0f, 0) +
+                   10.0f;
+        if (ey + eh >= thread_top && ey <= thread_top + thread_h) {
+            mt_draw_fill_round_rect(d, view_x, ey, view_w, eh, 6.0f,
+                                    COL_CARD);
+            mt_draw_text(d, buf, view_x + 8.0f, ey + 5.0f,
+                         view_w - 16.0f, eh - 6.0f, 12.0f, COL_TEXT,
+                         0);
+        }
+        ey += eh + 4.0f;
+    }
+    mt_draw_clip_end(d);
+
+    /* The bottom bar: Reply, the one write affordance, or the
+     * honest closed state. */
+    float by = y + h - 32.0f;
+    if (strcmp(sel->state, "closed") == 0) {
+        mt_draw_text(d, "This task is closed. It takes no further "
+                        "replies.",
+                     view_x, by + 6.0f, view_w, 16.0f, 12.0f,
+                     COL_DIM, 0);
+    } else {
+        float btn_w = 96.0f, btn_h = 28.0f;
+        float bx = view_x + view_w - btn_w;
+        mt_draw_fill_round_rect(d, bx, by, btn_w, btn_h, 7.0f,
+                                COL_ACCENT);
+        mt_draw_text(d, "Reply", bx + 28.0f, by + 6.0f, btn_w - 8.0f,
+                     16.0f, 12.5f, COL_WHITE, 1);
+        add_hit(bx, by, btn_w, btn_h, HIT_TASK_REPLY, g_task_sel);
+    }
+}
+
 void panels_paint(MtDraw *d, float x, float y, float w, float h) {
     if (!d || w <= 0 || h <= 0) return;
     g_hit_count = 0;
@@ -898,6 +1331,7 @@ void panels_paint(MtDraw *d, float x, float y, float w, float h) {
         case PANELS_VIEW_FILES: paint_files(d, x, y, w, h); break;
         case PANELS_VIEW_JOURNAL: paint_journal_like(d, x, y, w, h, 0); break;
         case PANELS_VIEW_ACTIVITY: paint_journal_like(d, x, y, w, h, 1); break;
+        case PANELS_VIEW_TASKS: paint_tasks(d, x, y, w, h); break;
     }
 }
 
@@ -1046,6 +1480,7 @@ int panels_click(float mx, float my, PanelsAction *out) {
     if (out) {
         out->kind = PANELS_ACTION_NONE;
         out->session_id[0] = '\0';
+        out->task_code[0] = '\0';
     }
     for (int i = g_hit_count - 1; i >= 0; i--) {
         Hit *hit = &g_hits[i];
@@ -1065,6 +1500,18 @@ int panels_click(float mx, float my, PanelsAction *out) {
             }
             return 1;
         }
+        if (hit->kind == HIT_TASK_ROW) {
+            select_task(hit->index);
+            return 1;
+        }
+        if (hit->kind == HIT_TASK_REPLY) {
+            if (out && hit->index >= 0 && hit->index < g_task_count) {
+                out->kind = PANELS_ACTION_TASK_REPLY;
+                copy_str(out->task_code, sizeof out->task_code,
+                         g_tasks[hit->index].code);
+            }
+            return 1;
+        }
         if (hit->kind == HIT_FILE_ROW) {
             /* Find the visible position for selection bookkeeping. */
             for (int vi = 0; vi < g_vis_count; vi++)
@@ -1080,6 +1527,28 @@ int panels_click(float mx, float my, PanelsAction *out) {
         }
     }
     return 0;
+}
+
+static void thread_scroll_by(float delta) {
+    g_thread_scroll_px += delta;
+    if (g_thread_scroll_px < 0) g_thread_scroll_px = 0;
+    float max_scroll = g_thread_total - g_thread_view_h;
+    if (max_scroll < 0) max_scroll = 0;
+    if (g_thread_scroll_px > max_scroll)
+        g_thread_scroll_px = max_scroll;
+    g_thread_follow = (g_thread_scroll_px >= max_scroll - 1.0f);
+}
+
+static void tasks_wheel(int steps, int to_list) {
+    if (to_list) {
+        int max_scroll = g_task_count - g_task_visible;
+        if (max_scroll < 0) max_scroll = 0;
+        g_task_scroll -= steps * 3;
+        if (g_task_scroll < 0) g_task_scroll = 0;
+        if (g_task_scroll > max_scroll) g_task_scroll = max_scroll;
+    } else {
+        thread_scroll_by(-(float)steps * 54.0f);
+    }
 }
 
 static void journal_scroll_by(float delta) {
@@ -1126,6 +1595,9 @@ void panels_wheel(int steps) {
         case PANELS_VIEW_ACTIVITY:
             journal_scroll_by(delta);
             break;
+        case PANELS_VIEW_TASKS:
+            tasks_wheel(steps, 0);
+            break;
     }
 }
 
@@ -1134,6 +1606,18 @@ void panels_wheel_at(float mx, float my, int steps) {
      * routing existed, opening a file captured the wheel for the
      * viewer and a long tree beside it could not be wheeled at all
      * (its rows were reachable only by keyboard selection). */
+    if (g_view == PANELS_VIEW_TASKS && g_task_count > 0) {
+        if (mx >= g_tlist_rx && mx < g_tlist_rx + g_tlist_rw &&
+            my >= g_tlist_ry && my < g_tlist_ry + g_tlist_rh) {
+            tasks_wheel(steps, 1);
+            return;
+        }
+        if (mx >= g_thread_rx && mx < g_thread_rx + g_thread_rw &&
+            my >= g_thread_ry && my < g_thread_ry + g_thread_rh) {
+            tasks_wheel(steps, 0);
+            return;
+        }
+    }
     if (g_view == PANELS_VIEW_FILES && g_open_loaded &&
         g_open_result == PANELS_FILE_OK) {
         if (mx >= g_list_rx && mx < g_list_rx + g_list_rw &&
@@ -1154,6 +1638,7 @@ int panels_key(int key, PanelsAction *out) {
     if (out) {
         out->kind = PANELS_ACTION_NONE;
         out->session_id[0] = '\0';
+        out->task_code[0] = '\0';
     }
     if (key == PANELS_KEY_REFRESH) {
         panels_refresh();
@@ -1224,6 +1709,40 @@ int panels_key(int key, PanelsAction *out) {
                 } else {
                     open_file(ei);
                 }
+                return 1;
+            }
+            return 0;
+        case PANELS_VIEW_TASKS:
+            if (key == PANELS_KEY_UP && g_task_sel > 0) {
+                select_task(g_task_sel - 1);
+                return 1;
+            }
+            if (key == PANELS_KEY_DOWN &&
+                g_task_sel < g_task_count - 1) {
+                select_task(g_task_sel + 1);
+                return 1;
+            }
+            if (key == PANELS_KEY_PAGE_UP) {
+                thread_scroll_by(-g_thread_view_h);
+                return 1;
+            }
+            if (key == PANELS_KEY_PAGE_DOWN) {
+                thread_scroll_by(g_thread_view_h);
+                return 1;
+            }
+            if (key == PANELS_KEY_HOME) {
+                select_task(0);
+                return 1;
+            }
+            if (key == PANELS_KEY_END) {
+                select_task(g_task_count - 1);
+                return 1;
+            }
+            if (key == PANELS_KEY_ENTER && g_task_count > 0 && out &&
+                strcmp(g_tasks[g_task_sel].state, "closed") != 0) {
+                out->kind = PANELS_ACTION_TASK_REPLY;
+                copy_str(out->task_code, sizeof out->task_code,
+                         g_tasks[g_task_sel].code);
                 return 1;
             }
             return 0;

@@ -34,6 +34,7 @@
 #include "draw.h"
 #include "tether.h"
 #include "../server/core.h" /* tether_data_dir (Area C sessions dir) */
+#include "../server/json.h" /* StrBuf: building tool-call args (task_reply) */
 #include "update.h"
 #include "config.h"
 #include "agent.h"
@@ -275,13 +276,15 @@ static int g_hover_mic = 0;
  * (integration-d's recommendation, adopted): Chat, Sessions,
  * Files, Journal, Activity, Settings on Ctrl+1..6.
  * Phase 4 (U-07) appends a seventh: 6 Browser, on Ctrl+7,
- * appended so every existing index keeps its meaning. */
+ * appended so every existing index keeps its meaning. The
+ * task system appends an eighth the same way: 7 Tasks, on
+ * Ctrl+8. */
 static int g_view = 0;
-static RECT g_view_rects[7];
+static RECT g_view_rects[8];
 static int g_hover_view = -1;
-static const char *const VIEW_NAMES[7] = {
+static const char *const VIEW_NAMES[8] = {
     "Chat", "Sessions", "Files", "Journal", "Activity", "Settings",
-    "Browser"
+    "Browser", "Tasks"
 };
 
 /* Browser view state (Phase 4, U-07): the panel model from
@@ -447,6 +450,12 @@ static void input_status_refresh_from(const char *text, int is_error) {
 }
 static int g_busy = 0;        /* a tool call is in flight */
 static int g_shell_armed = 0; /* next Enter in the box is a shell command */
+/* The Tasks view's Reply affordance arms the box the same way:
+ * the next Enter is a task_reply follow-up to this code, sent
+ * through the server (and its permission gates) like any other
+ * call. Escape in the box cancels. */
+static int g_task_reply_armed = 0;
+static char g_task_reply_code[16] = "";
 static int g_updating = 0;
 static int g_update_behind = 0; /* a check found an update; next
                                  * update click applies it */
@@ -647,7 +656,30 @@ static void edit_send(void) {
     char *utf8 = (char *)malloc((size_t)need);
     if (utf8) {
         WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, need, NULL, NULL);
-        if (g_shell_armed) {
+        if (g_task_reply_armed) {
+            g_task_reply_armed = 0;
+            ShowWindow(g_edit, SW_HIDE);
+            char label[64];
+            snprintf(label, sizeof label, "You (task_reply %s)",
+                     g_task_reply_code);
+            add_message(KIND_USER, label, utf8);
+            StrBuf ab;
+            sb_init(&ab);
+            sb_puts(&ab, "{\"code\":");
+            sb_put_json_string(&ab, g_task_reply_code);
+            sb_puts(&ab, ",\"text\":");
+            sb_put_json_string(&ab, utf8);
+            sb_putc(&ab, '}');
+            if (ab.buf && tether_call("task_reply", ab.buf) == 0) {
+                g_busy = 1;
+            } else {
+                add_message(KIND_TETHER, "Tether",
+                            "That reply was not sent: the tether is "
+                            "not connected, or another call is still "
+                            "running.");
+            }
+            sb_free(&ab);
+        } else if (g_shell_armed) {
             g_shell_armed = 0;
             add_message(KIND_USER, "You (shell_exec)", utf8);
             if (tether_call_shell(utf8) == 0) {
@@ -900,6 +932,13 @@ static LRESULT CALLBACK edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         refresh();
         return 0;
     }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE && g_task_reply_armed) {
+        g_task_reply_armed = 0;
+        ShowWindow(g_edit, SW_HIDE);
+        add_message(KIND_TETHER, "Tether", "Task reply cancelled.");
+        refresh();
+        return 0;
+    }
     if (msg == WM_KEYDOWN && wp == VK_ESCAPE && g_shell_armed) {
         g_shell_armed = 0;
         add_message(KIND_TETHER, "Tether", "Shell command cancelled.");
@@ -934,8 +973,15 @@ static void layout_edit(void) {
 static void set_view(int v) {
     if (v == g_view) { refresh(); return; }
     if (g_view == 5 && v != 5) settings_note_view_left();
+    /* An armed task reply belongs to the Tasks view; leaving
+     * the view disarms it, so a later Enter in Chat can never
+     * send one by surprise. */
+    if (v != 7 && g_task_reply_armed) g_task_reply_armed = 0;
     g_view = v;
-    if (v == 6) {
+    if (v == 7) {
+        panels_set_view(PANELS_VIEW_TASKS);
+        ShowWindow(g_edit, SW_HIDE);
+    } else if (v == 6) {
         /* Browser view: hide the input shell and ask the server
          * for a fresh browser_status (its result refreshes the
          * panel where results arrive). One call at a time, like
@@ -1016,6 +1062,31 @@ static void handle_panels_action(const PanelsAction *act) {
         mt_config_set("active_session", act->session_id);
         load_session_into_view(act->session_id);
         set_view(0);
+    } else if (act->kind == PANELS_ACTION_TASK_REPLY) {
+        if (g_tstate != 2) {
+            add_message(KIND_TETHER, "Tether",
+                        "A task reply is sent through the tether "
+                        "server, so connect first. The task itself "
+                        "is saved on disk and keeps its thread "
+                        "either way.");
+            refresh();
+            return;
+        }
+        snprintf(g_task_reply_code, sizeof g_task_reply_code, "%s",
+                 act->task_code);
+        g_task_reply_armed = 1;
+        char msg[320];
+        snprintf(msg, sizeof msg,
+                 "Type the follow-up for %s in the box below and "
+                 "press Enter. It is sent with task_reply, under "
+                 "the server's permission model, and lands on the "
+                 "task's thread under its code. Escape in the box "
+                 "cancels.", g_task_reply_code);
+        add_message(KIND_TETHER, "Tether", msg);
+        ShowWindow(g_edit, SW_SHOW);
+        layout_edit();
+        SetFocus(g_edit);
+        refresh();
     }
 }
 
@@ -3137,6 +3208,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         perms_poll();
                         sync_perm_cards();
                     }
+                    /* A task_reply result means the task's
+                     * thread changed on disk; re-read the
+                     * panels so the Tasks view shows it. */
+                    if (strcmp(res->tool, "task_reply") == 0)
+                        panels_refresh();
                     /* Phase 2 (Area G): the listener line rides
                      * the machine_status result text; parse it
                      * here, the only place that text exists. */

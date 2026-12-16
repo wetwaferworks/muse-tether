@@ -212,7 +212,7 @@ echo "== panels logic, native unit test =="
 # test rather than failing it; noted in the Phase 3 report).
 mkdir -p /tmp/panels-test
 if gcc -std=c17 -Wall -Wextra -O2 -Iapp -o build/test_panels \
-        tests/test_panels.c app/panels.c \
+        tests/test_panels.c app/panels.c server/json.c \
         && ./build/test_panels > build/test-panels-latest.log 2>&1; then
     pass "panels logic native test ($(tail -1 build/test-panels-latest.log))"
 else

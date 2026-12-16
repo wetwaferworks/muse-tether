@@ -7,7 +7,8 @@
  *   shortcut_send, shortcut_talk, shortcut_view_chat,
  *   shortcut_view_sessions, shortcut_view_files,
  *   shortcut_view_journal, shortcut_view_activity,
- *   shortcut_view_settings, shortcut_stop
+ *   shortcut_view_settings, shortcut_view_browser,
+ *   shortcut_view_tasks, shortcut_stop
  * Values are chord text ("Ctrl+Enter", "Ctrl+1", "Esc", "Off").
  *
  * Conflict rule, enforced here so every editor surface inherits
@@ -36,6 +37,7 @@ enum {
     MT_KEYACT_VIEW_ACTIVITY,
     MT_KEYACT_VIEW_SETTINGS,
     MT_KEYACT_VIEW_BROWSER,
+    MT_KEYACT_VIEW_TASKS,
     MT_KEYACT_STOP,
     MT_KEYACT_COUNT
 };

@@ -207,6 +207,66 @@ int main(void){
         CHECK(panels_scroll_row_visible(380.0f,26.0f,100.0f,280.0f)==0);
         CHECK(panels_scroll_row_visible(500.0f,26.0f,100.0f,280.0f)==0);
     }
+    /* ---------- the task log: parse, fold, load ---------- */
+    {
+        const char *path = "/tmp/tether-panels-task.jsonl";
+        const char *log =
+            "{\"ts\":\"2026-12-16T07:00:00Z\",\"event\":\"created\","
+            "\"state\":\"open\",\"driver\":\"echoer\","
+            "\"origin\":\"stdio\",\"brief\":\"Echo this\\nbrief\"}\n"
+            "{\"ts\":\"2026-12-16T07:00:01Z\",\"event\":\"state\","
+            "\"state\":\"working\",\"note\":\"dispatched\"}\n"
+            "{\"ts\":\"2026-12-16T07:00:02Z\",\"event\":\"message\","
+            "\"role\":\"answer\",\"label\":\"echoer\","
+            "\"text\":\"Echo this\"}\n"
+            "{\"ts\":\"2026-12-16T07:00:03Z\",\"event\":\"state\","
+            "\"state\":\"answered\",\"note\":\"\"}\n"
+            "{\"ts\":\"2026-12-16T07:00:04Z\",\"event\":\"attachment\","
+            "\"name\":\"notes.md\",\"bytes\":42}\n"
+            "{\"ts\":\"2026-12-16T07:00:05Z\",\"event\":\"note\","
+            "\"text\":\"a note\"}\n"
+            "{\"ts\":\"2026-12-16T07:00:06Z\",\"event\":\"crea"; /* torn */
+        write_file(path, log, strlen(log));
+
+        PanelsTaskEvent ev;
+        CHECK(panels_task_parse_line(
+                  "{\"ts\":\"t\",\"event\":\"message\",\"role\":"
+                  "\"followup\",\"label\":\"app\",\"text\":\"hi\"}",
+                  &ev) == 1);
+        CHECK(strcmp(ev.kind, "message") == 0 &&
+              strcmp(ev.label, "followup app") == 0 &&
+              strcmp(ev.text, "hi") == 0);
+        CHECK(panels_task_parse_line("not json", &ev) == 0);
+        CHECK(panels_task_parse_line("{\"no\":\"event\"}", &ev) == 0);
+        CHECK(panels_task_parse_line(NULL, &ev) == 0);
+
+        PanelsTaskSummary s;
+        CHECK(panels_task_summarize_file(path, "T-0007", &s) == 1);
+        CHECK(strcmp(s.code, "T-0007") == 0);
+        CHECK(strcmp(s.state, "answered") == 0);
+        CHECK(strcmp(s.driver, "echoer") == 0);
+        CHECK(strcmp(s.brief, "Echo this") == 0); /* first line only */
+        CHECK(strcmp(s.updated, "2026-12-16T07:00:05Z") == 0);
+        CHECK(s.attachments == 1);
+
+        PanelsTaskEvent evs[16];
+        int n = panels_task_load_file(path, evs, 16);
+        CHECK(n == 6); /* the torn line is not an event */
+        CHECK(n == 6 && strcmp(evs[0].kind, "created") == 0 &&
+              strcmp(evs[2].label, "answer echoer") == 0 &&
+              strcmp(evs[3].kind, "state") == 0 &&
+              strcmp(evs[3].label, "answered") == 0 &&
+              strcmp(evs[4].kind, "attachment") == 0 &&
+              strcmp(evs[4].text, "42 bytes") == 0 &&
+              strcmp(evs[5].kind, "note") == 0);
+
+        PanelsTaskSummary none;
+        CHECK(panels_task_summarize_file(
+                  "/tmp/tether-panels-no-such.jsonl", "T-0001",
+                  &none) == 0);
+        CHECK(panels_task_load_file("/tmp/tether-panels-no-such.jsonl",
+                                    evs, 16) == 0);
+    }
     printf("panels tests: %d checks, %d failures\n",checks,fails);
     return fails?1:0;
 }
