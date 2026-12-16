@@ -8,7 +8,7 @@ it, and the one step that needs JD's own hand.
 
 What this document is not: an authorization, a join, or a test
 result. No join has been attempted. The span described here is
-unbuilt and untested until the scheduled step in the last section
+unbuilt and untested until the scheduled step in section 7
 is taken with JD present. See "The one step that needs JD's hand"
 below.
 
@@ -71,7 +71,7 @@ ever used: the upstream Tailscale client is never installed, and
 3. The link is shown to JD. Only JD can approve the device, in his
    own Tailscale admin console. Nobody on the bench side can
    approve it, and no step in this document substitutes for that
-   approval. (This is the step called out in the last section.)
+   approval. (This is the step called out in section 7.)
 4. The bench device requests the name `muse` on the tailnet.
 5. After JD approves, enrollment is confirmed on the bench with:
 
@@ -165,7 +165,7 @@ sides:
   document names the setting; it does not and must not contain a
   value.
 - It reaches Elfie's side only through a channel JD chooses, at
-  the scheduled join step (see the last section). On the bench it
+  the scheduled join step (see section 7). On the bench it
   is held in protected storage.
 - It is presented in exactly one place: inside the `tether/auth`
   handshake, as the first line of a connection to the server. It
@@ -197,7 +197,70 @@ The bench's place on the tailnet is deliberately small:
 - The tailnet gets the bench a path to the listener. The gates
   decide what may travel it, call by call, and JD holds the gates.
 
-## 6. The one step that needs JD's hand
+## 6. Short-code pairing
+
+A client that does not yet hold any credential can pair
+without the token ever being typed, read aloud, or carried
+through chat. The token stays what it has always been: the
+listener will not start without one in `tether.conf`, and
+`tether/auth` with it works exactly as section 1 describes.
+Short-code pairing is a second door beside it, not a change
+to it.
+
+The flow, from the client's side:
+
+1. The client's first line on a fresh connection is
+   `{"method":"tether/pair","params":{"client":"<a short
+   label>"}}`. The label is optional and names the client on
+   the owner's card; it is not a credential.
+2. The server answers with a notification (no `id`):
+   `{"method":"tether/pair/code","params":{"code":"NNNNNN",
+   "expires_in":300}}`. The client shows the six-digit code
+   on its own screen. The server keeps only a SHA-256 hash of
+   the code, and writes the pending request (peer address,
+   label, code, expiry) to `pairing-request.txt` in the data
+   directory, where the app reads it.
+3. The app shows a card with the code and the requesting
+   address, in the Settings wizard's pairing step and as a
+   live card in Chat. The owner compares the card's code with
+   the code on the client's screen and approves or denies.
+   The app records the decision in `pairing-decision.txt`,
+   naming the code the card displayed.
+4. On approval, the server checks the decision's code against
+   its hash. A match mints a credential for this client (128
+   bits from the OS CSPRNG, hex), stores only its SHA-256 in
+   `paired-clients.txt`, and delivers the value once, as the
+   pair response on the same connection:
+   `{"result":{"paired":true,"credential":"...","path":
+   "short-code"}}`. The connection is then authenticated and
+   dispatch proceeds. The client keeps the credential and
+   presents it in later `tether/auth` handshakes, which the
+   server accepts alongside the configured token.
+
+Fail closed, every other way out:
+
+- Deny in the app: error `-32002`, connection closed.
+- Five minutes pass with no decision: error `-32003`,
+  connection closed. (The `MUSE_TETHER_PAIR_TTL_SECONDS`
+  environment variable overrides the TTL, 1 to 3600 seconds,
+  as a test hook.)
+- A decision whose code does not match: journaled without
+  the value, and counted. Three mismatches end the pairing:
+  error `-32004`, connection closed.
+- The client speaks out of turn, disconnects, or the kill
+  switch engages while a pairing is pending: the pairing is
+  cancelled and the connection closes.
+
+The journal records the path and the outcome for every
+pairing (requested, approved by the short-code path, denied,
+mismatched, locked out, expired, cancelled) with the peer
+address and the time. It never records a code or a credential
+value, on either side: the app's journal follows the same
+rule for its decisions. A paired credential is per client
+and long-lived; revoking one is removing its line from
+`paired-clients.txt` on the server.
+
+## 7. The one step that needs JD's hand
 
 **Approving the bench node in JD's Tailscale admin console.**
 
