@@ -42,7 +42,7 @@ mkdir -p build
 echo "== building server, bridge, shim, driver double =="
 gcc -std=c17 -Wall -Wextra -O2 -o build/tether-server \
     server/main.c server/core.c server/tools.c server/filetools.c server/screen.c \
-    server/systools.c server/transfer.c server/browser.c server/telemetry.c server/console.c server/sha256.c server/input.c \
+    server/systools.c server/transfer.c server/browser.c server/telemetry.c server/console.c server/tasks.c server/sha256.c server/input.c \
     server/json.c server/dispatch.c server/listener.c || { fail "server builds"; echo "SMOKE-BRIDGE: aborted"; exit 1; }
 ./bridge/build.sh build > "$WORK/bridge-build.log" 2>&1 || { fail "bridge builds (see $WORK/bridge-build.log)"; echo "SMOKE-BRIDGE: aborted"; exit 1; }
 pass "server, bridge, and shim build"

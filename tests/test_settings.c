@@ -237,7 +237,7 @@ int main(void) {
     /* --- shortcut table (seven views since Phase 4's U-07
      * Browser view; was six, when digit 7 asserted NULL) --- */
     CHECK(mt_shortcuts_count() >= 8);
-    for (int d = 1; d <= 7; d++) {
+    for (int d = 1; d <= 8; d++) {
         const MtShortcut *sc = mt_shortcut_for_view_key(d);
         CHECK(sc != NULL);
         if (sc) {
@@ -245,7 +245,7 @@ int main(void) {
             CHECK(sc->view == d - 1);
         }
     }
-    CHECK(mt_shortcut_for_view_key(8) == NULL);
+    CHECK(mt_shortcut_for_view_key(9) == NULL);
     CHECK(mt_shortcut_for_view_key(0) == NULL);
     int saw_send = 0, saw_ptt = 0;
     for (int i = 0; i < mt_shortcuts_count(); i++) {
