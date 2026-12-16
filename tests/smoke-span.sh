@@ -39,7 +39,7 @@ mkdir -p build
 gcc -std=c17 -Wall -Wextra -O2 -o build/tether-server \
     server/main.c server/core.c server/tools.c server/filetools.c server/screen.c \
     server/systools.c server/transfer.c server/browser.c server/telemetry.c server/console.c server/sha256.c server/input.c \
-    server/json.c server/dispatch.c server/listener.c 2>"$WORK/server-build.log" \
+    server/json.c server/dispatch.c server/listener.c server/pairing.c 2>"$WORK/server-build.log" \
     || { fail "server builds"; echo "SMOKE-SPAN: aborted"; exit 1; }
 gcc -std=c17 -Wall -Wextra -O2 -o build/tether-chatd \
     server/chatd_main.c server/chatd.c server/core.c server/json.c -lpthread \

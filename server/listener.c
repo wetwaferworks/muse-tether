@@ -6,12 +6,16 @@
  *
  * Framing is the same newline-delimited JSON-RPC as stdio. The
  * first line on a connection must be the tether/auth pairing
- * handshake; until it succeeds, nothing is dispatched. After
- * auth, lines go through tether_dispatch_line with origin
- * "tailnet", sharing the stdio path's gate and journal.
+ * handshake or a tether/pair short-code request (server/
+ * pairing.c); until one of them succeeds, nothing is
+ * dispatched. After auth, lines go through tether_dispatch_line
+ * with origin "tailnet", sharing the stdio path's gate and
+ * journal.
  *
  * The pairing token is compared in constant time and is never
- * journaled, echoed, or logged in any form.
+ * journaled, echoed, or logged in any form. The short code and
+ * the credentials it mints are handled to the same standard
+ * (see pairing.h).
  *
  * Platform split: POSIX sockets + pthread on Linux, Winsock +
  * CreateThread on Windows. Windows link libraries (the
@@ -27,6 +31,7 @@
 
 #include "dispatch.h"
 #include "json.h"
+#include "pairing.h"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -341,14 +346,17 @@ static void send_auth_ok(SockFd s, const Json *id) {
     sb_free(&sb);
 }
 
-/* The first line must be the tether/auth request carrying
- * params.token. Returns 1 when authenticated. On any failure an
- * error reply has been sent; the caller drops the connection.
- * Neither the configured token nor the attempted value is ever
- * journaled. */
-static int authenticate(TetherConfig *cfg, SockFd s, const char *line) {
-    char err[128];
-    Json *req = json_parse(line, err, sizeof err);
+/* The first line's tether/auth form: params.token must match
+ * the configured pairing token (constant time) or a credential
+ * minted by an earlier short-code pairing (its SHA-256 is in
+ * paired-clients.txt). *via_paired is set to 1 for the second
+ * path so the caller can journal which path authenticated.
+ * Returns 1 when authenticated. On any failure an error reply
+ * has been sent; the caller drops the connection. Neither the
+ * configured token nor the attempted value is ever journaled. */
+static int authenticate(TetherConfig *cfg, SockFd s, const Json *req,
+                        int *via_paired) {
+    *via_paired = 0;
     if (!req) {
         send_error_line(s, NULL, -32001, "authentication failed");
         return 0;
@@ -357,15 +365,148 @@ static int authenticate(TetherConfig *cfg, SockFd s, const char *line) {
     const char *method = json_get_string(req, "method", NULL);
     const Json *params = json_get(req, "params");
     const char *token = json_get_string(params, "token", NULL);
-    int ok = method && strcmp(method, "tether/auth") == 0 && token &&
-             token_equal(token, cfg->pairing_token);
+    int ok = 0;
+    if (method && strcmp(method, "tether/auth") == 0 && token) {
+        if (token_equal(token, cfg->pairing_token)) {
+            ok = 1;
+        } else if (tether_pairing_credential_accepted(cfg, token)) {
+            ok = 1;
+            *via_paired = 1;
+        }
+    }
     if (ok) {
         send_auth_ok(s, id);
     } else {
         send_error_line(s, id, -32001, "authentication failed");
     }
-    json_free(req);
     return ok;
+}
+
+/* The first line's tether/pair form: the short-code flow
+ * (pairing.h). The code is sent to the client as a
+ * tether/pair/code notification so the client can show it;
+ * the response to the request itself is held until the owner
+ * decides in the app, the request expires, or the client goes
+ * away. While the decision is outstanding nothing is
+ * dispatched: a line arriving in that window, or the client's
+ * disconnect, ends the pairing (fail closed), as does the
+ * kill switch. On approval the minted credential is the
+ * response's payload and the connection proceeds to dispatch,
+ * authenticated. Returns 1 only on that outcome. */
+static int run_pairing(TetherConfig *cfg, SockFd s, const Json *req,
+                       const char *peer) {
+    const Json *id = json_get(req, "id");
+    const Json *params = json_get(req, "params");
+    const char *client_label = json_get_string(params, "client", NULL);
+
+    if (tether_kill_switch_engaged(cfg)) {
+        send_error_line(s, id, -32001, "pairing unavailable");
+        return 0;
+    }
+    char code[TETHER_PAIR_CODE_LEN + 1];
+    int ttl = 0;
+    if (!tether_pairing_begin(cfg, peer, client_label,
+                              code, sizeof code, &ttl)) {
+        send_error_line(s, id, -32001, "pairing unavailable");
+        return 0;
+    }
+    {
+        StrBuf sb;
+        sb_init(&sb);
+        sb_puts(&sb, "{\"jsonrpc\":\"2.0\",\"method\":"
+                     "\"tether/pair/code\",\"params\":{\"code\":");
+        sb_put_json_string(&sb, code);
+        sb_printf(&sb, ",\"expires_in\":%d}}", ttl);
+        if (sb.buf) send_all(s, sb.buf, sb.len);
+        send_all(s, "\n", 1);
+        sb_free(&sb);
+    }
+
+    for (;;) {
+        TetherPairOutcome outcome = tether_pairing_poll(cfg);
+        if (outcome == TETHER_PAIR_APPROVED) {
+            char credential[33];
+            if (!tether_pairing_mint_credential(cfg, peer,
+                                                credential,
+                                                sizeof credential)) {
+                send_error_line(s, id, -32001, "pairing failed");
+                return 0;
+            }
+            StrBuf sb;
+            sb_init(&sb);
+            sb_puts(&sb, "{\"jsonrpc\":\"2.0\",\"id\":");
+            sb_put_id(&sb, id);
+            sb_puts(&sb, ",\"result\":{\"paired\":true,"
+                         "\"credential\":");
+            sb_put_json_string(&sb, credential);
+            sb_puts(&sb, ",\"path\":\"short-code\"}}");
+            if (sb.buf) send_all(s, sb.buf, sb.len);
+            send_all(s, "\n", 1);
+            sb_free(&sb);
+            {
+                char note[128];
+                snprintf(note, sizeof note,
+                         "short-code path; credential delivered "
+                         "to %s", peer);
+                tether_journal(cfg, "listener", "pair approved",
+                               note);
+            }
+            return 1;
+        }
+        if (outcome == TETHER_PAIR_DENIED) {
+            send_error_line(s, id, -32002,
+                            "pairing denied in the app");
+            return 0;
+        }
+        if (outcome == TETHER_PAIR_EXPIRED) {
+            send_error_line(s, id, -32003,
+                            "pairing request expired");
+            return 0;
+        }
+        if (outcome == TETHER_PAIR_LOCKED_OUT) {
+            send_error_line(s, id, -32004,
+                            "too many mismatched codes; pairing "
+                            "ended");
+            return 0;
+        }
+        if (tether_kill_switch_engaged(cfg)) {
+            tether_pairing_cancel(cfg, "kill switch engaged");
+            send_error_line(s, id, -32001, "pairing cancelled");
+            return 0;
+        }
+        /* Wait a beat for the decision, watching the socket:
+         * a client that speaks out of turn or hangs up ends
+         * the pairing. */
+        fd_set rfds;
+        FD_ZERO(&rfds);
+#ifdef _WIN32
+        FD_SET((SOCKET)s, &rfds);
+#else
+        FD_SET(s, &rfds);
+#endif
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 200 * 1000;
+        int ready = select((int)(s + 1), &rfds, NULL, NULL, &tv);
+        if (ready > 0) {
+            char peek;
+#ifdef _WIN32
+            int n = recv(s, &peek, 1, MSG_PEEK);
+#else
+            ssize_t n = recv(s, &peek, 1, MSG_PEEK);
+#endif
+            if (n <= 0) {
+                tether_pairing_cancel(cfg, "client disconnected");
+                return 0;
+            }
+            tether_pairing_cancel(cfg,
+                                  "client sent data while pairing "
+                                  "was pending");
+            send_error_line(s, id, -32001,
+                            "unexpected message during pairing");
+            return 0;
+        }
+    }
 }
 
 /* ---------- connection + accept loop ---------- */
@@ -387,26 +528,51 @@ static void serve_client(TetherConfig *cfg, SockFd client, const char *peer) {
                             "the line was discarded");
             tether_journal(cfg, "listener", "line too long",
                            "connection dropped");
-        } else if (authenticate(cfg, client, first)) {
-            tether_journal(cfg, "listener", "auth ok", peer);
-            char *line;
-            int done = 0;
-            while (!done && (line = reader_line(&reader)) != NULL) {
-                if (reader.too_long) {
-                    send_error_line(client, NULL, -32600,
-                                    "request line exceeds the 1 MiB "
-                                    "limit; the line was discarded");
-                    tether_journal(cfg, "listener", "line too long",
-                                   "line discarded, still serving");
-                } else if (line[0] != '\0') {
-                    done = tether_dispatch_line(cfg, "tailnet", line,
-                                                emit_socket, &client);
-                }
-                free(line);
-            }
         } else {
-            tether_journal(cfg, "listener", "auth failed",
-                           "connection dropped");
+            char err[128];
+            Json *req = json_parse(first, err, sizeof err);
+            const char *method =
+                req ? json_get_string(req, "method", NULL) : NULL;
+            int authed = 0;
+            int via_pair = 0;
+            int via_paired = 0;
+            if (method && strcmp(method, "tether/pair") == 0) {
+                via_pair = 1;
+                authed = run_pairing(cfg, client, req, peer);
+            } else {
+                authed = authenticate(cfg, client, req, &via_paired);
+            }
+            if (authed) {
+                if (via_pair) {
+                    tether_journal(cfg, "listener", "auth ok",
+                                   "short-code pairing");
+                } else if (via_paired) {
+                    tether_journal(cfg, "listener", "auth ok",
+                                   "paired credential");
+                } else {
+                    tether_journal(cfg, "listener", "auth ok", peer);
+                }
+                char *line;
+                int done = 0;
+                while (!done && (line = reader_line(&reader)) != NULL) {
+                    if (reader.too_long) {
+                        send_error_line(client, NULL, -32600,
+                                        "request line exceeds the 1 MiB "
+                                        "limit; the line was discarded");
+                        tether_journal(cfg, "listener", "line too long",
+                                       "line discarded, still serving");
+                    } else if (line[0] != '\0') {
+                        done = tether_dispatch_line(cfg, "tailnet", line,
+                                                    emit_socket, &client);
+                    }
+                    free(line);
+                }
+            } else if (!via_pair) {
+                /* The pairing flow journals its own outcomes. */
+                tether_journal(cfg, "listener", "auth failed",
+                               "connection dropped");
+            }
+            json_free(req);
         }
         free(first);
     }
@@ -485,6 +651,9 @@ int tether_listener_start(TetherConfig *cfg) {
                        "listen_port out of range");
         return 0;
     }
+    /* A pairing never survives a restart (its connection is
+     * gone); clear any stale request/decision files. */
+    tether_pairing_init(cfg);
 
     /* Bind address: the env test hook wins; otherwise the
      * machine's Tailscale address. The result is checked, never

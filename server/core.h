@@ -52,6 +52,13 @@ typedef struct {
     char journal_path[TETHER_PATH_MAX];
     char grants_path[TETHER_PATH_MAX];
     char requests_path[TETHER_PATH_MAX];
+    /* Short-code pairing (server/pairing.h): the pending
+     * request record the app reads, the decision file the app
+     * writes, and the paired-credential hashes the listener
+     * accepts alongside pairing_token. */
+    char pairing_request_path[TETHER_PATH_MAX];
+    char pairing_decision_path[TETHER_PATH_MAX];
+    char paired_clients_path[TETHER_PATH_MAX];
     char stop_path[TETHER_PATH_MAX];
     char conf_path[TETHER_PATH_MAX];
     PermissionMode permission_mode;

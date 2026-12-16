@@ -37,6 +37,7 @@
 #include "palette_file.h"
 #include "keys.h"
 #include "tray.h" /* mt_tray_flag_on: the minimize_to_tray parse */
+#include "pairing.h" /* the short-code pairing card (Step 2) */
 #include "../server/core.h" /* tether_data_dir, TETHER_PATH_MAX */
 
 /* ---------- small helpers ---------- */
@@ -960,19 +961,30 @@ void mt_setup_steps(const MtSrvConf *srv, const char *perm_mode,
                         "settings on this page.");
     }
 
-    /* Step 2: the pairing token (presence only, always). */
+    /* Step 2: pairing. The short-code flow is the primary
+     * path (a client connects, the wizard shows its code and
+     * address, the owner approves); the token below it is the
+     * advanced path and the listener's own key. Its value is
+     * presence only here, always. */
     if (srv->token_set)
         setup_step_fill(&out[MT_STEP_TOKEN], MT_STEP_TOKEN, 1,
-                        "Step 2: Pairing token",
-                        "Set. A caller must present this token "
-                        "before the server answers it. The value "
-                        "is never shown here.");
+                        "Step 2: Pairing",
+                        "Set, and never shown here. A new client "
+                        "pairs with a short code: it connects, the "
+                        "card below shows its code and address, "
+                        "and you approve it. Nothing is read "
+                        "aloud or typed. The token under this "
+                        "step is the advanced path, for a client "
+                        "that carries it directly.");
     else
         setup_step_fill(&out[MT_STEP_TOKEN], MT_STEP_TOKEN, 0,
-                        "Step 2: Pairing token",
-                        "Not set yet. Generate one below: without "
-                        "a token the listener will not start, and "
-                        "no caller can prove it belongs here.");
+                        "Step 2: Pairing",
+                        "Not set yet. Generate a token below: "
+                        "without one the listener will not "
+                        "start. Once it is set, a new client "
+                        "pairs with a short code you approve "
+                        "here, and the token itself is only the "
+                        "advanced path.");
 
     /* Step 3: the file folder(s). */
     if (srv->file_root_count > 0) {
@@ -1388,6 +1400,50 @@ MtSettingsClick mt_settings_click(MtSettingsView *view, float px, float py) {
                  "nothing was changed.");
         return MT_SETTINGS_CLICK_NONE;
     }
+    /* Short-code pairing card (Step 2): Approve writes the
+     * decision naming the code the card displayed; Deny
+     * writes the denial. The server completes or ends the
+     * pairing on its side; either way the fact is journaled
+     * by app/pairing.c, and the status line says what
+     * happened in the mechanism's own terms. */
+    if (view->pair_appr_w > 0 &&
+        in_rect(px, py, view->pair_appr_x, view->pair_appr_y,
+                view->pair_appr_w, view->pair_appr_h)) {
+        const MtPairRequest *req = pairing_current();
+        if (req && pairing_approve()) {
+            char msg[256];
+            snprintf(msg, sizeof msg,
+                     "Pairing approved for %s. The server is "
+                     "handing that client its credential over "
+                     "its connection now.", req->peer);
+            copy_str(view->srv_status, sizeof view->srv_status,
+                     msg);
+            return MT_SETTINGS_CLICK_PAIR_APPROVED;
+        }
+        copy_str(view->srv_status, sizeof view->srv_status,
+                 "The approval could not be written; the "
+                 "pairing request may have expired.");
+        return MT_SETTINGS_CLICK_NONE;
+    }
+    if (view->pair_deny_w > 0 &&
+        in_rect(px, py, view->pair_deny_x, view->pair_deny_y,
+                view->pair_deny_w, view->pair_deny_h)) {
+        const MtPairRequest *req = pairing_current();
+        if (req && pairing_deny()) {
+            char msg[256];
+            snprintf(msg, sizeof msg,
+                     "Pairing denied for %s. The client was "
+                     "refused and its connection closed.",
+                     req->peer);
+            copy_str(view->srv_status, sizeof view->srv_status,
+                     msg);
+            return MT_SETTINGS_CLICK_PAIR_DENIED;
+        }
+        copy_str(view->srv_status, sizeof view->srv_status,
+                 "The denial could not be written; the pairing "
+                 "request may have expired.");
+        return MT_SETTINGS_CLICK_NONE;
+    }
     /* Server setup: Generate mints the server pairing token
      * into tether.conf and shows it once. When a token is
      * already set (however it got there, a hand edit
@@ -1682,6 +1738,61 @@ static float wizard_step_line(MtDraw *d, const MtSetupStep *s,
     return cy;
 }
 
+/* The short-code pairing card (pairing-ease), painted under
+ * the Step 2 heading: the pending request from app/pairing.c,
+ * polled here at paint like the srvconf snapshot, with the
+ * Approve and Deny buttons whose rects the click handler
+ * reads. No request pending: one dim line saying where the
+ * card will appear, and the button rects stay zeroed. */
+static float paint_pairing_card(MtDraw *d, MtSettingsView *view,
+                                float x, float cy, float w) {
+    view->pair_appr_w = 0.0f;
+    view->pair_deny_w = 0.0f;
+    pairing_poll();
+    const MtPairRequest *req = pairing_current();
+    if (!req) {
+        const char *line =
+            "No client is asking to pair right now. When one "
+            "connects, its card appears here with the code to "
+            "compare.";
+        float lh = mt_measure_text(d, line, w, 12.0f, 0);
+        if (lh < 15.0f) lh = 15.0f;
+        mt_draw_text(d, line, x, cy, w, lh + 2.0f, 12.0f,
+                     MT_PAL_TEXT_DIM, 0);
+        return cy + lh + 6.0f;
+    }
+    char text[MT_PAIR_CARD_BUF];
+    pairing_format_card(req, text, sizeof text);
+    float th = mt_measure_text(d, text, w - 20.0f, 12.0f, 0);
+    if (th < 15.0f) th = 15.0f;
+    float box_h = 10.0f + th + 8.0f + 30.0f + 10.0f;
+    mt_draw_fill_round_rect(d, x, cy, w, box_h, 8.0f,
+                            MT_PAL_FIELD);
+    mt_draw_stroke_round_rect(d, x, cy, w, box_h, 8.0f,
+                              MT_PAL_BORDER_FOCUS, 1.0f);
+    mt_draw_text(d, text, x + 10.0f, cy + 10.0f, w - 20.0f,
+                 th + 2.0f, 12.0f, MT_PAL_TEXT, 0);
+    float by = cy + 10.0f + th + 8.0f;
+    view->pair_appr_x = x + 10.0f; view->pair_appr_y = by;
+    view->pair_appr_w = 130.0f; view->pair_appr_h = 30.0f;
+    mt_draw_fill_round_rect(d, x + 10.0f, by, 130.0f, 30.0f, 8.0f,
+                            view->hover_pair_appr
+                                ? MT_PAL_ACCENT_HOVER : MT_PAL_ACCENT);
+    mt_draw_text(d, "Approve", x + 10.0f + 18.0f, by + 7.0f,
+                 100.0f, 16.0f, 12.5f, MT_PAL_ON_ACCENT, 1);
+    view->pair_deny_x = x + 10.0f + 142.0f; view->pair_deny_y = by;
+    view->pair_deny_w = 100.0f; view->pair_deny_h = 30.0f;
+    mt_draw_fill_round_rect(d, x + 10.0f + 142.0f, by, 100.0f,
+                            30.0f, 8.0f,
+                            view->hover_pair_deny ? MT_PAL_HOVER
+                                                  : MT_PAL_SURFACE);
+    mt_draw_stroke_round_rect(d, x + 10.0f + 142.0f, by, 100.0f,
+                              30.0f, 8.0f, MT_PAL_BORDER, 1.0f);
+    mt_draw_text(d, "Deny", x + 10.0f + 142.0f + 16.0f, by + 7.0f,
+                 80.0f, 16.0f, 12.5f, MT_PAL_TEXT, 0);
+    return cy + box_h + ROW_GAP;
+}
+
 static float paint_setup_wizard(MtDraw *d, MtSettingsView *view,
                                 float x, float cy, float w) {
     /* The applied snapshot is re-read here, at paint, like
@@ -1703,9 +1814,16 @@ static float paint_setup_wizard(MtDraw *d, MtSettingsView *view,
     /* Step 1: the server (a status line; Connect is the rail's). */
     cy = wizard_step_line(d, &steps[MT_STEP_SERVER], x, cy, w);
 
-    /* Step 2: the pairing token. Generate (with the
-     * regeneration arm), the show-once box, Replace. */
+    /* Step 2: pairing. The short-code card first (the primary
+     * path), then the token controls under an Advanced
+     * caption: Generate (with the regeneration arm), the
+     * show-once box, Replace. */
     cy = wizard_step_line(d, &steps[MT_STEP_TOKEN], x, cy, w);
+    cy = paint_pairing_card(d, view, x, cy, w);
+    mt_draw_text(d, "Advanced: the pairing token itself, for a "
+                    "client that carries it directly.",
+                 x, cy, w, ROW_LABEL_H, 12.0f, MT_PAL_TEXT_DIM, 1);
+    cy += ROW_LABEL_H + 2.0f;
     {
         const char *label = !view->srv_applied.token_set
                                 ? "Generate token"

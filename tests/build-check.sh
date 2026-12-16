@@ -31,7 +31,7 @@ mkdir -p build
 
 echo "== server, native =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/tether-server \
-        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/browser.c server/telemetry.c server/console.c server/sha256.c server/input.c server/json.c server/dispatch.c server/listener.c; then
+        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/browser.c server/telemetry.c server/console.c server/sha256.c server/input.c server/json.c server/dispatch.c server/listener.c server/pairing.c; then
     pass "server builds natively, warning-clean"
 else
     fail "server native build"
@@ -59,7 +59,7 @@ echo "== tool-list fragments parse (Phase 4 coordinator regression) =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/test_tools_json \
         tests/test_tools_json.c server/tools.c server/filetools.c \
         server/screen.c server/systools.c server/transfer.c \
-        server/sha256.c server/input.c server/browser.c server/telemetry.c server/console.c server/listener.c \
+        server/sha256.c server/input.c server/browser.c server/telemetry.c server/console.c server/listener.c server/pairing.c \
         server/dispatch.c server/core.c server/json.c -lpthread \
         && ./build/test_tools_json > build/test-tools-json-latest.log 2>&1; then
     pass "tool-list fragments parse ($(grep -c '^PASS' build/test-tools-json-latest.log) fragment checks)"
@@ -71,6 +71,12 @@ if ./tests/smoke-listener.sh ./build/tether-server > build/smoke-listener-latest
     pass "listener smoke test ($(grep -c '^PASS' build/smoke-listener-latest.log) checks)"
 else
     fail "listener smoke test (see build/smoke-listener-latest.log)"
+fi
+
+if ./tests/smoke-pairing.sh ./build/tether-server > build/smoke-pairing-latest.log 2>&1; then
+    pass "short-code pairing smoke test ($(grep -c '^PASS' build/smoke-pairing-latest.log) checks)"
+else
+    fail "short-code pairing smoke test (see build/smoke-pairing-latest.log)"
 fi
 
 if ./tests/smoke-regressions.sh ./build/tether-server > build/smoke-regressions-latest.log 2>&1; then
@@ -113,7 +119,7 @@ fi
 
 echo "== transfer client + wire smoke (Phase 4 F-06.2) =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/transfer_harness \
-        tests/transfer_harness.c server/listener.c server/dispatch.c \
+        tests/transfer_harness.c server/listener.c server/pairing.c server/dispatch.c \
         server/transfer.c server/sha256.c server/input.c server/browser.c server/filetools.c server/telemetry.c server/console.c server/core.c server/json.c -lpthread \
         && gcc -std=c17 -Wall -Wextra -O2 -o build/tether-put \
         client/tether-put.c server/json.c server/sha256.c \
@@ -147,7 +153,7 @@ fi
 
 echo "== server, Windows cross-compile =="
 if "$MG" -std=c17 -Wall -Wextra -O2 -o build/tether-server.exe \
-        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/browser.c server/telemetry.c server/console.c server/sha256.c server/input.c server/json.c server/dispatch.c server/listener.c -lws2_32 -liphlpapi -lgdi32 -luser32 -ladvapi32; then
+        server/main.c server/core.c server/tools.c server/filetools.c server/screen.c server/systools.c server/transfer.c server/browser.c server/telemetry.c server/console.c server/sha256.c server/input.c server/json.c server/dispatch.c server/listener.c server/pairing.c -lws2_32 -liphlpapi -lgdi32 -luser32 -ladvapi32; then
     pass "server cross-compiles for Windows, warning-clean"
 else
     fail "server Windows cross-compile"
@@ -239,17 +245,26 @@ fi
 
 echo "== settings and first-run, native unit test =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/test_settings \
-        tests/test_settings.c app/settings.c app/srvconf.c app/config.c app/palette_file.c app/keys.c app/browser_panel.c app/remote.c app/tray.c server/core.c server/json.c \
+        tests/test_settings.c app/settings.c app/pairing.c app/srvconf.c app/config.c app/palette_file.c app/keys.c app/browser_panel.c app/remote.c app/tray.c server/core.c server/json.c \
         && ./build/test_settings > build/test-settings-latest.log 2>&1; then
     pass "settings native test ($(tail -1 build/test-settings-latest.log))"
 else
     fail "settings native test (see build/test-settings-latest.log)"
 fi
 
+echo "== short-code pairing card model, native unit test =="
+if gcc -std=c17 -Wall -Wextra -O2 -o build/test_pairing \
+        tests/test_pairing.c app/pairing.c server/core.c server/json.c server/sha256.c \
+        && ./build/test_pairing > build/test-pairing-latest.log 2>&1; then
+    pass "short-code pairing native test ($(tail -1 build/test-pairing-latest.log))"
+else
+    fail "short-code pairing native test (see build/test-pairing-latest.log)"
+fi
+
 echo "== Phase 4 app surfaces, native unit test =="
 if gcc -std=c17 -Wall -Wextra -O2 -o build/test_surfaces \
         tests/test_surfaces.c app/palette_file.c app/keys.c \
-        app/account.c app/tray.c app/settings.c app/srvconf.c app/config.c \
+        app/account.c app/tray.c app/settings.c app/pairing.c app/srvconf.c app/config.c \
         app/browser_panel.c \
         server/core.c \
         && ./build/test_surfaces > build/test-surfaces-latest.log 2>&1; then
@@ -377,7 +392,7 @@ if "$WR" -I app -O coff -o build/app-res.o app/app.rc \
         app/main.c app/tether.c app/update.c app/config.c app/agent.c \
         app/remote.c \
         app/session.c app/image.c app/panels.c app/perms.c \
-        app/voice.c app/voice_match.c app/settings.c app/srvconf.c app/draw_d2d.c \
+        app/voice.c app/voice_match.c app/settings.c app/pairing.c app/srvconf.c app/draw_d2d.c \
         app/palette_file.c app/keys.c app/account.c app/tray.c app/browser_panel.c \
         server/json.c server/core.c \
         -ld2d1 -ldwrite -ldwmapi -lole32 -luser32 -lgdi32 -lwindowscodecs -lcomdlg32 -lshell32 -ladvapi32 -lbcrypt; then

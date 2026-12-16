@@ -39,6 +39,7 @@ add_executable(tether-server
     server/json.c
     server/dispatch.c
     server/listener.c
+    server/pairing.c
     server/transfer.c
     server/sha256.c
     server/input.c
@@ -120,6 +121,7 @@ if(WIN32)
         app/image.c
         app/panels.c
         app/perms.c
+        app/pairing.c
         app/voice.c
         app/voice_match.c
         app/settings.c

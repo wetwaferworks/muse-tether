@@ -117,6 +117,9 @@ int tether_config_load(TetherConfig *cfg) {
     join_path(cfg->journal_path, sizeof cfg->journal_path, cfg->data_dir, "tether.journal");
     join_path(cfg->grants_path, sizeof cfg->grants_path, cfg->data_dir, "grants.txt");
     join_path(cfg->requests_path, sizeof cfg->requests_path, cfg->data_dir, "permission-requests.log");
+    join_path(cfg->pairing_request_path, sizeof cfg->pairing_request_path, cfg->data_dir, "pairing-request.txt");
+    join_path(cfg->pairing_decision_path, sizeof cfg->pairing_decision_path, cfg->data_dir, "pairing-decision.txt");
+    join_path(cfg->paired_clients_path, sizeof cfg->paired_clients_path, cfg->data_dir, "paired-clients.txt");
     join_path(cfg->stop_path, sizeof cfg->stop_path, cfg->data_dir, "tether.stop");
     join_path(cfg->conf_path, sizeof cfg->conf_path, cfg->data_dir, "tether.conf");
 
@@ -215,6 +218,11 @@ int tether_config_load(TetherConfig *cfg) {
                   "# listen=off (default) or on: the tailnet listener.\n"
                   "# It binds the machine's Tailscale address only and\n"
                   "# requires pairing_token below (no spaces in it).\n"
+                  "# A client may instead pair with a short code the\n"
+                  "# owner approves in the app; the credential it\n"
+                  "# receives is kept only as a hash in\n"
+                  "# paired-clients.txt, and the token below remains\n"
+                  "# the fallback path.\n"
                   "listen=off\n"
                   "# pairing_token=\n", w);
             fclose(w);
