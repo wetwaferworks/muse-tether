@@ -26,6 +26,7 @@
 #include "browser.h"
 #include "telemetry.h"
 #include "console.h"
+#include "tasks.h"
 
 const char TETHER_TOOLS_JSON[] =
     "["
@@ -464,6 +465,26 @@ int tether_tool_call(TetherConfig *cfg, const char *origin,
                 rsum_mirror(result_summary, result_summary_len,
                             text_out);
             return crc;
+        }
+    }
+    /* Task system: the five task tools route to tasks.c, which
+     * carries their gate subjects and the dispatch discipline.
+     * task_get's result IS the task thread (briefs, follow-ups,
+     * and answers are payload text, like file contents), so it
+     * is journaled as fact + size; the other four return
+     * designed fact lines and mirror. */
+    {
+        int trc2 = tether_tasks_tool_call(cfg, origin, name, args,
+                                          text_out, summary,
+                                          summary_len);
+        if (trc2 != -1) {
+            if (strcmp(name, "task_get") == 0)
+                rsum_fact_size(result_summary, result_summary_len,
+                               name, text_out);
+            else
+                rsum_mirror(result_summary, result_summary_len,
+                            text_out);
+            return trc2;
         }
     }
     return -1;

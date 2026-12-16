@@ -125,6 +125,7 @@ int tether_config_load(TetherConfig *cfg) {
     cfg->pairing_token[0] = '\0';
     cfg->file_root_count = 0;
     cfg->build_count = 0;
+    cfg->task_driver_count = 0;
     cfg->browser_downloads_root[0] = '\0';
     cfg->browser_downloads_is_root = 0;
     cfg->browser_exe[0] = '\0';
@@ -178,6 +179,18 @@ int tether_config_load(TetherConfig *cfg) {
                     copy_str(b->command, sizeof b->command, val);
                     cfg->build_count++;
                 }
+            } else if (strncmp(key, "task_driver.", 12) == 0 && key[12]) {
+                /* Task system: task_driver.<name>=<command line>,
+                 * a driver a task_create may dispatch a brief to
+                 * (server/tasks.c). Oneshot semantics only; a name
+                 * with no command is not a driver. */
+                if (*val && cfg->task_driver_count < TETHER_MAX_TASK_DRIVERS) {
+                    TetherTaskDriver *d =
+                        &cfg->task_drivers[cfg->task_driver_count];
+                    copy_str(d->name, sizeof d->name, key + 12);
+                    copy_str(d->command, sizeof d->command, val);
+                    cfg->task_driver_count++;
+                }
             } else if (strcmp(key, "listen") == 0) {
                 if (strcmp(val, "on") == 0) cfg->listen_enabled = 1;
                 else if (strcmp(val, "off") == 0) cfg->listen_enabled = 0;
@@ -205,6 +218,10 @@ int tether_config_load(TetherConfig *cfg) {
                   "# means the file tools refuse every call.\n"
                   "# build.<name>=<command line>: a named build the\n"
                   "# run_build tool may run, e.g. build.app=build.bat\n"
+                  "# task_driver.<name>=<command line>: a driver the\n"
+                  "# task_create tool may dispatch a task brief to.\n"
+                  "# The brief arrives on the driver's stdin and its\n"
+                  "# stdout is recorded as the task's answer.\n"
                   "# browser_downloads_root=<dir>: where the browser\n"
                   "# downloads files (F-13). It joins the file roots\n"
                   "# above, so list_dir/read_file reach downloads.\n"
