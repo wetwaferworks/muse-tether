@@ -94,7 +94,10 @@ const char TETHER_TOOLS_JSON[] =
     "\"description\":\"Place text on the workstation clipboard for the owner to paste (capped at 1 MiB). Governed by the permission model (gate subject 'clipboard_write (<n> bytes)'); the content is never journaled, only its size. Requires a Windows desktop session; on a machine without one it answers plainly that it is unavailable.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
     "\"text\":{\"type\":\"string\",\"description\":\"The text to place on the clipboard.\"}"
-    "},\"required\":[\"text\"]}}"
+    "},\"required\":[\"text\"]}},"
+    "{\"name\":\"gate_status\","
+    "\"description\":\"Report the permission posture of this server: the permission mode (ask-first or always-allow) and the state of the Carl allow-all gate (open or closed, and whether it is pattern-scoped), plus the configured file-root count. Read-only and ungated, like machine_status. The gate itself opens and closes only by a deliberate local action on this machine (tether-server carl-gate open|close); no tool can change it.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
     "]";
 
 #define SHELL_OUT_CAP (64 * 1024)
@@ -276,6 +279,13 @@ int tether_tool_call(TetherConfig *cfg, const char *origin,
         rsum_fact_size(result_summary, result_summary_len, "read_journal",
                        text_out);
         return rc;
+    }
+    if (strcmp(name, "gate_status") == 0) {
+        char buf[512];
+        tether_gate_status_text(cfg, buf, sizeof buf);
+        sb_puts(text_out, buf);
+        rsum_mirror(result_summary, result_summary_len, text_out);
+        return 0;
     }
     if (strcmp(name, "list_dir") == 0) {
         int rc = tether_tool_list_dir(cfg, origin, args, text_out,

@@ -67,10 +67,44 @@ static void emit_stdout(void *ctx, const char *line) {
     fflush(stdout);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     if (!tether_config_load(&g_cfg)) return 1;
-    tether_journal(&g_cfg, "server", "start",
-                   "muse-tether 0.2.0 stdio transport");
+    /* The Carl allow-all gate's local action (2026-12-23):
+     * `tether-server carl-gate open|close|status`. This is the
+     * ONLY way the gate opens: a deliberate act in a local shell
+     * on this machine. It is not a tool, no MCP client can reach
+     * it, and the state it writes is read fresh by every
+     * permission check, so `close` takes effect on the next
+     * call, mid-session. Open and close are journaled. */
+    if (argc >= 2 && strcmp(argv[1], "carl-gate") == 0) {
+        const char *what = argc >= 3 ? argv[2] : "status";
+        if (strcmp(what, "open") == 0 || strcmp(what, "close") == 0) {
+            int open = strcmp(what, "open") == 0;
+            if (!tether_carl_gate_set(&g_cfg, open)) {
+                fprintf(stderr, "carl-gate: could not write %s\n",
+                        g_cfg.carl_gate_path);
+                return 1;
+            }
+            printf("carl-gate: %s\n", open ? "open" : "closed");
+            return 0;
+        }
+        if (strcmp(what, "status") == 0) {
+            char text[512];
+            tether_gate_status_text(&g_cfg, text, sizeof text);
+            fputs(text, stdout);
+            return 0;
+        }
+        fprintf(stderr,
+                "usage: tether-server carl-gate open|close|status\n");
+        return 2;
+    }
+    {
+        char start[256];
+        snprintf(start, sizeof start,
+                 "muse-tether 0.2.0 stdio transport; carl-gate %s",
+                 tether_carl_gate_open(&g_cfg) ? "open" : "closed");
+        tether_journal(&g_cfg, "server", "start", start);
+    }
     /* Phase 2: the tailnet listener, when configured. A refusal
      * (disabled, no token, no Tailscale address) is journaled by
      * the listener itself and never stops the stdio transport. */

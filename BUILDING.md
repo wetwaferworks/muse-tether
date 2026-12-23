@@ -131,6 +131,7 @@ It is created on first run and holds:
 | --- | --- |
 | `tether.conf` | The server's configuration, its only source: the setup keys (`pairing_token`, `listen`, `listen_port`, `file_root`) and `permission_mode=ask-first` (default) or `always-allow`. Written by hand or by the app's Settings setup steps (see Setting up the server below). |
 | `grants.txt` | Allow-forever patterns for the shell, one per line. A pattern matches a command exactly, or as a prefix when it ends in `*` (for example `git status*`). Lines starting with `#` are comments. Read fresh on every check: edit it while the server runs. |
+| `carl-gate.txt` | The Carl allow-all gate's state file (see The Carl allow-all gate below). Written by the local gate action (`tether-server carl-gate open\|close`); read fresh on every permission check. Absent means closed. |
 | `permission-requests.log` | Pending permission requests recorded in ask-first mode when no grant matched. The command was refused; nothing ran. |
 | `tether.journal` | The append-only journal: one line per call (UTC time, tool, arguments summary, result summary). Also readable through the `read_journal` tool. |
 | `tether.stop` | The kill switch. Create this file and the server exits before handling the next request. Closing the server's stdin also ends it. |
@@ -148,9 +149,46 @@ It is created on first run and holds:
   (`permission_mode=always-allow`) or per-run with the environment
   variable `MUSE_TETHER_PERMISSION_MODE=always-allow`.
 
-The read-only tools (`repo_status`, `machine_status`, `read_journal`)
-are not gated. There is no delete operation in Muse Tether, by
-design.
+The read-only tools (`repo_status`, `machine_status`, `read_journal`,
+`gate_status`) are not gated. There is no delete operation in Muse
+Tether, by design.
+
+### The Carl allow-all gate
+
+Added 2026-12-23 on JD's commission: an allow-all gate scoped to
+Carl research on the owner's own hardware, so a paired Muse can
+run the Carl campaign (shell commands, background jobs, file
+queries) without a per-call approval knock for every command.
+
+- **State** is the file `carl-gate.txt` in the data directory,
+  read fresh on every permission check (the `grants.txt`
+  discipline), so closing the gate takes effect on the very next
+  call, mid-session. Absent, unreadable, or a first meaningful
+  line other than exactly `open` means **closed** (fail closed).
+- **Opening and closing are local actions only.** From a shell on
+  the machine itself: `tether-server carl-gate open`,
+  `tether-server carl-gate close`, `tether-server carl-gate
+  status`. No tool call can open the gate; the client side alone
+  can never raise it. The owner can close it at any moment (the
+  command above, or editing the file), and the `tether.stop`
+  kill switch overrides the gate as it overrides everything.
+- **Scope.** With no further lines, an open gate covers every
+  gated subject (allow-all proper). `pattern=<grant pattern>`
+  lines after the `open` line (same matcher as `grants.txt`)
+  scope the gate to matching subjects only. Patterns survive an
+  open/close cycle. File confinement is **not** the gate's to
+  waive: the file tools stay inside the `file_root` entries in
+  `tether.conf` whether the gate is open or not.
+- **Journaling is unchanged.** Opening and closing are journaled,
+  and every call the gate allows gets its own journal line (tool
+  `carl-gate`, the subject, the fact of the gate allow) in
+  addition to the dispatcher's per-call line. Allow-all changes
+  approval, never record-keeping.
+- The `gate_status` tool reports the posture at any time:
+  permission mode, gate state, pattern count, file-root count.
+- When the gate is closed, ask-first (or `always-allow`, if the
+  owner set it) governs exactly as before. The gate does not
+  weaken grants, the kill switch, or pairing in any state.
 
 ### The tailnet rule
 

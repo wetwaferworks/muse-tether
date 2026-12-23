@@ -75,6 +75,11 @@ typedef struct {
     char paired_clients_path[TETHER_PATH_MAX];
     char stop_path[TETHER_PATH_MAX];
     char conf_path[TETHER_PATH_MAX];
+    /* The Carl allow-all gate (2026-12-23, JD's commission): the
+     * state file the local gate action writes. Read fresh on
+     * every permission check, like grants.txt, so closing the
+     * gate takes effect on the very next call. */
+    char carl_gate_path[TETHER_PATH_MAX];
     PermissionMode permission_mode;
     /* Phase 2: file-tool roots (canonicalized at load), the
      * run_build command table, and the tailnet listener settings. */
@@ -128,6 +133,56 @@ int tether_permission_check(const TetherConfig *cfg, const char *command);
 int tether_permission_check_from(const TetherConfig *cfg,
                                  const char *origin,
                                  const char *subject);
+
+/* ---------- the Carl allow-all gate ----------
+ *
+ * JD's commission, 2026-12-23: an allow-all gate scoped to Carl
+ * research on his own hardware, so a paired Muse can run the
+ * Carl campaign (shell, background jobs, file queries) without a
+ * per-call approval knock for every command.
+ *
+ * State: the file carl-gate.txt in the data directory, read fresh
+ * on every permission check (the grants.txt discipline), so the
+ * gate's state is never cached and closing it is instant.
+ * - File absent, unreadable, or its first meaningful line is not
+ *   exactly "open": the gate is CLOSED (fail closed).
+ * - "open" with no pattern= lines: the gate covers every gated
+ *   subject (allow-all proper).
+ * - "open" followed by pattern=<grant pattern> lines: the gate
+ *   covers only subjects matching one of the patterns (the same
+ *   matcher as grants.txt). This is the gate's scope knob; JD
+ *   writes the patterns by hand, locally.
+ *
+ * The gate is opened and closed ONLY by a deliberate local
+ * action: tether_carl_gate_set, reached from the server binary's
+ * own command line (`tether-server carl-gate open|close`), which
+ * requires a local shell on the machine. No tool call can open
+ * it: the client side alone can never raise the gate. Local
+ * hands always win: the owner can close the gate at any moment
+ * (the CLI, or editing the file), and the tether.stop kill
+ * switch overrides the gate exactly as it overrides everything.
+ *
+ * Journaling: opening and closing are journaled by the local
+ * action, and every call the gate allows is journaled by the
+ * permission check itself (tool name "carl-gate", the subject,
+ * the fact of the gate allow), in addition to the dispatcher's
+ * own per-call journal line. Allow-all changes approval, never
+ * record-keeping. No credential-shaped material is a gate
+ * subject, so none is journaled here. */
+
+/* 1 when the Carl gate is currently open (fresh read). */
+int tether_carl_gate_open(const TetherConfig *cfg);
+
+/* The local gate action: write the gate state file (preserving
+ * any pattern= lines across an open/close cycle) and journal the
+ * event. Returns 1 on success. Local callers only: main.c's
+ * command-line handler. Never called from a tool. */
+int tether_carl_gate_set(TetherConfig *cfg, int open);
+
+/* Human-readable gate state for the gate_status tool and the
+ * CLI: permission mode, gate state, pattern count, root count. */
+void tether_gate_status_text(const TetherConfig *cfg, char *out,
+                             size_t out_len);
 
 /* Canonicalize an existing path (resolves ".", "..", and, on
  * POSIX, symlinks via realpath). Returns 1 on success. */

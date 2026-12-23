@@ -49,6 +49,12 @@ else
     fail "tool suite smoke test (see build/smoke-tools-latest.log)"
 fi
 
+if ./tests/smoke-gate.sh ./build/tether-server > build/smoke-gate-latest.log 2>&1; then
+    pass "Carl allow-all gate smoke test ($(grep -c '^PASS' build/smoke-gate-latest.log) checks)"
+else
+    fail "Carl allow-all gate smoke test (see build/smoke-gate-latest.log)"
+fi
+
 if ./tests/smoke-hands.sh ./build/tether-server > build/smoke-hands-latest.log 2>&1; then
     pass "server-hands smoke test ($(grep -c '^PASS' build/smoke-hands-latest.log) checks)"
 else

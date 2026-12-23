@@ -122,6 +122,7 @@ int tether_config_load(TetherConfig *cfg) {
     join_path(cfg->paired_clients_path, sizeof cfg->paired_clients_path, cfg->data_dir, "paired-clients.txt");
     join_path(cfg->stop_path, sizeof cfg->stop_path, cfg->data_dir, "tether.stop");
     join_path(cfg->conf_path, sizeof cfg->conf_path, cfg->data_dir, "tether.conf");
+    join_path(cfg->carl_gate_path, sizeof cfg->carl_gate_path, cfg->data_dir, "carl-gate.txt");
 
     cfg->listen_enabled = 0;
     cfg->listen_port = TETHER_DEFAULT_LISTEN_PORT;
@@ -215,6 +216,9 @@ int tether_config_load(TetherConfig *cfg) {
                   "# grants.txt matches its gate subject; anything else is\n"
                   "# recorded in permission-requests.log and refused.\n"
                   "# always-allow is the owner's own trust choice.\n"
+                  "# The Carl allow-all gate is separate state (the\n"
+                  "# carl-gate.txt file, opened and closed only by\n"
+                  "# the local action: tether-server carl-gate open).\n"
                   "permission_mode=ask-first\n"
                   "# file_root: a directory the file tools may touch.\n"
                   "# Repeat the line for more roots. None configured\n"
@@ -349,8 +353,130 @@ static int grants_match(const TetherConfig *cfg, const char *command) {
     return matched;
 }
 
+/* ---------- the Carl allow-all gate ----------
+ * See core.h for the design. The state file is parsed fresh on
+ * every call: the first meaningful line decides open/closed,
+ * pattern= lines after it scope the gate when present. */
+
+#define CARL_GATE_MAX_PATTERNS 32
+
+static int carl_gate_read(const TetherConfig *cfg, int *is_open,
+                          int *pattern_count, const char *subject,
+                          int *subject_covered) {
+    if (is_open) *is_open = 0;
+    if (pattern_count) *pattern_count = 0;
+    if (subject_covered) *subject_covered = 0;
+    FILE *f = fopen(cfg->carl_gate_path, "r");
+    if (!f) return 0;
+    char line[1024];
+    int open = 0, patterns = 0, covered = 0, decided = 0;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0' || *p == '#') continue;
+        if (!decided) {
+            decided = 1;
+            if (strcmp(p, "open") != 0) break; /* fail closed */
+            open = 1;
+            continue;
+        }
+        if (strncmp(p, "pattern=", 8) == 0 && p[8]) {
+            patterns++;
+            if (subject && pattern_matches(p + 8, subject)) covered = 1;
+        }
+    }
+    fclose(f);
+    if (is_open) *is_open = open;
+    if (pattern_count) *pattern_count = patterns;
+    if (subject_covered)
+        *subject_covered = open && (patterns == 0 || covered);
+    return open;
+}
+
+int tether_carl_gate_open(const TetherConfig *cfg) {
+    int open = 0;
+    carl_gate_read(cfg, &open, NULL, NULL, NULL);
+    return open;
+}
+
+/* The gate half of a permission check: when the gate covers the
+ * subject, journal the allow (in addition to the dispatcher's
+ * own per-call line) and return 1. */
+static int carl_gate_allows(const TetherConfig *cfg, const char *origin,
+                              const char *subject) {
+    int covered = 0;
+    carl_gate_read(cfg, NULL, NULL, subject, &covered);
+    if (!covered) return 0;
+    char one[512];
+    if (origin) {
+        char joined[640];
+        snprintf(joined, sizeof joined, "[%s] %s", origin, subject);
+        tether_oneline(one, sizeof one, joined, sizeof one - 1);
+    } else {
+        tether_oneline(one, sizeof one, subject, sizeof one - 1);
+    }
+    tether_journal(cfg, "carl-gate", one,
+                   "allowed under the Carl allow-all gate");
+    return 1;
+}
+
+int tether_carl_gate_set(TetherConfig *cfg, int open) {
+    /* Preserve any pattern= lines across the cycle: JD's scope
+     * survives an open/close, only the state line changes. */
+    char patterns[CARL_GATE_MAX_PATTERNS][512];
+    int npat = 0;
+    FILE *f = fopen(cfg->carl_gate_path, "r");
+    if (f) {
+        char line[1024];
+        while (fgets(line, sizeof line, f) && npat < CARL_GATE_MAX_PATTERNS) {
+            line[strcspn(line, "\r\n")] = '\0';
+            char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (strncmp(p, "pattern=", 8) == 0 && p[8]) {
+                copy_str(patterns[npat], sizeof patterns[npat], p + 8);
+                npat++;
+            }
+        }
+        fclose(f);
+    }
+    f = fopen(cfg->carl_gate_path, "w");
+    if (!f) return 0;
+    fputs("# Muse Tether Carl allow-all gate. Written by the local\n"
+          "# gate action (tether-server carl-gate open|close); the\n"
+          "# first meaningful line is the state. pattern= lines scope\n"
+          "# the gate to matching gate subjects (grants.txt matcher).\n",
+          f);
+    fputs(open ? "open\n" : "closed\n", f);
+    for (int i = 0; i < npat; i++) fprintf(f, "pattern=%s\n", patterns[i]);
+    fclose(f);
+    tether_journal(cfg, "carl-gate",
+                   open ? "open (local action)" : "close (local action)",
+                   open ? "Carl allow-all gate opened by local action"
+                        : "Carl allow-all gate closed by local action");
+    return 1;
+}
+
+void tether_gate_status_text(const TetherConfig *cfg, char *out,
+                             size_t out_len) {
+    if (!out || out_len == 0) return;
+    int open = 0, patterns = 0;
+    carl_gate_read(cfg, &open, &patterns, NULL, NULL);
+    snprintf(out, out_len,
+             "permission_mode: %s\n"
+             "carl_gate: %s\n"
+             "carl_gate_patterns: %d\n"
+             "file_roots: %d\n",
+             cfg->permission_mode == PERM_ALWAYS_ALLOW
+                 ? "always-allow" : "ask-first",
+             open ? (patterns ? "open (pattern-scoped)" : "open (allow-all)")
+                  : "closed",
+             patterns, cfg->file_root_count);
+}
+
 int tether_permission_check(const TetherConfig *cfg, const char *command) {
     if (cfg->permission_mode == PERM_ALWAYS_ALLOW) return 1;
+    if (carl_gate_allows(cfg, NULL, command)) return 1;
     if (grants_match(cfg, command)) return 1;
     /* Fail closed, and leave a record the owner can act on. */
     FILE *f = fopen(cfg->requests_path, "a");
@@ -369,6 +495,7 @@ int tether_permission_check_from(const TetherConfig *cfg,
                                  const char *origin,
                                  const char *subject) {
     if (cfg->permission_mode == PERM_ALWAYS_ALLOW) return 1;
+    if (carl_gate_allows(cfg, origin, subject)) return 1;
     if (grants_match(cfg, subject)) return 1;
     /* Fail closed, and leave a record the owner can act on. The
      * four-field form (docs/PHASE2.md section 2.4) carries the

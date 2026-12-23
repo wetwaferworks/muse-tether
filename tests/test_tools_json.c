@@ -57,7 +57,7 @@ static void check_fragment(const char *label, const char *json,
 }
 
 int main(void) {
-    check_fragment("TETHER_TOOLS_JSON", TETHER_TOOLS_JSON, 14);
+    check_fragment("TETHER_TOOLS_JSON", TETHER_TOOLS_JSON, 15);
     check_fragment("TETHER_TRANSFER_TOOLS_JSON",
                    TETHER_TRANSFER_TOOLS_JSON, 5);
     check_fragment("TETHER_INPUT_TOOLS_JSON",
