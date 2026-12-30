@@ -153,6 +153,13 @@ static void console_sleep_ms(int ms) {
 #endif
 }
 
+/* How long one proc_write waits for the child to take input
+ * before the write is refused, on BOTH platforms. Input is
+ * interactive typing or a command line; a child that has not
+ * read for this long is busy (or stuck), and the honest answer
+ * is a failed write, never a parked server. */
+#define PROC_WRITE_DEADLINE_MS 2000
+
 /* ---------------- the platform seam ----------------
  * One child process: merged stdout/stderr readable without
  * blocking, stdin writable, an exit that can be polled, and a
@@ -256,15 +263,54 @@ static int proc_spawn(ConsoleProc *p, int is_shell,
 }
 
 static int proc_write(ConsoleProc *p, const char *bytes, size_t n) {
+    /* The POSIX branch's discipline, brought to parity (the
+     * 2026-12-30 reliability fix): a session busy running a long
+     * foreground command does not read its stdin, so writes fill
+     * the pipe and a plain blocking WriteFile parks the serving
+     * thread inside dispatch indefinitely... the same wedge
+     * shape as the listener's, one level down. Each write is
+     * therefore issued overlapped (pipe handles support
+     * overlapped I/O) and waited on against the one deadline
+     * for the whole call; a write the child has not taken in
+     * time is cancelled and refused, never left to complete
+     * whenever it pleases. The cancelled operation is collected
+     * before the OVERLAPPED goes out of scope, so no write can
+     * land late, out of order, after the refusal. */
+    long long deadline = console_now_ms() + PROC_WRITE_DEADLINE_MS;
+    HANDLE done = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (!done) return 0;
     size_t sent = 0;
+    int ok = 1;
     while (sent < n) {
+        long long left = deadline - console_now_ms();
+        if (left <= 0) { ok = 0; break; }
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof ov);
+        ov.hEvent = done;
+        ResetEvent(done);
         DWORD wrote = 0;
         if (!WriteFile(p->in_wr, bytes + sent, (DWORD)(n - sent),
-                       &wrote, NULL) || wrote == 0)
-            return 0;
+                       &wrote, &ov)) {
+            if (GetLastError() != ERROR_IO_PENDING) { ok = 0; break; }
+            if (WaitForSingleObject(done, (DWORD)left) != WAIT_OBJECT_0) {
+                CancelIoEx(p->in_wr, &ov);
+                /* Wait for the cancellation to settle: the
+                 * operation must be finished with the buffer
+                 * before this call returns. */
+                GetOverlappedResult(p->in_wr, &ov, &wrote, TRUE);
+                ok = 0;
+                break;
+            }
+            if (!GetOverlappedResult(p->in_wr, &ov, &wrote, FALSE)) {
+                ok = 0;
+                break;
+            }
+        }
+        if (wrote == 0) { ok = 0; break; }
         sent += wrote;
     }
-    return 1;
+    CloseHandle(done);
+    return ok;
 }
 
 static void proc_pump(ConsoleProc *p, TetherConsoleRing *ring) {
@@ -373,13 +419,6 @@ static int proc_spawn(ConsoleProc *p, int is_shell,
     p->started = 1;
     return 1;
 }
-
-/* How long one proc_write waits for the child to take input
- * before the write is refused. Input is interactive typing or a
- * command line; a child that has not read for this long is busy
- * (or stuck), and the honest answer is a failed write, never a
- * parked server. */
-#define PROC_WRITE_DEADLINE_MS 2000
 
 static int proc_write(ConsoleProc *p, const char *bytes, size_t n) {
     /* A session busy running a long foreground command does not
