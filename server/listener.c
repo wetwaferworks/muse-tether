@@ -86,6 +86,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static TetherConfig *g_cfg = NULL;
 static volatile int g_running = 0;
 static SockFd g_listen_sock = INVALID_SOCK;
+static SockFd g_active_client = INVALID_SOCK;
 static char g_bind_addr[64] = "";
 static int g_port = 0;
 static char g_peer[64] = ""; /* nonempty while a client is connected */
@@ -573,6 +574,10 @@ static int run_pairing(TetherConfig *cfg, SockFd s, const Json *req,
     }
 
     for (;;) {
+        if (!g_running) {
+            tether_pairing_cancel(cfg, "listener stopped");
+            return 0;
+        }
         TetherPairOutcome outcome = tether_pairing_poll(cfg);
         if (outcome == TETHER_PAIR_APPROVED) {
             char credential[33];
@@ -800,8 +805,21 @@ static void listener_loop(void) {
         char peer[64];
         format_ipv4((unsigned long)ntohl(peer_addr.sin_addr.s_addr),
                     peer, sizeof peer);
+        LOCK_EX();
+        g_active_client = client;
+        if (!g_running) {
+#ifdef _WIN32
+            shutdown(client, SD_BOTH);
+#else
+            shutdown(client, SHUT_RDWR);
+#endif
+        }
+        UNLOCK_EX();
         serve_client(cfg, client, peer);
+        LOCK_EX();
+        g_active_client = INVALID_SOCK;
         close_sock(client);
+        UNLOCK_EX();
     }
 }
 
@@ -979,7 +997,18 @@ fail:
 
 void tether_listener_stop(void) {
     if (!g_running && g_listen_sock == INVALID_SOCK) return;
+    LOCK_EX();
     g_running = 0;
+    /* Wake a client that is waiting for input so shutdown does not
+     * wait for its idle deadline. The listener thread closes it. */
+    if (g_active_client != INVALID_SOCK) {
+#ifdef _WIN32
+        shutdown(g_active_client, SD_BOTH);
+#else
+        shutdown(g_active_client, SHUT_RDWR);
+#endif
+    }
+    UNLOCK_EX();
     if (g_listen_sock != INVALID_SOCK) {
 #ifdef _WIN32
         shutdown(g_listen_sock, SD_BOTH);
