@@ -171,6 +171,7 @@ typedef struct {
     HANDLE thread;
     HANDLE in_wr;  /* our end of the child's stdin */
     HANDLE out_rd; /* our end of the child's stdout+stderr */
+    HANDLE job;    /* this child and the processes it starts */
 #else
     pid_t pid;
     int in_wr;
@@ -274,6 +275,13 @@ static int proc_spawn(ConsoleProc *p, int is_shell,
     console_ensure_kill_job();
     if (g_kill_job)
         AssignProcessToJobObject(g_kill_job, pi.hProcess);
+    /* A nested job lets one session end without ending the others.
+     * Create it while the child is still suspended. */
+    p->job = CreateJobObjectA(NULL, NULL);
+    if (p->job && !AssignProcessToJobObject(p->job, pi.hProcess)) {
+        CloseHandle(p->job);
+        p->job = NULL;
+    }
     ResumeThread(pi.hThread);
     p->process = pi.hProcess;
     p->thread = pi.hThread;
@@ -358,11 +366,13 @@ static int proc_poll_exit(ConsoleProc *p, int *exit_code) {
 }
 
 static void proc_kill(ConsoleProc *p) {
-    TerminateProcess(p->process, 1);
+    if (!p->job || !TerminateJobObject(p->job, 1))
+        TerminateProcess(p->process, 1);
     WaitForSingleObject(p->process, 2000);
 }
 
 static void proc_close(ConsoleProc *p) {
+    if (p->job) CloseHandle(p->job);
     if (p->in_wr) CloseHandle(p->in_wr);
     if (p->out_rd) CloseHandle(p->out_rd);
     if (p->thread) CloseHandle(p->thread);
