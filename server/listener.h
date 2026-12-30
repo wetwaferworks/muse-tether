@@ -19,8 +19,10 @@ int tether_listener_start(TetherConfig *cfg);
  * when never started. */
 void tether_listener_stop(void);
 
-/* One status line for machine_status: "off",
- * "listening <addr>:<port>", or "connected <peer addr>". */
+/* One status line for machine_status, four honest states:
+ * "off"; "listening <addr>:<port>" (no peer); "connected
+ * <peer> (awaiting auth)" (peer present, not authenticated);
+ * "fully connected <peer>" (authenticated and serving). */
 void tether_listener_status(char *out, size_t out_len);
 
 #endif /* MUSE_TETHER_LISTENER_H */

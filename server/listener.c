@@ -17,6 +17,17 @@
  * the credentials it mints are handled to the same standard
  * (see pairing.h).
  *
+ * Sessions are bounded (the 2026-12-29 wedge fix; see the
+ * session-bounds block below): because this one thread serves
+ * one client inline, an accepted socket whose peer vanishes
+ * without a close ever arriving would otherwise park the thread
+ * in recv forever and every later connection's auth would go
+ * unread. The accepted socket therefore carries TCP keepalive
+ * plus send/receive timeouts, and a session that produces no
+ * line within the idle bound (a protocol ping counts: dispatch
+ * answers it on this same thread) is reaped, journaled, and the
+ * slot freed for the next client.
+ *
  * Platform split: POSIX sockets + pthread on Linux, Winsock +
  * CreateThread on Windows. Windows link libraries (the
  * coordinator's build files): ws2_32, iphlpapi. */
@@ -37,6 +48,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#include <mstcpip.h> /* tcp_keepalive + SIO_KEEPALIVE_VALS */
 #include <windows.h>
 typedef SOCKET SockFd;
 #define INVALID_SOCK INVALID_SOCKET
@@ -45,6 +57,7 @@ typedef SOCKET SockFd;
 #include <errno.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -76,6 +89,65 @@ static SockFd g_listen_sock = INVALID_SOCK;
 static char g_bind_addr[64] = "";
 static int g_port = 0;
 static char g_peer[64] = ""; /* nonempty while a client is connected */
+static int g_authed = 0;     /* the current peer passed auth (under g_lock) */
+
+/* ---------- session bounds (the 2026-12-29 wedge fix) ----------
+ *
+ * The bench keepalive shape JD asked for is a ping-pong on the
+ * serving path itself: the client sends the protocol's ping
+ * method (dispatch answers it on this thread, inside the
+ * authenticated session) every 30 to 60 s. The server-side half
+ * is that a session producing NO line at all, ping included,
+ * inside the idle bound is declared dead and reaped: two missed
+ * beats at the slowest cadence (60 s) is 120 s. Sessions sat
+ * idle between job_status polls for seconds to minutes without
+ * harm in the 2026-12-29 record, so a bound in minutes cannot
+ * hurt healthy work... and the complete absence of any bound is
+ * the convicted defect (TETHER-INVESTIGATION-2026-12-30.md).
+ *
+ * The auth line gets a shorter bound (30 s, the caller's own
+ * auth deadline): a peer that connects and says nothing is not
+ * mid-handshake. The short-code pairing wait is NOT bounded by
+ * it: that wait peeks the socket only after select reports it
+ * readable, and its own five-minute TTL governs.
+ *
+ * TCP keepalive is the second net, tuned to the same horizon:
+ * probes begin after 60 s idle, repeat every 10 s, and the peer
+ * is declared dead after 6 unanswered probes, so a half-open
+ * connection whose close never arrives is also detected at the
+ * TCP layer at about the two-minute mark even if bytes were
+ * somehow still moving.
+ *
+ * MUSE_TETHER_SESSION_IDLE_SECONDS is a test hook in the
+ * MUSE_TETHER_LISTEN_ADDR / MUSE_TETHER_PAIR_TTL_SECONDS idiom:
+ * it shortens the idle bound so the reap can be smoke-tested
+ * in seconds. It can only shorten within [1, 3600]; anything
+ * else is ignored. */
+#define SESSION_AUTH_TIMEOUT_MS 30000
+#define SESSION_IDLE_TIMEOUT_DEFAULT_MS 120000
+#define SESSION_SEND_TIMEOUT_MS 60000
+#define SESSION_KEEPALIVE_IDLE_MS 60000
+#define SESSION_KEEPALIVE_INTERVAL_MS 10000
+#define SESSION_KEEPALIVE_COUNT 6
+
+static int session_idle_timeout_ms(void) {
+    const char *env = getenv("MUSE_TETHER_SESSION_IDLE_SECONDS");
+    if (env && *env) {
+        long v = strtol(env, NULL, 10);
+        if (v >= 1 && v <= 3600) return (int)v * 1000;
+    }
+    return SESSION_IDLE_TIMEOUT_DEFAULT_MS;
+}
+
+static long long listener_now_ms(void) {
+#ifdef _WIN32
+    return (long long)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000L;
+#endif
+}
 
 #ifdef _WIN32
 static HANDLE g_thread = NULL;
@@ -91,6 +163,12 @@ static void set_peer(const char *peer) {
         snprintf(g_peer, sizeof g_peer, "%s", peer);
     else
         g_peer[0] = '\0';
+    UNLOCK_EX();
+}
+
+static void set_authed(int authed) {
+    LOCK_EX();
+    g_authed = authed;
     UNLOCK_EX();
 }
 
@@ -111,6 +189,75 @@ static void close_sock(SockFd s) {
     closesocket(s);
 #else
     close(s);
+#endif
+}
+
+/* Bound one direction of the accepted socket. Windows socket
+ * timeouts are DWORD milliseconds; POSIX takes a timeval. */
+static void set_sock_timeout(SockFd s, int optname, int ms) {
+#ifdef _WIN32
+    DWORD v = (DWORD)ms;
+    setsockopt(s, SOL_SOCKET, optname, (const char *)&v,
+               (socklen_t)sizeof v);
+#else
+    struct timeval tv;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (long)(ms % 1000) * 1000L;
+    setsockopt(s, SOL_SOCKET, optname, &tv, (socklen_t)sizeof tv);
+#endif
+}
+
+/* Arm the accepted socket at connect time: TCP keepalive (with
+ * the platform's tuning knobs where they exist) and the send
+ * bound. The receive bound is staged by serve_client: the auth
+ * bound until auth succeeds, the idle bound after. */
+static void session_socket_arm(SockFd s) {
+    int on = 1;
+    setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (const char *)&on,
+               (socklen_t)sizeof on);
+#ifdef _WIN32
+    {
+        struct tcp_keepalive ka;
+        DWORD returned = 0;
+        ka.onoff = 1;
+        ka.keepalivetime = (ULONG)SESSION_KEEPALIVE_IDLE_MS;
+        ka.keepaliveinterval = (ULONG)SESSION_KEEPALIVE_INTERVAL_MS;
+        WSAIoctl(s, SIO_KEEPALIVE_VALS, &ka, (DWORD)sizeof ka,
+                 NULL, 0, &returned, NULL, NULL);
+    }
+#else
+#ifdef TCP_KEEPIDLE
+    {
+        int idle = SESSION_KEEPALIVE_IDLE_MS / 1000;
+        setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &idle,
+                   (socklen_t)sizeof idle);
+    }
+#endif
+#ifdef TCP_KEEPINTVL
+    {
+        int intvl = SESSION_KEEPALIVE_INTERVAL_MS / 1000;
+        setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, &intvl,
+                   (socklen_t)sizeof intvl);
+    }
+#endif
+#ifdef TCP_KEEPCNT
+    {
+        int cnt = SESSION_KEEPALIVE_COUNT;
+        setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, &cnt,
+                   (socklen_t)sizeof cnt);
+    }
+#endif
+#endif
+    set_sock_timeout(s, SO_SNDTIMEO, SESSION_SEND_TIMEOUT_MS);
+}
+
+/* 1 when the last recv failed because its bound expired (as
+ * opposed to an orderly EOF or a hard error). */
+static int recv_was_timeout(void) {
+#ifdef _WIN32
+    return WSAGetLastError() == WSAETIMEDOUT;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK;
 #endif
 }
 
@@ -228,6 +375,8 @@ typedef struct {
     size_t len;
     int eof;
     int too_long;
+    int timed_out; /* the last recv's bound expired: the session
+                    * is reaped, not merely closed */
 } SockReader;
 
 static char *reader_line(SockReader *r) {
@@ -245,6 +394,7 @@ static char *reader_line(SockReader *r) {
             ssize_t n = recv(r->sock, r->buf, sizeof r->buf, 0);
 #endif
             if (n <= 0) {
+                if (n < 0 && recv_was_timeout()) r->timed_out = 1;
                 r->eof = 1;
                 break;
             }
@@ -514,6 +664,15 @@ static int run_pairing(TetherConfig *cfg, SockFd s, const Json *req,
 static void serve_client(TetherConfig *cfg, SockFd client, const char *peer) {
     tether_journal(cfg, "listener", "connect", peer);
     set_peer(peer);
+    set_authed(0);
+    /* Bound the session from its first byte (see the
+     * session-bounds block): keepalive and the send bound now,
+     * the auth receive bound until auth succeeds. */
+    session_socket_arm(client);
+    set_sock_timeout(client, SO_RCVTIMEO, SESSION_AUTH_TIMEOUT_MS);
+    const int idle_ms = session_idle_timeout_ms();
+    long long last_activity = listener_now_ms();
+    int authed = 0;
     SockReader reader;
     memset(&reader, 0, sizeof reader);
     reader.sock = client;
@@ -533,7 +692,6 @@ static void serve_client(TetherConfig *cfg, SockFd client, const char *peer) {
             Json *req = json_parse(first, err, sizeof err);
             const char *method =
                 req ? json_get_string(req, "method", NULL) : NULL;
-            int authed = 0;
             int via_pair = 0;
             int via_paired = 0;
             if (method && strcmp(method, "tether/pair") == 0) {
@@ -543,6 +701,13 @@ static void serve_client(TetherConfig *cfg, SockFd client, const char *peer) {
                 authed = authenticate(cfg, client, req, &via_paired);
             }
             if (authed) {
+                /* Authenticated: the status may now say so, and
+                 * the receive bound widens from the auth bound
+                 * to the session idle bound. Any line, a ping
+                 * included, counts as activity. */
+                set_authed(1);
+                set_sock_timeout(client, SO_RCVTIMEO, idle_ms);
+                last_activity = listener_now_ms();
                 if (via_pair) {
                     tether_journal(cfg, "listener", "auth ok",
                                    "short-code pairing");
@@ -555,6 +720,7 @@ static void serve_client(TetherConfig *cfg, SockFd client, const char *peer) {
                 char *line;
                 int done = 0;
                 while (!done && (line = reader_line(&reader)) != NULL) {
+                    last_activity = listener_now_ms();
                     if (reader.too_long) {
                         send_error_line(client, NULL, -32600,
                                         "request line exceeds the 1 MiB "
@@ -576,7 +742,24 @@ static void serve_client(TetherConfig *cfg, SockFd client, const char *peer) {
         }
         free(first);
     }
+    if (reader.timed_out) {
+        /* The bound, not the peer, ended this session: say so,
+         * with the phase and the silence that tripped it. This
+         * line is the wedge fix working, and it is deliberately
+         * rare (a reap is an event, not a heartbeat). */
+        char note[192];
+        long long silent_s =
+            (listener_now_ms() - last_activity) / 1000;
+        snprintf(note, sizeof note,
+                 "%s; %s bound tripped after %lld s of silence; "
+                 "slot freed",
+                 peer,
+                 authed ? "session idle" : "auth",
+                 silent_s);
+        tether_journal(cfg, "listener", "session reaped", note);
+    }
     set_peer(NULL);
+    set_authed(0);
     tether_journal(cfg, "listener", "disconnect", peer);
 }
 
@@ -832,8 +1015,19 @@ void tether_listener_status(char *out, size_t out_len) {
         return;
     }
     LOCK_SH();
-    if (g_peer[0])
-        snprintf(out, out_len, "connected %s", g_peer);
+    if (g_peer[0] && g_authed)
+        /* "Fully connected" means authenticated and serving:
+         * the peer is registered at connect, before auth, so
+         * the pre-auth state must not borrow this wording (the
+         * 2026-12-29 wedges all sat behind a status that would
+         * have read "connected" for a parked session). The
+         * session bounds above are what make the claim honest:
+         * an authenticated session is either active or inside
+         * its idle bound, after which it is reaped and this
+         * state clears. */
+        snprintf(out, out_len, "fully connected %s", g_peer);
+    else if (g_peer[0])
+        snprintf(out, out_len, "connected %s (awaiting auth)", g_peer);
     else
         snprintf(out, out_len, "listening %s:%d", g_bind_addr, g_port);
     UNLOCK_SH();

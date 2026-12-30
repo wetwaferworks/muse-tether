@@ -12,13 +12,19 @@
 #      nothing dispatched, token values never journaled
 #   2. a non-auth first line: dropped
 #   3. right token: initialize answers, machine_status answers and
-#      its text carries the "listener:" line ("connected <peer>"
-#      during the call itself; the "listening <addr>:<port>" form
-#      is asserted over stdio before any client connects)
+#      its text carries the "listener:" line ("fully connected
+#      <peer>" during the call itself; the "listening
+#      <addr>:<port>" form is asserted over stdio before any
+#      client connects)
 #   4. a gated shell_exec is refused and recorded in
 #      permission-requests.log with origin tailnet (four-field line)
 #   5. kill switch: with tether.stop present, a dispatched call
 #      closes the connection unanswered
+#   6. session reap (2026-12-30 wedge fix): with the idle bound
+#      shortened to 2 s by the MUSE_TETHER_SESSION_IDLE_SECONDS
+#      test hook, an authenticated session that goes silent is
+#      reaped (its socket closes, a "session reaped" line is
+#      journaled) and the slot is free for the next client
 #
 # Usage: tests/smoke-listener.sh [path-to-server-binary]
 set -u
@@ -56,6 +62,7 @@ mkfifo "$FIFO"
 MUSE_TETHER_HOME="$HOME_L" \
 MUSE_TETHER_LISTEN_ADDR=127.0.0.1 \
 MUSE_TETHER_PERMISSION_MODE=ask-first \
+MUSE_TETHER_SESSION_IDLE_SECONDS=2 \
     "$BIN" < "$FIFO" > "$WORK/server-stdout.log" 2>&1 &
 SRV_PID=$!
 # Hold the FIFO open for writing so the server's stdin stays open.
@@ -80,8 +87,9 @@ check "listener bind override journaled" "$LISTENING" 'MUSE_TETHER_LISTEN_ADDR'
 # While no client is connected, machine_status over stdio must
 # report the listening state (docs/PHASE2.md section 4: the status
 # is "listening <addr>:<port>" until a peer connects, then
-# "connected <peer addr>"; the TCP section below asserts the
-# connected form during its own call).
+# "connected <peer> (awaiting auth)" until it authenticates and
+# "fully connected <peer>" after; the TCP section below asserts
+# the fully connected form during its own call).
 printf '%s\n%s\n' \
     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
     '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"machine_status","arguments":{}}}' \
@@ -101,7 +109,7 @@ check "machine_status over stdio reports the listening address" \
 
 # --- TCP driver -------------------------------------------------------------
 cat > "$WORK/drive.py" <<'PYEOF'
-import os, socket, sys
+import os, socket, sys, time
 
 port = int(os.environ["SMOKE_PORT"])
 home = os.environ["SMOKE_HOME"]
@@ -163,6 +171,21 @@ open(os.path.join(home, "tether.stop"), "w").close()
 send(s, '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"machine_status","arguments":{}}}')
 print("KILL_REPLY " + read(f))
 s.close()
+os.remove(os.path.join(home, "tether.stop"))
+
+# 6. Ghost reap: authenticate, then go silent past the 2 s idle
+# bound this smoke sets. The server must close the session on
+# its own, journal the reap, and serve the next client.
+s, f = connect()
+send(s, auth_line(token, 7))
+print("GHOST_AUTH " + read(f))
+time.sleep(3.5)
+print("GHOST_AFTER " + read(f))
+s.close()
+s, f = connect()
+send(s, auth_line(token, 8))
+print("NEXT_AUTH " + read(f))
+s.close()
 PYEOF
 
 OUT="$(SMOKE_PORT="$PORT" SMOKE_HOME="$HOME_L" SMOKE_TOKEN="$TOKEN" \
@@ -177,12 +200,15 @@ check "right token authenticates" "$OUT" 'AUTH_REPLY {"jsonrpc":"2.0","id":1,"re
 check "initialize answers after auth" "$OUT" '"name":"muse-tether"'
 check "machine_status answers" "$OUT" 'MACHINE_REPLY {"jsonrpc":"2.0","id":3,"result"'
 check "machine_status carries the listener line" "$OUT" 'listener:'
-check "machine_status reports the connected peer during a tailnet call" \
-    "$OUT" 'listener: connected 127.0.0.1'
+check "machine_status reports the fully connected peer during a tailnet call" \
+    "$OUT" 'listener: fully connected 127.0.0.1'
 check "gated shell_exec refused in ask-first" "$OUT" 'SHELL_REPLY {"jsonrpc":"2.0","id":4,"result"'
 check "gated shell_exec is an error" "$OUT" '"isError":true'
 check "gated shell_exec did not run" "$OUT" 'Permission not granted'
 check "kill switch closes the connection unanswered" "$OUT" 'KILL_REPLY <eof>'
+check "ghost session authenticates" "$OUT" 'GHOST_AUTH {"jsonrpc":"2.0","id":7,"result":{"authenticated":true}}'
+check "silent session is reaped at the idle bound" "$OUT" 'GHOST_AFTER <eof>'
+check "slot freed for the next client after a reap" "$OUT" 'NEXT_AUTH {"jsonrpc":"2.0","id":8,"result":{"authenticated":true}}'
 
 # --- journal and request log --------------------------------------------------
 if [ -f "$HOME_L/tether.journal" ]; then
@@ -191,6 +217,7 @@ if [ -f "$HOME_L/tether.journal" ]; then
     check "connect journaled" "$JTEXT" 'connect'
     check "disconnect journaled" "$JTEXT" 'disconnect'
     check "authenticated connect journaled" "$JTEXT" 'auth ok'
+    check "reap journaled with its cause" "$JTEXT" 'session reaped'
     case "$JTEXT" in
         *"$TOKEN"*) fail "pairing token never journaled" ;;
         *) pass "pairing token never journaled" ;;

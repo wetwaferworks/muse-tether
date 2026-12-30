@@ -199,8 +199,9 @@ static int tool_machine_status(TetherConfig *cfg, const Json *args, StrBuf *out)
     tether_machine_status(cfg, buf, sizeof buf);
     sb_puts(out, buf);
     /* The listener line the app parses (docs/PHASE2.md section 4):
-     * "listener: off", "listener: listening <addr>:<port>", or
-     * "listener: connected <peer addr>". */
+     * "listener: off", "listener: listening <addr>:<port>",
+     * "listener: connected <peer> (awaiting auth)", or
+     * "listener: fully connected <peer>". */
     char status[128];
     tether_listener_status(status, sizeof status);
     sb_printf(out, "listener: %s\n", status);
