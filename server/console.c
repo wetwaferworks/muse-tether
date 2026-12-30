@@ -4,7 +4,7 @@
  * Structure: a small platform seam (spawn / write / pump /
  * poll-exit / kill / close for one child process with merged
  * stdout+stderr and a writable stdin) with a complete Windows
- * implementation (cmd.exe, anonymous pipes, a kill-on-close job
+ * implementation (cmd.exe, redirected pipes, a kill-on-close job
  * object) and a complete POSIX one (/bin/sh, pipes, process
  * groups, PR_SET_PDEATHSIG on Linux). The tool layer above the
  * seam is platform-free: records, rings, caps, expiry, origin
@@ -188,6 +188,7 @@ typedef struct {
  * means the server's exit (or crash) closes the handle and the
  * OS terminates every session and job with it. */
 static HANDLE g_kill_job = NULL;
+static volatile LONG g_stdin_pipe_seq = 0;
 
 static void console_ensure_kill_job(void) {
     if (g_kill_job) return;
@@ -211,12 +212,32 @@ static int proc_spawn(ConsoleProc *p, int is_shell,
     HANDLE out_rd = NULL, out_wr = NULL, in_rd = NULL, in_wr = NULL;
     if (!CreatePipe(&out_rd, &out_wr, &sa, 0)) return 0;
     SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT, 0);
-    if (!CreatePipe(&in_rd, &in_wr, &sa, 0)) {
+    /* CreatePipe returns synchronous handles, which ignore OVERLAPPED.
+     * A local named pipe lets proc_write cancel a blocked write. Only
+     * the child's synchronous read end is inherited. */
+    LONG pipe_seq = InterlockedIncrement(&g_stdin_pipe_seq);
+    char pipe_name[96];
+    snprintf(pipe_name, sizeof pipe_name,
+             "\\\\.\\pipe\\muse-tether-stdin-%lu-%lu",
+             (unsigned long)GetCurrentProcessId(), (unsigned long)pipe_seq);
+    in_wr = CreateNamedPipeA(pipe_name,
+             PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED |
+             FILE_FLAG_FIRST_PIPE_INSTANCE,
+             PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+             1, 4096, 4096, 0, NULL);
+    if (in_wr == INVALID_HANDLE_VALUE) {
         CloseHandle(out_rd);
         CloseHandle(out_wr);
         return 0;
     }
-    SetHandleInformation(in_wr, HANDLE_FLAG_INHERIT, 0);
+    in_rd = CreateFileA(pipe_name, GENERIC_READ, 0, &sa, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (in_rd == INVALID_HANDLE_VALUE) {
+        CloseHandle(in_wr);
+        CloseHandle(out_rd);
+        CloseHandle(out_wr);
+        return 0;
+    }
 
     char cmdline[8192];
     if (is_shell) {
@@ -269,7 +290,7 @@ static int proc_write(ConsoleProc *p, const char *bytes, size_t n) {
      * the pipe and a plain blocking WriteFile parks the serving
      * thread inside dispatch indefinitely... the same wedge
      * shape as the listener's, one level down. Each write is
-     * therefore issued overlapped (pipe handles support
+     * therefore issued overlapped (the local named pipe supports
      * overlapped I/O) and waited on against the one deadline
      * for the whole call; a write the child has not taken in
      * time is cancelled and refused, never left to complete
