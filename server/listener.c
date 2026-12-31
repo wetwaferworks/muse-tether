@@ -56,6 +56,7 @@ typedef SOCKET SockFd;
 #include <arpa/inet.h>
 #include <errno.h>
 #include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
@@ -284,6 +285,14 @@ static void format_ipv4(unsigned long host_order, char *out, size_t out_len) {
         snprintf(out, out_len, "?");
 }
 
+#ifdef _WIN32
+static int adapter_is_tailscale(const IP_ADAPTER_ADDRESSES *ad) {
+    if (ad->OperStatus != IfOperStatusUp) return 0;
+    return (ad->FriendlyName && wcsstr(ad->FriendlyName, L"Tailscale")) ||
+           (ad->Description && wcsstr(ad->Description, L"Tailscale"));
+}
+
+#endif
 /* Find this machine's Tailscale IPv4 address. Returns 1 and the
  * host-order address when an interface carries one. */
 static int find_tailnet_addr(unsigned long *out) {
@@ -302,16 +311,24 @@ static int find_tailnet_addr(unsigned long *out) {
     }
     int found = 0;
     if (rc == NO_ERROR) {
-        IP_ADAPTER_ADDRESSES *ad;
-        for (ad = addrs; ad && !found; ad = ad->Next) {
-            IP_ADAPTER_UNICAST_ADDRESS *u;
-            for (u = ad->FirstUnicastAddress; u; u = u->Next) {
-                struct sockaddr_in *sin = (struct sockaddr_in *)u->Address.lpSockaddr;
-                unsigned long ip = (unsigned long)ntohl(sin->sin_addr.s_addr);
-                if (ipv4_is_tailnet(ip)) {
-                    *out = ip;
-                    found = 1;
-                    break;
+        /* Prefer the active Tailscale adapter: other networks can
+         * also use 100.64.0.0/10. Keep the previous fallback for
+         * renamed or otherwise unrecognized Tailscale interfaces. */
+        for (int pass = 0; pass < 2 && !found; pass++) {
+            for (IP_ADAPTER_ADDRESSES *ad = addrs; ad && !found; ad = ad->Next) {
+                if (pass == 0 && !adapter_is_tailscale(ad)) continue;
+                for (IP_ADAPTER_UNICAST_ADDRESS *u = ad->FirstUnicastAddress;
+                     u; u = u->Next) {
+                    struct sockaddr_in *sin =
+                        (struct sockaddr_in *)u->Address.lpSockaddr;
+                    if (!sin || sin->sin_family != AF_INET) continue;
+                    unsigned long ip =
+                        (unsigned long)ntohl(sin->sin_addr.s_addr);
+                    if (ipv4_is_tailnet(ip)) {
+                        *out = ip;
+                        found = 1;
+                        break;
+                    }
                 }
             }
         }
@@ -322,15 +339,22 @@ static int find_tailnet_addr(unsigned long *out) {
     struct ifaddrs *list = NULL;
     if (getifaddrs(&list) != 0) return 0;
     int found = 0;
-    struct ifaddrs *it;
-    for (it = list; it; it = it->ifa_next) {
-        if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) continue;
-        struct sockaddr_in *sin = (struct sockaddr_in *)it->ifa_addr;
-        unsigned long ip = (unsigned long)ntohl(sin->sin_addr.s_addr);
-        if (ipv4_is_tailnet(ip)) {
-            *out = ip;
-            found = 1;
-            break;
+    for (int pass = 0; pass < 2 && !found; pass++) {
+        for (struct ifaddrs *it = list; it; it = it->ifa_next) {
+            if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET)
+                continue;
+            if (pass == 0 &&
+                (!it->ifa_name ||
+                 strncmp(it->ifa_name, "tailscale", 9) != 0 ||
+                 !(it->ifa_flags & IFF_UP)))
+                continue;
+            struct sockaddr_in *sin = (struct sockaddr_in *)it->ifa_addr;
+            unsigned long ip = (unsigned long)ntohl(sin->sin_addr.s_addr);
+            if (ipv4_is_tailnet(ip)) {
+                *out = ip;
+                found = 1;
+                break;
+            }
         }
     }
     freeifaddrs(list);
