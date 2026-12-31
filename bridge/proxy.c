@@ -129,6 +129,7 @@ int proxy_connect(const BridgeConfig *cfg, const char *host, int port,
      * approval pause; timeout_ms is the caller's (long) bound. */
     char resp[4096];
     size_t used = 0;
+    resp[0] = '\0';
     long deadline = tp_now_ms() + timeout_ms;
     while (used + 1 < sizeof resp) {
         if (strstr(resp, "\r\n\r\n") && used >= 4) break;
