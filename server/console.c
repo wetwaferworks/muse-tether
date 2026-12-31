@@ -172,6 +172,7 @@ typedef struct {
     HANDLE in_wr;  /* our end of the child's stdin */
     HANDLE out_rd; /* our end of the child's stdout+stderr */
     HANDLE job;    /* this child and the processes it starts */
+    TetherConsoleRing *output_ring; /* retain output while writing */
 #else
     pid_t pid;
     int in_wr;
@@ -291,6 +292,30 @@ static int proc_spawn(ConsoleProc *p, int is_shell,
     return 1;
 }
 
+static DWORD wait_for_write(ConsoleProc *p, HANDLE done, long long deadline) {
+    if (!p->output_ring) {
+        long long left = deadline - console_now_ms();
+        return WaitForSingleObject(done, left > 0 ? (DWORD)left : 0);
+    }
+    for (;;) {
+        /* The child may block on its echoed output before it reads
+         * more input. Keep that output in the session's ring. */
+        DWORD avail = 0;
+        if (PeekNamedPipe(p->out_rd, NULL, 0, NULL, &avail, NULL) && avail) {
+            char chunk[4096];
+            DWORD wrote = 0;
+            DWORD want = avail < sizeof chunk ? avail : (DWORD)sizeof chunk;
+            if (ReadFile(p->out_rd, chunk, want, &wrote, NULL) && wrote)
+                tether_console_ring_push(p->output_ring, chunk, wrote);
+        }
+        long long left = deadline - console_now_ms();
+        if (left <= 0) return WaitForSingleObject(done, 0);
+        DWORD slice = left < 10 ? (DWORD)left : 10;
+        DWORD result = WaitForSingleObject(done, slice);
+        if (result != WAIT_TIMEOUT) return result;
+    }
+}
+
 static int proc_write(ConsoleProc *p, const char *bytes, size_t n) {
     /* The POSIX branch's discipline, brought to parity (the
      * 2026-12-30 reliability fix): a session busy running a long
@@ -321,7 +346,7 @@ static int proc_write(ConsoleProc *p, const char *bytes, size_t n) {
         if (!WriteFile(p->in_wr, bytes + sent, (DWORD)(n - sent),
                        &wrote, &ov)) {
             if (GetLastError() != ERROR_IO_PENDING) { ok = 0; break; }
-            if (WaitForSingleObject(done, (DWORD)left) != WAIT_OBJECT_0) {
+            if (wait_for_write(p, done, deadline) != WAIT_OBJECT_0) {
                 CancelIoEx(p->in_wr, &ov);
                 /* Wait for the cancellation to settle: the
                  * operation must be finished with the buffer
@@ -915,6 +940,9 @@ static int tool_shell_write(TetherConfig *cfg, const char *origin,
         return 1;
     }
     size_t n = strlen(text);
+#ifdef _WIN32
+    r->proc.output_ring = &r->ring;
+#endif
     int ok = proc_write(&r->proc, text, n);
     if (ok && (n == 0 || text[n - 1] != '\n')) {
         /* One call sends one line: complete it. */
