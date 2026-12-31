@@ -61,10 +61,17 @@ static void join_path(char *out, size_t out_len, const char *dir,
     const char sep = '/';
 #endif
     size_t dlen = strlen(dir);
-    if (dlen && dir[dlen - 1] == sep)
-        snprintf(out, out_len, "%s%s", dir, name);
-    else
-        snprintf(out, out_len, "%s%c%s", dir, sep, name);
+    size_t nlen = strlen(name);
+    size_t need_sep = !(dlen && dir[dlen - 1] == sep);
+    if (out_len == 0) return;
+    if (dlen + need_sep + nlen >= out_len) {
+        /* Never use a truncated path for a different file. */
+        out[0] = '\0';
+        return;
+    }
+    memcpy(out, dir, dlen);
+    if (need_sep) out[dlen++] = sep;
+    memcpy(out + dlen, name, nlen + 1);
 }
 
 static void journal(Chatd *d, const char *args, const char *result) {
@@ -729,6 +736,10 @@ typedef struct {
     size_t pos;
     size_t len;
     int eof;
+    char *pending;
+    size_t pending_cap;
+    size_t pending_len;
+    int pending_overflow;
 } SockReader;
 
 /* Returns: 1 = line ready (malloc'd, no terminator), 0 = timeout
@@ -739,7 +750,15 @@ static int reader_line_poll(SockReader *r, char **out_line,
     *too_long = 0;
     size_t cap = 4096, len = 0;
     int overflow = 0;
-    char *out = (char *)malloc(cap);
+    char *out = r->pending;
+    if (out) {
+        cap = r->pending_cap;
+        len = r->pending_len;
+        overflow = r->pending_overflow;
+        r->pending = NULL;
+    } else {
+        out = (char *)malloc(cap);
+    }
     if (!out) return -1;
     for (;;) {
         if (r->pos >= r->len) {
@@ -757,7 +776,15 @@ static int reader_line_poll(SockReader *r, char **out_line,
             int ready = select((int)(r->sock + 1), &rfds, NULL,
                                NULL, &tv);
             if (ready == 0) {
-                free(out);
+                if (len > 0 || overflow) {
+                    /* Keep a fragmented frame until the rest arrives. */
+                    r->pending = out;
+                    r->pending_cap = cap;
+                    r->pending_len = len;
+                    r->pending_overflow = overflow;
+                } else {
+                    free(out);
+                }
                 return 0; /* timeout: caller checks switches */
             }
             if (ready < 0) {
@@ -893,6 +920,7 @@ static void serve_client(Chatd *d, SockFd client, const char *peer) {
         if (chatd_check_kill_switch(d, emit_app_stdout, NULL))
             done = 1; /* closed at the frame boundary */
     }
+    free(reader.pending);
     LOCK_SOCK();
     if (g_client_sock == client) g_client_sock = INVALID_SOCK;
     UNLOCK_SOCK();
